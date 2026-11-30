@@ -17,6 +17,15 @@
 // self-update off or a development plugin folder, a line says that a person must act, and the next session starts 30
 // minutes later, not 5. The first start (setup, start) never updates.
 //
+// The effort of the sessions (README, "Effort") comes from Doable: its feature admins choose one for the organization in
+// Doable's Settings > Code agent (xhigh unless they chose another). Before each session, the start script runs
+// `session-effort`, which reads the effort of config.json (xhigh when it holds none): a level of `claude --effort`, or
+// `claude_code`, the machine's own Claude Code setting (no --effort). The start script passes it to the session and to
+// Doable MCP (DOABLE_CODE_AGENT_EFFORT, which the plugin's .mcp.json sends as a header with each wait for a request).
+// When the organization's effort is another one, Doable answers the session's next wait, while the session holds no
+// request, with its ask for a new session at that effort, and the session ends. Then `update-request` writes that effort
+// to config.json, and the next session starts with it at once.
+//
 // Usage:
 //   DOABLE_API_KEY=... node code-agent-service.mjs setup --folder DIR --machine NAME --prompt-file FILE [--auto-update on|off] [--page on|off] [--page-port N]
 //   node code-agent-service.mjs start --machine NAME [--auto-update on|off] [--page on|off] [--page-port N]
@@ -26,8 +35,10 @@
 // Each command refuses an option that it does not take (COMMAND_OPTIONS): for example the page command takes its port
 // as --port, and setup and start take the page's port as --page-port. setup and start refuse to run as root, except in a
 // sandbox on a machine without launchd (refuseRoot): Claude Code refuses the bypass permission mode for root.
-// The start script runs these (DIR is the machine's folder; --plugin and --scope only with self-update on):
-//   node code-agent-service.mjs update-request --dir DIR --from BYTES [--plugin doable-code-context@MARKETPLACE --scope SCOPE]
+// The start script runs these (DIR is the machine's folder; EFFORT is what session-effort printed for the session;
+// --plugin and --scope only with self-update on):
+//   node code-agent-service.mjs session-effort --dir DIR
+//   node code-agent-service.mjs update-request --dir DIR --from BYTES --ran-at EFFORT [--plugin doable-code-context@MARKETPLACE --scope SCOPE]
 //   node code-agent-service.mjs write-start-script --dir DIR
 //   node code-agent-service.mjs stop-page|check-page --dir DIR
 //   node code-agent-service.mjs page --machine NAME --port N --pid-file DIR/page.pid
@@ -104,6 +115,8 @@ const RESTART_WAIT_S = 300;
 // The wait after a session that Doable asked for a release that this machine does not run (no update, or an update that
 // did not give it): each session then ends at its first wait, and uses the Claude plan for nothing.
 const ASKED_WAIT_S = 1800;
+// The start script's wait of ASKED_WAIT_S, which its environment can shorten for tests.
+const ASKED_SLEEP = `sleep "\${DOABLE_CODE_AGENT_ASKED_WAIT_S:-${ASKED_WAIT_S}}"`;
 const LOG_MAX_BYTES = 20 * 1024 * 1024;
 // This script, and the plugin's folder above scripts/: for an installed plugin, the `installPath` that
 // `claude plugin list --json` names.
@@ -116,9 +129,29 @@ const UPDATE_LIMIT_S = 300;
 const LIST_LIMIT_S = 60;
 const WRITE_LIMIT_S = 120;
 // The exit codes of `update-request` that are not 0: a new release wrote the start script (the start script then runs
-// the new one), or Doable asked for a release that this machine does not run (the start script waits ASKED_WAIT_S).
+// the new one), Doable asked for a release that this machine does not run or for a new session that this step does not
+// take (the start script waits ASKED_WAIT_S), or Doable asked for a new session at another effort, which this step
+// wrote to config.json (the start script starts the next session at once).
 export const NEW_START_SCRIPT = 3;
 export const ASKED_WAIT = 4;
+export const NEW_SESSION_AT_EFFORT = 6;
+// The efforts at which Doable asks a machine's sessions to run, in Doable's order: the levels of `claude --effort`, and
+// `claude_code`, the machine's own Claude Code setting (the session gets no --effort). Doable, Doable MCP and config.json
+// use the same words.
+const CODE_AGENT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "claude_code"];
+const MACHINE_OWN_EFFORT = "claude_code";
+// The effort of a config.json with no `effort` (a setup of plugin 0.6.4 or older): Doable's default.
+const DEFAULT_EFFORT = "xhigh";
+// What `session-effort` prints when the installed Claude Code does not list --effort in `claude --help`: the session
+// runs with no --effort, and Doable MCP sends no effort.
+const NO_EFFORT_OPTION = "unsupported";
+// How `claude --help` lists the option.
+const EFFORT_OPTION = /^\s*--effort\b/m;
+// The file in the machine's folder that holds the time of the last new session that Doable asked for and that
+// `update-request` took, and how long after it the step takes no other one: a fault (in Doable or on this machine) must
+// not start one session after another.
+const EFFORT_RESTART = "effort-restart";
+const EFFORT_RESTART_BOUND_MS = 10 * 60 * 1000;
 // The file in the machine's folder that holds the version that Doable asked for last, until a release at or above it
 // writes the start script.
 const UPDATE_ASKED = "update-asked";
@@ -222,17 +255,19 @@ function afterSessionStep(node, update) {
   # script was written). When it installed a new release, that release wrote this script again: the loop goes on in it.
 `;
   const restart = `sleep "\${DOABLE_CODE_AGENT_RESTART_WAIT_S:-${RESTART_WAIT_S}}"`;
-  const askedWait = `sleep "\${DOABLE_CODE_AGENT_ASKED_WAIT_S:-${ASKED_WAIT_S}}"`;
   return `  [ -e "$dir/stopped" ] && break
-${comment}  ${shellQuote(node)} ${shellQuote(SCRIPT)} update-request --dir "$dir" --from "$from"${target} >> "$dir/service.log" 2>&1
+${comment}  # When Doable asked for a new session at another effort, update-request writes it to config.json, and the next
+  # session starts at once with it.
+  ${shellQuote(node)} ${shellQuote(SCRIPT)} update-request --dir "$dir" --from "$from" --ran-at "$effort"${target} >> "$dir/service.log" 2>&1
   after=$?
   case $after in
     0) ${restart} ;;
     ${NEW_START_SCRIPT})
       /bin/bash -n "$dir/run.sh" && exec /bin/bash "$dir/run.sh"
       echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) self-update: the new release's start script is not valid bash; this script goes on" >> "$dir/service.log"
-      ${askedWait} ;;
-    ${ASKED_WAIT}) ${askedWait} ;;
+      ${ASKED_SLEEP} ;;
+    ${ASKED_WAIT}) ${ASKED_SLEEP} ;;
+    ${NEW_SESSION_AT_EFFORT}) ;;
     *)
       echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) update-request: the step failed with code $after" >> "$dir/service.log"
       ${restart} ;;
@@ -286,9 +321,55 @@ function pageCheck(node) {
 `;
 }
 
-// The start script. `service` is null in a script with no step after a session and no page (the tests of the session's
-// command line). Else it gives `node` (findNode), the installed plugin to update (`update`, see afterSessionStep), and
-// the page (`page`, see pageStart).
+// The start script's lines before its loop for the effort (README, "Effort"). CLAUDE_CODE_EFFORT_LEVEL wins over
+// --effort in Claude Code: a session at a level that Doable asked for runs without it, and a session at the machine's
+// own setting (or with a Claude Code that has no --effort) gets it back as this script's environment gave it.
+const EFFORT_START = `own_effort_level=\${CLAUDE_CODE_EFFORT_LEVEL-}
+own_effort_level_set=\${CLAUDE_CODE_EFFORT_LEVEL+1}
+own_effort_level_back() {
+  if [ -n "$own_effort_level_set" ]; then export CLAUDE_CODE_EFFORT_LEVEL="$own_effort_level"; fi
+}
+`;
+
+// The start script's step before each session for its effort (README, "Effort"). `session-effort` prints it: a level
+// of --effort, `claude_code` (the machine's own Claude Code setting) or `unsupported` (this Claude Code has no
+// --effort), and writes why to service.log when it fails. It keeps no state: the start script reads config.json again
+// before each session, so a new effort needs no new start script. DOABLE_CODE_AGENT_EFFORT goes to Doable MCP (the
+// plugin's .mcp.json), which sends it to Doable with each wait for a request: with no value, Doable never asks for a new
+// session. `effort` keeps the session's effort for the step after it (--ran-at).
+function effortStep(node) {
+  return `  # The session's effort, from config.json. With no effort, no session starts.
+  effort=$(${shellQuote(node)} ${shellQuote(SCRIPT)} session-effort --dir "$dir" 2>> "$dir/service.log")
+  effort_code=$?
+  effort_level=""
+  case $effort_code:$effort in
+    0:low | 0:medium | 0:high | 0:xhigh | 0:max)
+      effort_level=$effort
+      export DOABLE_CODE_AGENT_EFFORT="$effort"
+      unset CLAUDE_CODE_EFFORT_LEVEL
+      ;;
+    0:${MACHINE_OWN_EFFORT})
+      export DOABLE_CODE_AGENT_EFFORT=${MACHINE_OWN_EFFORT}
+      own_effort_level_back
+      ;;
+    0:${NO_EFFORT_OPTION})
+      unset DOABLE_CODE_AGENT_EFFORT
+      own_effort_level_back
+      ;;
+    *)
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) session-effort: the step failed with code $effort_code: no session starts, and the next try is in 30 minutes" >> "$dir/service.log"
+      ${ASKED_SLEEP}
+      continue
+      ;;
+  esac
+`;
+}
+
+// The start script. `service` is null in a script with no step before or after a session and no page (the tests of the
+// session's command line). Else it gives `node` (findNode), the installed plugin to update (`update`, see
+// afterSessionStep), and the page (`page`, see pageStart). Keep the session's command line's start as it is,
+// `<claude> -p [--plugin-dir <folder>] --permission-mode bypassPermissions --chrome`: start reads an older start script
+// by it (scriptEnvironment). --effort comes after it.
 export function runScript({ dir, folder, claude, path, wake, pluginDir = null, service = null }) {
   const plugin = pluginDir ? `--plugin-dir ${shellQuote(pluginDir)} ` : "";
   const wakeLock = wake ? "/usr/bin/caffeinate -i -s " : "";
@@ -296,16 +377,21 @@ export function runScript({ dir, folder, claude, path, wake, pluginDir = null, s
   const disallowed = ASKING_TOOLS.map(shellQuote).join(" ");
   let start = "";
   let before = "";
+  let effortOption = "";
+  let effortLine = "";
   let after = `  [ -e "$dir/stopped" ] && break
   sleep ${RESTART_WAIT_S}
 `;
   let end = "";
   if (service !== null) {
-    start = pageStart(service.node, dir, service.page);
+    start = `${EFFORT_START}${pageStart(service.node, dir, service.page)}`;
     before = `${service.page === null ? "" : pageCheck(service.node)}  # The size of the session's output before this session: update-request reads only what this session adds.
   from=0
   [ -f "$dir/session.jsonl" ] && from=$(wc -c < "$dir/session.jsonl" | tr -d ' ')
-`;
+${effortStep(service.node)}`;
+    // Two words, --effort and the level, for a level; none for the machine's own setting.
+    effortOption = '${effort_level:+--effort "$effort_level"} ';
+    effortLine = `  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the session runs at the effort $effort" >> "$dir/service.log"\n`;
     after = afterSessionStep(service.node, service.update);
     // The loop ended (the stop file): the page stops too.
     end = `${shellQuote(service.node)} ${shellQuote(SCRIPT)} stop-page --dir "$dir" >> "$dir/service.log" 2>&1\n`;
@@ -328,7 +414,7 @@ ${start}while [ ! -e "$dir/stopped" ]; do
     mv -f "$dir/session.jsonl" "$dir/session.1.jsonl"
   fi
 ${before}  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the serving session starts" >> "$dir/service.log"
-  ${wakeLock}${shellQuote(claude)} -p ${plugin}--permission-mode bypassPermissions --chrome --disallowedTools ${disallowed} --output-format stream-json --verbose < "$dir/prompt.md" >> "$dir/session.jsonl" 2>&1
+${effortLine}  ${wakeLock}${shellQuote(claude)} -p ${plugin}--permission-mode bypassPermissions --chrome ${effortOption}--disallowedTools ${disallowed} --output-format stream-json --verbose < "$dir/prompt.md" >> "$dir/session.jsonl" 2>&1
   # Kept on the next line: each later command, and each command substitution such as $(date), sets $? again.
   session_code=$?
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the serving session ended with code $session_code" >> "$dir/service.log"
@@ -658,8 +744,31 @@ const ASKED_NEXT = {
 const INSTALL_PATH_NOTE =
   "Each update of the plugin, a self-update too, changes its folder: run these commands from the installPath that `claude plugin list --json` names at that time.";
 
+// By a rename: the after-session step writes the effort to config.json while the page and `status` can read it, and
+// they must never find it half written.
 function writeConfig(dir, config) {
-  writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  const next = join(dir, "config.json.next");
+  writeFileSync(next, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  renameSync(next, join(dir, "config.json"));
+}
+
+// The effort of config.json (README, "Effort"): one of CODE_AGENT_EFFORTS, or xhigh when it holds none (a setup of
+// plugin 0.6.4 or older, or one that a person changed). Another value fails: the start script then starts no session.
+// Only setup and the after-session step write it, setup from the earlier config.json and the step from Doable's ask.
+function effortOf(config) {
+  if (!Object.hasOwn(config, "effort")) return DEFAULT_EFFORT;
+  if (!CODE_AGENT_EFFORTS.includes(config.effort)) {
+    fail(
+      `config.json holds the effort ${JSON.stringify(config.effort).slice(0, 40)}, which is not one of ${CODE_AGENT_EFFORTS.join(", ")}. Remove its "effort" key: the session then runs at ${DEFAULT_EFFORT}, and Doable asks for its organization's effort at the session's first wait for a request (README, "Effort").`,
+    );
+  }
+  return config.effort;
+}
+
+// What `status` says of the effort of config.json.
+function effortWords(effort) {
+  const which = effort === MACHINE_OWN_EFFORT ? `${MACHINE_OWN_EFFORT}, the machine's own Claude Code setting (no --effort)` : effort;
+  return `Effort: ${which}. Doable's feature admins choose it in Doable's Settings > Code agent; when they change it, Doable asks for a new session at its next wait for a request, and service.log names the effort of each session (README, "Effort").`;
 }
 
 // config.json of a machine that setup set up, and whether plugin 0.5.0's setup wrote it. That setup kept only the
@@ -792,44 +901,64 @@ function toolText(content) {
     .join("\n");
 }
 
-// The first sentence of Doable MCP's ask, with the version that Doable needs: a contract with Doable MCP.
-const ASK_SENTENCE = /^Doable needs the plugin (\d+\.\d+\.\d+) on this machine\./;
+// The first sentences of Doable MCP's two asks: for a newer plugin, with the version that Doable needs, and for a new
+// session, with the effort that Doable asks for. Each is a contract with Doable MCP that never changes.
+const UPDATE_SENTENCE = /^Doable needs the plugin (\d+\.\d+\.\d+) on this machine\./;
+const RESTART_SENTENCE = /^Doable asks for a new session at the effort ([a-z_]+)\./;
 
-// The version that one answer of the wait for a request asks for, or null. Doable MCP's ask is the words "Doable needs
-// the plugin 0.6.4 on this machine. End the session now, ...". Claude Code gives the session, and writes in its output,
-// the answer's structured content as compact JSON: {"request":null,"capabilities_missing":false,"update":"Doable needs
-// the plugin 0.6.4 on this machine. ..."}. A client that passes only the answer's text block gives the words alone.
-// So the ask is a text that starts with that sentence, or a JSON record with no request (`request` null or absent)
-// whose `update` is a text that starts with it. A record that holds a request is never the ask, whatever its texts
-// hold: the same words in a request's text are the asker's words, not Doable's ask.
-function updateVersion(text) {
-  const words = ASK_SENTENCE.exec(text.trim());
-  if (words !== null) return words[1];
+// What one answer of the wait for a request asks for, as { update, restart }: the version of Doable's ask for a newer
+// plugin, and the effort of its ask for a new session, each null when the answer does not ask for it. `text` is the
+// text of the call's result. The service's steps and the page (code-agent-page.mjs) read the answers with this one
+// function. Doable MCP's ask for a newer plugin is the words "Doable needs the plugin 0.6.5 on this machine. End the
+// session now, ...", and its ask for a new session the words "Doable asks for a new session at the effort high. End the
+// session now, ...". Claude Code gives the session, and writes in its output, the answer's structured content as compact
+// JSON: {"request":null,"capabilities_missing":false,"update":"Doable needs the plugin 0.6.5 on this machine. ..."}, or
+// with "restart":"Doable asks for a new session at the effort high. ..." in place of `update`. A client that passes
+// only the answer's text block gives the words alone. So an ask is a text that starts with its sentence, or a JSON record
+// with no request (`request` null or absent) whose `update` or `restart` is a text that starts with it. A record that
+// holds a request is never an ask, whatever its texts hold: the same words in a request's text are the asker's words,
+// not Doable's ask. An effort that is not one of CODE_AGENT_EFFORTS is no ask.
+export function waitAnswerAsk(text) {
+  const none = { update: null, restart: null };
+  const words = text.trim();
+  if (UPDATE_SENTENCE.test(words) || RESTART_SENTENCE.test(words)) return { update: releaseIn(words), restart: effortIn(words) };
   let answer;
   try {
     answer = JSON.parse(text);
   } catch (error) {
     // Not JSON, and not the words: a text of another kind.
-    if (error instanceof SyntaxError) return null;
+    if (error instanceof SyntaxError) return none;
     throw error;
   }
-  if (answer === null || typeof answer !== "object" || Array.isArray(answer)) return null;
-  if (Object.hasOwn(answer, "request") && answer.request !== null) return null;
-  if (typeof answer.update !== "string") return null;
-  return ASK_SENTENCE.exec(answer.update)?.[1] ?? null;
+  if (answer === null || typeof answer !== "object" || Array.isArray(answer)) return none;
+  if (Object.hasOwn(answer, "request") && answer.request !== null) return none;
+  return {
+    update: typeof answer.update === "string" ? releaseIn(answer.update) : null,
+    restart: typeof answer.restart === "string" ? effortIn(answer.restart) : null,
+  };
+}
+
+function releaseIn(words) {
+  return UPDATE_SENTENCE.exec(words)?.[1] ?? null;
+}
+
+function effortIn(words) {
+  const effort = RESTART_SENTENCE.exec(words)?.[1];
+  return effort !== undefined && CODE_AGENT_EFFORTS.includes(effort) ? effort : null;
 }
 
 // What the output of a serving session (`claude -p --output-format stream-json`) says about its start: the permission
 // mode of its `system` `init` line (null when the output has none), the name of the first wait tool whose call
-// returned with no error (null when none did), and the version that Doable asked for in that call's answer (null when it
-// asked for none). Claude Code writes the line of a call before it checks the call's permission and before the call
-// runs: only the call's result (a `tool_result` with the call's id) says that the session waits. The result of a
-// refused call, or of a call that Doable refused (for example a revoked key), has `"is_error": true`. The init line also
-// names each tool, so a tool's name alone says nothing.
+// returned with no error (null when none did), and the version and the effort that Doable asked for in that call's
+// answer (waitAnswerAsk; each null when it asked for none). Claude Code writes the line of a call before it checks the
+// call's permission and before the call runs: only the call's result (a `tool_result` with the call's id) says that the
+// session waits. The result of a refused call, or of a call that Doable refused (for example a revoked key), has
+// `"is_error": true`. The init line also names each tool, so a tool's name alone says nothing.
 function sessionStart(output) {
   let permissionMode = null;
   let waitTool = null;
   let updateAsked = null;
+  let restartAsked = null;
   const waitCalls = new Map();
   for (const line of output.split("\n")) {
     let event;
@@ -848,11 +977,11 @@ function sessionStart(output) {
       if (part.type === "tool_use" && WAIT_TOOL.test(part.name)) waitCalls.set(part.id, part.name);
       if (part.type === "tool_result" && waitCalls.has(part.tool_use_id) && part.is_error !== true && waitTool === null) {
         waitTool = waitCalls.get(part.tool_use_id);
-        updateAsked = updateVersion(toolText(part.content));
+        ({ update: updateAsked, restart: restartAsked } = waitAnswerAsk(toolText(part.content)));
       }
     }
   }
-  return { permissionMode, waitTool, updateAsked };
+  return { permissionMode, waitTool, updateAsked, restartAsked };
 }
 
 // The text of one result event of Claude Code, as { error, lines }, or null when it has none. A result has its text in
@@ -973,12 +1102,14 @@ function notWaitingWords({ ended, why }, dir) {
 // `selfUpdate` is the machine's self-update: "on", "off" or "development folder" (selfUpdateOf).
 function printStart(seen, dir, print, selfUpdate) {
   if (seen === null) return;
-  const { permissionMode, waitTool, updateAsked } = seen;
+  const { permissionMode, waitTool, updateAsked, restartAsked } = seen;
   if (waitTool === null) print(notWaitingWords(seen, dir));
-  // Doable records no machine whose wait it answers with its ask: the session ended, and it is not connected.
+  // Doable records no machine whose wait it answers with its ask for a newer plugin: the session ended, and it is not
+  // connected. An ask for a new session ends the session too, and the start script starts the next one at once.
   else if (updateAsked !== null) {
     print(`Doable needs the plugin ${updateAsked} on this machine, so the session ended at its first wait for a request. ${ASKED_NEXT[selfUpdate]}`);
-  } else if (waitTool === PLUGIN_WAIT_TOOL) print("It is connected: it waits for Doable's requests.");
+  } else if (restartAsked !== null) print(`Doable asked for a new session at the effort ${restartAsked}: the start script starts it now.`);
+  else if (waitTool === PLUGIN_WAIT_TOOL) print("It is connected: it waits for Doable's requests.");
   if (waitTool !== null && waitTool !== PLUGIN_WAIT_TOOL) {
     print(
       `It waits for Doable's requests through another Doable MCP server of your Claude Code settings (its tool ${waitTool}), not through the plugin's server, so it does not use this setup's key and machine name. Remove that server (README, "With nobody at the terminal"), then run stop and start.`,
@@ -1031,7 +1162,9 @@ export function setup(options, env, print = console.log, mask = maskBasic) {
   const saved = existsSync(join(dir, "config.json")) ? JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) : {};
   const page = options.page ?? pageOf(saved).on;
   const pagePort = options.pagePort ?? pageOf(saved).port;
-  const config = { folder: folderPath, machine, autoUpdate, page, pagePort, ...runEnvironment(env) };
+  // The effort too: Doable chose it (README, "Effort"), and no option of setup does.
+  const effort = effortOf(saved);
+  const config = { folder: folderPath, machine, autoUpdate, page, pagePort, effort, ...runEnvironment(env) };
   const node = findNode(config.path);
   const update = pluginToUpdate(config, env);
 
@@ -1100,6 +1233,8 @@ export function start(machine, env, print = console.log, { autoUpdate, page, pag
   checkNotRunning(env, machine, dir);
   const chosen = chosenBrowser(env);
   const { config, fromOlderSetup } = savedConfig(dir, env);
+  // start keeps the effort of config.json, and refuses one that the start script would refuse before each session.
+  effortOf(config);
   if (autoUpdate !== undefined) config.autoUpdate = autoUpdate;
   if (page !== undefined) config.page = page;
   if (pagePort !== undefined) config.pagePort = pagePort;
@@ -1183,6 +1318,7 @@ export function status(machine, env, print = console.log) {
   print(`Code agent "${machine}": ${state}.`);
   print(SELF_UPDATE_WORDS[selfUpdateState(machine, env)](machine));
   print(pageState(dir, machine, state));
+  print(effortWords(effortOf(setupConfig(machine, env))));
   const asked = askedRelease(dir);
   if (asked !== null) {
     print(`Doable asked for the plugin ${asked} at ${statSync(join(dir, UPDATE_ASKED)).mtime.toISOString()}: service.log says what the start script did.`);
@@ -1366,10 +1502,12 @@ export function checkPage({ dir }, print, mask) {
   return PAGE_NOT_RUNNING;
 }
 
-// The version that Doable asked for in the output of a serving session (as sessionStart reads it): the last answer of a
-// wait for a request that returned with no error and that is Doable's ask (updateVersion); null when none is.
-function askedVersion(output) {
-  let version = null;
+// What Doable asked for in the output of a serving session (as sessionStart reads it), as { update, restart }: the
+// version and the effort of the last answers of a wait for a request that returned with no error and that are Doable's
+// asks (waitAnswerAsk); each null when none is.
+function asksIn(output) {
+  let update = null;
+  let restart = null;
   const waitCalls = new Set();
   for (const line of output.split("\n")) {
     let event;
@@ -1385,26 +1523,78 @@ function askedVersion(output) {
     for (const part of content) {
       if (part?.type === "tool_use" && WAIT_TOOL.test(part.name)) waitCalls.add(part.id);
       if (part?.type === "tool_result" && waitCalls.has(part.tool_use_id) && part.is_error !== true) {
-        version = updateVersion(toolText(part.content)) ?? version;
+        const asked = waitAnswerAsk(toolText(part.content));
+        update = asked.update ?? update;
+        restart = asked.restart ?? restart;
       }
     }
   }
-  return version;
+  return { update, restart };
 }
 
-// `update-request`: the start script's step after each session. It reads the session's output after its first `from`
-// bytes. When a wait got Doable's ask for a release above this one, it keeps the asked version in `update-asked` and
-// prints a line for service.log. With self-update on (`plugin` and `scope` given), it then updates the plugin
-// (selfUpdate), and returns NEW_START_SCRIPT when a new release wrote the start script. When this machine still runs a
-// lower release, or with self-update off or a development folder, it prints that a person must act and returns
-// ASKED_WAIT: the next session starts 30 minutes later. It returns 0 when Doable did not ask.
-export function updateRequest({ dir, from, plugin, scope }, env, print, mask) {
+// What `--ran-at` takes: what `session-effort` prints.
+const SESSION_EFFORTS = [...CODE_AGENT_EFFORTS, NO_EFFORT_OPTION];
+const LOG_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
+
+// The time (ms) of the last new session that Doable asked for and that the after-session step took (EFFORT_RESTART),
+// or null when it took none.
+function lastEffortRestart(dir) {
+  const file = join(dir, EFFORT_RESTART);
+  if (!existsSync(file)) return null;
+  const text = readFileSync(file, "utf8").trim();
+  if (!LOG_TIME.test(text)) fail(`${file} does not hold a time (YYYY-MM-DDTHH:MM:SSZ): ${JSON.stringify(text.slice(0, 40))}.`);
+  return Date.parse(text);
+}
+
+// The after-session step's part for Doable's ask for a new session at `effort`, after a session that ran at `ranAt` (what
+// session-effort printed for it). It takes the ask: it writes the effort to config.json, the time to EFFORT_RESTART,
+// and one line to service.log, and returns NEW_SESSION_AT_EFFORT (the next session starts at once). It does not take it,
+// and returns ASKED_WAIT (the next session starts in 30 minutes, at the same effort), when Doable asks for the effort
+// that the session ran at (a fault: Doable asks only a session that runs at another effort), or less than
+// EFFORT_RESTART_BOUND_MS after the last ask that it took (a time that is later than now, after the clock went back,
+// does not count): one session must not follow another without end.
+function effortRestart({ dir, config, effort, ranAt }, print) {
+  const asked = `${logTime()} Doable asked for a new session at the effort ${effort}`;
+  if (effort === ranAt) {
+    print(
+      `${asked}, but the session ran at that effort: this step does not take the ask, and the next session starts in 30 minutes, at the same effort. If service.log says this again, tell the Doable team (README, "Effort").`,
+    );
+    return ASKED_WAIT;
+  }
+  const now = Date.now();
+  const last = lastEffortRestart(dir);
+  if (last !== null && now >= last && now - last < EFFORT_RESTART_BOUND_MS) {
+    print(
+      `${asked}, less than 10 minutes after the last new session that it asked for (${new Date(last).toISOString()}): this step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`,
+    );
+    return ASKED_WAIT;
+  }
+  writeConfig(dir, { ...config, effort });
+  const next = join(dir, `${EFFORT_RESTART}.next`);
+  writeFileSync(next, `${new Date(now).toISOString()}\n`, { mode: 0o600 });
+  renameSync(next, join(dir, EFFORT_RESTART));
+  print(`${asked}: the next session runs at ${effort}.`);
+  return NEW_SESSION_AT_EFFORT;
+}
+
+// `update-request`: the start script's step after each session, which ran at the effort `ranAt` (what session-effort
+// printed for it). It reads the session's output after its first `from` bytes. When a wait got Doable's ask for a
+// release above this one, it keeps the asked version in `update-asked` and prints a line for service.log. With
+// self-update on (`plugin` and `scope` given), it then updates the plugin (selfUpdate), and returns NEW_START_SCRIPT when
+// a new release wrote the start script. When this machine still runs a lower release, or with self-update off or a
+// development folder, it prints that a person must act and returns ASKED_WAIT: the next session starts 30 minutes
+// later. Else, when a wait got Doable's ask for a new session at another effort, it returns what effortRestart returns.
+// It returns 0 when Doable did not ask.
+export function updateRequest({ dir, from, ranAt, plugin, scope }, env, print, mask) {
   const config = machineConfig(dir);
   if (!Number.isInteger(from)) fail("--from must be a whole number of bytes.");
+  if (!SESSION_EFFORTS.includes(ranAt)) fail(`--ran-at must be what session-effort printed for the session: one of ${SESSION_EFFORTS.join(", ")}.`);
   const updating = plugin !== undefined || scope !== undefined;
   if (updating) checkUpdateTarget(plugin, scope);
-  const asked = askedVersion(outputAfter(join(dir, "session.jsonl"), from));
-  if (asked === null) return 0;
+  const asks = asksIn(outputAfter(join(dir, "session.jsonl"), from));
+  // An ask for a newer plugin wins over an ask for a new session: Doable MCP gives only the first when Doable asks both.
+  if (asks.update === null) return asks.restart === null ? 0 : effortRestart({ dir, config, effort: asks.restart, ranAt }, print);
+  const asked = asks.update;
   const own = ownVersion();
   print(`${logTime()} Doable asked for the plugin ${asked}; this release is ${own}.`);
   // Doable asks only a machine whose release is lower than the one that it needs.
@@ -1424,6 +1614,26 @@ export function updateRequest({ dir, from, plugin, scope }, env, print, mask) {
   return ASKED_WAIT;
 }
 
+// `session-effort`: the start script's step before each session. It returns what the session runs at (README,
+// "Effort"), from config.json (effortOf): a level of `claude --effort`; `claude_code`, the machine's own Claude Code
+// setting; or `unsupported` when the session runs at a level but the installed Claude Code does not list --effort in
+// `claude --help` (run with a time limit). Then it also prints, with `log`, one line for service.log that says to update
+// Claude Code. It fails for an effort of config.json that is not one of CODE_AGENT_EFFORTS, and when `claude --help`
+// fails (its last lines masked with `mask`): the start script then starts no session.
+export function sessionEffort({ dir }, env, log, mask) {
+  const config = machineConfig(dir);
+  const effort = effortOf(config);
+  if (effort === MACHINE_OWN_EFFORT) return effort;
+  const help = limitedRun(config.claude, ["--help"], { cwd: config.folder, seconds: LIST_LIMIT_S, env });
+  const failed = failureWords(help, LIST_LIMIT_S, mask);
+  if (failed !== null) fail(`\`claude --help\` ${failed}: it says whether Claude Code takes --effort.`);
+  if (EFFORT_OPTION.test(help.stdout.replace(COLORS, ""))) return effort;
+  log(
+    `${logTime()} session-effort: Claude Code (${config.claude}) does not list --effort in \`claude --help\`, so the session runs at Claude Code's own effort setting, not at ${effort}, and Doable gets no effort and asks for none. Update Claude Code (README, "Effort").`,
+  );
+  return NO_EFFORT_OPTION;
+}
+
 // The options that each command takes. A command refuses an option of another command, and names the options that it
 // takes: it would not use that option, and the person would think that it did (for example the page command's --port,
 // given to start to move the service's page). main refuses a command that this list does not name.
@@ -1435,7 +1645,8 @@ const COMMAND_OPTIONS = {
   remove: ["--machine"],
   page: ["--machine", "--port", "--pid-file"],
   browser: [],
-  "update-request": ["--dir", "--from", "--plugin", "--scope"],
+  "session-effort": ["--dir"],
+  "update-request": ["--dir", "--from", "--ran-at", "--plugin", "--scope"],
   "write-start-script": ["--dir"],
   "stop-page": ["--dir"],
   "check-page": ["--dir"],
@@ -1469,6 +1680,7 @@ export function parseArgs(argv) {
     else if (name === "--plugin") options.plugin = value;
     else if (name === "--scope") options.scope = value;
     else if (name === "--from") options.from = byteCount(value);
+    else if (name === "--ran-at") options.ranAt = value;
     else fail(`Unknown option ${name}.`);
     i += 2;
   }
@@ -1513,6 +1725,11 @@ async function main() {
     // The page's mask, loaded only for this command, as for `page`.
     const { maskSecrets } = await import("./code-agent-page.mjs");
     process.exitCode = updateRequest(options, env, console.log, (text) => maskSecrets(text));
+  } else if (command === "session-effort") {
+    // Its one line on stdout is the start script's value; its lines for service.log go to stderr. The page's mask for
+    // the last lines of a `claude --help` that failed, loaded only for this command, as for `page`.
+    const { maskSecrets } = await import("./code-agent-page.mjs");
+    console.log(sessionEffort(options, env, console.error, (text) => maskSecrets(text)));
   } else if (command === "write-start-script") writeStartScript(options, env);
   else if (command === "stop-page") stopPageStep(options, console.log);
   else if (command === "check-page") {

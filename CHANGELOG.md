@@ -9,6 +9,72 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.5] - 2026-11-30
+
+The Always on sessions run at the effort that Doable's feature admins choose for the organization in
+Doable's Settings > Code agent: `xhigh` by default, or `low`, `medium`, `high`, `max`, or
+`claude_code` (the machine's own Claude Code setting). No command on the machine sets it. A machine
+of 0.6.4 that updates to 0.6.5 runs at `xhigh` with no new setup, and then at its organization's
+effort. Release order: the Doable server and the Doable MCP that give the `restart` answer go to
+production first; no 0.6.5 session may start before that Doable MCP, because a session keeps the
+tool schemas of its start.
+
+### Added
+
+- The start script reads the session's effort before each session with the new step
+  `session-effort --dir DIR`: the `effort` of the machine's `config.json` (`xhigh` when it holds
+  none), or `unsupported` when the installed Claude Code does not list `--effort` in
+  `claude --help` (then one `service.log` line says to update Claude Code). For a level, the
+  session gets `--effort <level>` after `--chrome`, `DOABLE_CODE_AGENT_EFFORT=<level>`, and no
+  `CLAUDE_CODE_EFFORT_LEVEL` (which would win over `--effort`). For `claude_code`, it gets
+  `DOABLE_CODE_AGENT_EFFORT=claude_code`, no `--effort`, and the start script's own
+  `CLAUDE_CODE_EFFORT_LEVEL`. For `unsupported`, it gets no `DOABLE_CODE_AGENT_EFFORT`, no
+  `--effort`, and the start script's own `CLAUDE_CODE_EFFORT_LEVEL`. A `config.json` effort outside the six values, or a `claude --help` that fails,
+  starts no session: `service.log` says why, and the next try is 30 minutes later. A new effort
+  needs no new start script.
+- The bundled `.mcp.json` sends `X-Doable-Code-Agent-Effort: ${DOABLE_CODE_AGENT_EFFORT:-}`: Doable
+  MCP gives the effort to Doable with each wait for a request. A session that a person starts by
+  hand has no `DOABLE_CODE_AGENT_EFFORT`, sends no effort, and is never asked for a new session.
+- When Doable asks for a new session at another effort (the wait's answer has no request, and its
+  `restart` starts with "Doable asks for a new session at the effort <effort>."), the session ends
+  at once. The step after the session (`update-request`, with the new `--ran-at <effort>`) reads
+  that answer in `session.jsonl`, writes the effort to `config.json` and the time to
+  `effort-restart` in the machine's folder, writes "Doable asked for a new session at the effort
+  <effort>: the next session runs at <effort>." to `service.log`, and ends with the new exit code
+  6: the next session starts at once. It does not take an ask for the effort that the session ran
+  at, or one less than 10 minutes after the last one that it took: then the next session starts 30
+  minutes later, at the same effort. An ask for a newer plugin wins over an ask for a new session.
+  One function of the service script (`waitAnswerAsk`) reads both asks for the steps, for the
+  first check of setup and `start`, and for the page.
+- `service.log` gets "the session runs at the effort <effort>" after each "the serving session
+  starts". setup and `start` say "Doable asked for a new session at the effort <effort>: the start
+  script starts it now." when the first wait got that ask. `status` prints the effort.
+- The page shows the effort of the newest session in its header, read-only, with where it is set,
+  and a session that ended at the ask as "ended at Doable's ask for a new session at the effort
+  <effort>" ("New effort" in the Sessions tab).
+- The `doable-code-agent` skill ends the session at once at a wait answer with `restart`, with one
+  line that names the effort and no other tool call, as for `update`.
+
+### Changed
+
+- `config.json` gains `effort`; setup keeps the `effort` of a saved `config.json`, as it keeps
+  `page` and `pagePort`, and setup, `start`, `status` and `session-effort` refuse a value outside
+  the six. Each write of `config.json` is a rename, because the step after a session now writes it
+  while the page can read it.
+- The page reads Doable's asks with the service script's function, not with a copy of its own.
+
+### Known limits
+
+- Doable and the page show the effort that Doable asks for. A Claude Code settings file, a
+  `CLAUDE_CODE_EFFORT_LEVEL` from an admin's managed settings, or a limit of the customer's Claude
+  organization can still change the effort at which a session really runs, and nothing records it.
+- A second change of the effort in 10 minutes reaches a machine about 30 minutes later.
+- When a new session needs more than 90 seconds to start, Doable's chats show no connected code
+  agent until it calls.
+- On a machine without launchd, after a self-update's exec, a session at `claude_code` does not get
+  back a `CLAUDE_CODE_EFFORT_LEVEL` of the first start script's environment when an earlier
+  session of that start script ran at a level.
+
 ## [0.6.4] - 2026-11-27
 
 The code agent's page runs as part of the Always on service, on by default. A person no longer

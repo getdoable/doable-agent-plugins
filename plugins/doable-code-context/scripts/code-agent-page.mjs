@@ -33,7 +33,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-import { ANY_DOABLE_KEY, DEFAULT_PAGE_PORT, pageSetting, selfUpdateState, serviceDir, serviceState } from "./code-agent-service.mjs";
+import { ANY_DOABLE_KEY, DEFAULT_PAGE_PORT, pageSetting, selfUpdateState, serviceDir, serviceState, waitAnswerAsk } from "./code-agent-service.mjs";
 
 // The port of the page command with no --port: the port of the page that the start script runs with no --page-port.
 export const DEFAULT_PORT = DEFAULT_PAGE_PORT;
@@ -43,8 +43,6 @@ const SERVICE_LOG = "service.log";
 // The version that Doable asked this machine for last, while the machine runs a lower release (code-agent-service.mjs).
 const UPDATE_ASKED = "update-asked";
 const VERSION = /^\d+\.\d+\.\d+$/;
-// The first sentence of Doable's ask for a newer plugin, in the answer of a wait for a request (code-agent-service.mjs).
-const ASK_SENTENCE = /^Doable needs the plugin (\d+\.\d+\.\d+) on this machine\./;
 const MASK = "****";
 // How many steps the page keeps for each request and for each session's start, and how many lines for each request:
 // it keeps the newest and says how many earlier ones it left out.
@@ -82,8 +80,10 @@ const QUESTION_WAIT_MS = 24 * 60 * 60 * 1000;
 const EXPIRED = "probably expired: no answer in 24 hours";
 // The three Doable MCP tools of a machine, under any server name (mcp__doable__..., mcp__plugin_doable-code-context_doable__...).
 const DOABLE_TOOL = /^mcp__.+__(wait_for_code_agent_request|update_code_agent_request|read_code_agent_mail)$/;
-// A line that the start script writes to service.log before and after each session.
+// A line that the start script writes to service.log before and after each session, and the line after the start
+// that names the session's effort (what the service's session-effort printed for it).
 const SERVICE_LINE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) the serving session (?:(starts)|ended with code (\d+))$/;
+const EFFORT_LINE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) the session runs at the effort ([a-z_]+)$/;
 const EXIT_WORDS = { 0: "no error", 130: "it was interrupted", 137: "it was killed", 143: "it was stopped" };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -235,12 +235,13 @@ function newSession(init) {
     result: null,
     planLimit: null,
     // Its calls of the wait for a request, whether one of them returned with no error, the waits that failed since the
-    // last one that returned (the session gets no request while they fail), and the version that Doable asked for in a
-    // wait's answer (then the session ends).
+    // last one that returned (the session gets no request while they fail), and the version and the effort that Doable
+    // asked for in a wait's answer (then the session ends).
     waits: 0,
     waited: false,
     failedWaits: 0,
     updateAsked: null,
+    restartAsked: null,
     requestIds: [],
     failedCalls: [],
     steps: [],
@@ -342,15 +343,6 @@ function parseJson(text) {
     if (error instanceof SyntaxError) return null;
     throw error;
   }
-}
-
-// The version that a wait's answer asks for (the service's updateVersion reads it the same way): the ask's words alone,
-// or a JSON record with no request whose `update` starts with them. A record that holds a request is never the ask.
-function askedVersion(words, answer) {
-  const alone = ASK_SENTENCE.exec(words.trim());
-  if (alone !== null) return alone[1];
-  if (!isEvent(answer) || answer.request != null || typeof answer.update !== "string") return null;
-  return ASK_SENTENCE.exec(answer.update)?.[1] ?? null;
 }
 
 // What the page shows of one tool call: the file, the pattern, the description and the command, or the URL.
@@ -500,10 +492,12 @@ function toolResult(state, session, part, at) {
     }
     session.waited = true;
     session.failedWaits = 0;
-    const answer = parseJson(words);
-    const task = answer?.request;
+    const task = parseJson(words)?.request;
     if (!isTask(task)) {
-      session.updateAsked = askedVersion(words, answer) ?? session.updateAsked;
+      // Doable's ask for a newer plugin or for a new session, which the service's steps read the same way.
+      const asked = waitAnswerAsk(words);
+      session.updateAsked = asked.update ?? session.updateAsked;
+      session.restartAsked = asked.restart ?? session.restartAsked;
       return;
     }
     const request = requestOf(state, task.id);
@@ -733,11 +727,13 @@ export class SessionLogs {
   }
 }
 
-// service.log, read again when it changed: its lines, and the start and end of each session.
+// service.log, read again when it changed: its lines, the start and end of each session, and the effort of the newest
+// session that the start script started ({ value, at }: the effort line after the last start line), or null when no
+// such line came after it (a start script of plugin 0.6.4 or older, or no session yet).
 class ServiceLog {
   constructor(path) {
     this.path = path;
-    this.value = { key: null, lines: [], entries: [] };
+    this.value = { key: null, lines: [], entries: [], effort: null };
   }
 
   read() {
@@ -746,11 +742,17 @@ class ServiceLog {
     if (key === this.value.key) return this.value;
     const lines = stat === null ? [] : readFileSync(this.path, "utf8").split("\n").filter((line) => line.trim());
     const entries = [];
+    let effort = null;
     for (const line of lines) {
       const match = SERVICE_LINE.exec(line.trim());
-      if (match) entries.push({ at: Date.parse(match[1]), kind: match[2] ? "start" : "end", code: match[3] === undefined ? null : Number(match[3]) });
+      if (match) {
+        entries.push({ at: Date.parse(match[1]), kind: match[2] ? "start" : "end", code: match[3] === undefined ? null : Number(match[3]) });
+        if (match[2]) effort = null;
+      }
+      const ran = EFFORT_LINE.exec(line.trim());
+      if (ran) effort = { value: ran[2], at: new Date(Date.parse(ran[1])).toISOString() };
     }
-    this.value = { key, lines, entries };
+    this.value = { key, lines, entries, effort };
     return this.value;
   }
 }
@@ -817,9 +819,18 @@ function pairWithServiceLog(sessions, entries) {
   });
 }
 
+// The words of Doable's ask at which a session ended: for a newer plugin, which wins (Doable MCP gives only that one when
+// Doable asks both), or for a new session at another effort. Null when it asked for neither.
+function askWords(session) {
+  if (session.updateAsked !== null) return `the plugin ${session.updateAsked}`;
+  if (session.restartAsked !== null) return `a new session at the effort ${session.restartAsked}`;
+  return null;
+}
+
 function endingWords(session, end) {
   const words = [];
-  if (session.updateAsked !== null) words.push(`Doable asked for the plugin ${session.updateAsked}, and the session ended at that ask.`);
+  const asked = askWords(session);
+  if (asked !== null) words.push(`Doable asked for ${asked}, and the session ended at that ask.`);
   if (session.result !== null) {
     const { kind, isError } = session.result;
     // `success` with is_error (for example at a plan limit), or an error kind such as error_during_execution.
@@ -836,7 +847,8 @@ function endingWords(session, end) {
 
 // How a session ended, in a few words: the line of a session in the list.
 function shortEnding(session, end) {
-  if (session.updateAsked !== null) return `ended at Doable's ask for the plugin ${session.updateAsked}`;
+  const asked = askWords(session);
+  if (asked !== null) return `ended at Doable's ask for ${asked}`;
   if (session.result !== null) {
     if (session.planLimit?.status === "rejected") return "stopped at the plan limit";
     return session.result.isError || session.result.kind !== "success" ? "stopped with an error" : "ended its turn";
@@ -880,6 +892,7 @@ function sessionView(session, pair, ended, fileTime, mask, n, ref, withSteps) {
     waited: session.waited,
     failedWaits: session.failedWaits,
     updateAsked: session.updateAsked,
+    restartAsked: session.restartAsked,
     requests: session.requestIds.length,
     failedCalls: session.failedCalls.map((call) => ({ at: call.at, what: call.what, text: cut(mask(call.text ?? ""), REASON_CHARS) })),
     stepCount: session.steps.length + session.stepsLeftOut,
@@ -1122,7 +1135,7 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
       return maskAll(
         {
           machine,
-          service: { state: service, selfUpdate, askedUpdate: asked, page, lastActivity: currentLogTime },
+          service: { state: service, selfUpdate, askedUpdate: asked, page, lastActivity: currentLogTime, effort: serviceLog.effort },
           logFound,
           serving,
           session: last >= 0 ? sessionAt(last, false) : null,
@@ -1523,6 +1536,8 @@ h1 { margin: 0; font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
 .state-words { color: var(--muted); }
 ul.facts-line { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; row-gap: 4px; color: var(--muted); font-size: 13px; }
 ul.facts-line li { white-space: nowrap; }
+/* A long fact (the effort and where it is set) wraps: on a phone it is wider than the window. */
+ul.facts-line li.long { white-space: normal; }
 ul.facts-line li + li::before { content: "\00b7"; margin: 0 8px; color: var(--line-strong); }
 ul.facts-line li.flag span { color: var(--warn); background: var(--warn-bg); font-weight: 600; border-radius: 5px; padding: 1px 7px; }
 @media (max-width: 520px) { ul.facts-line { column-gap: 14px; } ul.facts-line li + li::before { content: none; } }
@@ -1690,7 +1705,7 @@ const SERVING = {
   "no log": ["No log yet", "muted", "The serving session has not written anything on this computer. When it runs, its steps show here."],
   "cannot start": ["Cannot start", "bad", "The session ended before it waited for a request, or wrote only errors."],
   "plan limit": ["Plan limit reached", "warn", "The session stopped at the plan limit. The start script starts a new session 5 minutes after one ends."],
-  "between sessions": ["Between sessions", "muted", "The start script starts a new session 5 minutes after one ends, or 30 minutes after one that Doable asked for a plugin that this computer does not run."],
+  "between sessions": ["Between sessions", "muted", "The start script starts a new session 5 minutes after one ends, 30 minutes after one that Doable asked for a plugin that this computer does not run, or at once after one that Doable asked for a new session at another effort."],
   stopped: ["Stopped", "muted", "Someone ran stop. It serves no request until someone runs start."],
   "not running": ["Not running", "bad", "It is set up, but it does not run. Run start to turn it on."],
 };
@@ -1737,6 +1752,10 @@ const EVENT_LABEL = { taken: "The session took it", "taken again": "The session 
 const WHAT = { progress: "progress", question: "question", result: "result", check: "check for an answer",
   "read of the test inbox": "read of the test inbox", "wait for a request": "wait for a request" };
 const PLAN_WORDS = { rejected: "reached", allowed_warning: "near the limit" };
+// The effort of the newest session, as the header shows it: the words for what the service's session-effort printed
+// that are not a level of --effort.
+const EFFORT_WORDS = { claude_code: "the machine's own Claude Code setting", unsupported: "Claude Code's own setting (this Claude Code has no --effort)" };
+const EFFORT_NOTE = "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Code agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
 
 const problem = document.getElementById("problem");
 const updated = document.getElementById("updated");
@@ -2143,6 +2162,10 @@ function renderHeader(data) {
     else if (session.endedAt) fact("Last session ended ", session.endedAt);
   }
   if (data.service.lastActivity) fact("Last activity ", data.service.lastActivity);
+  if (data.service.effort) {
+    const effort = data.service.effort.value;
+    fact("Effort: " + (EFFORT_WORDS[effort] || effort) + ", set in Doable's Settings > Code agent", null, EFFORT_NOTE).className = "long";
+  }
   fact(SELF_UPDATE_SHORT[data.service.selfUpdate] || "Self-update: " + data.service.selfUpdate, null, SELF_UPDATE[data.service.selfUpdate]);
   for (const [text, titleText] of pageFacts(data.service.page, data.machine)) fact(text, null, titleText);
   if (data.service.askedUpdate) {
@@ -2524,6 +2547,7 @@ function sessionTone(session) {
   const how = session.endedHow || "";
   if (how.startsWith("stopped at the plan limit")) return ["Plan limit", "warn"];
   if (how.startsWith("stopped with an error")) return ["Error", "bad"];
+  if (how.startsWith("ended at Doable's ask for a new session")) return ["New effort", "info"];
   if (how.startsWith("ended at Doable's ask")) return ["Update asked", "warn"];
   return ["Ended", "muted"];
 }
