@@ -41,9 +41,15 @@ tool schemas of its start.
   that answer in `session.jsonl`, writes the effort to `config.json` and the time to
   `effort-restart` in the machine's folder, writes "Doable asked for a new session at the effort
   <effort>: the next session runs at <effort>." to `service.log`, and ends with the new exit code
-  6: the next session starts at once. It does not take an ask for the effort that the session ran
-  at, or one less than 10 minutes after the last one that it took: then the next session starts 30
-  minutes later, at the same effort. An ask for a newer plugin wins over an ask for a new session.
+  6: the next session starts at once. New sessions that Doable asks for start at least 10 minutes
+  apart: for an ask less than 10 minutes after the last new session that the step started, the
+  step writes the effort to `config.json` at once, says in `service.log` until when it waits, waits
+  until 10 minutes after that session (with the `sleep` of the start script's `PATH`), then ends
+  with 6. So a second change of the effort in 10 minutes reaches the machine at most 10 minutes
+  after the first one. The step does not take an ask for the effort that the session ran at, or
+  for an effort outside the six (`service.log` says that this plugin does not know it and to update
+  the plugin, and `config.json` does not change): then the next session starts 30 minutes later,
+  at the same effort. An ask for a newer plugin wins over an ask for a new session.
   One function of the service script (`waitAnswerAsk`) reads both asks for the steps, for the
   first check of setup and `start`, and for the page.
 - `service.log` gets "the session runs at the effort <effort>" after each "the serving session
@@ -68,7 +74,10 @@ tool schemas of its start.
 - Doable and the page show the effort that Doable asks for. A Claude Code settings file, a
   `CLAUDE_CODE_EFFORT_LEVEL` from an admin's managed settings, or a limit of the customer's Claude
   organization can still change the effort at which a session really runs, and nothing records it.
-- A second change of the effort in 10 minutes reaches a machine about 30 minutes later.
+- A second change of the effort in 10 minutes reaches a machine up to 10 minutes after the first
+  one, and the machine serves no request until then.
+- A machine whose plugin does not know the effort that Doable asks for serves no request until its
+  plugin is updated or a feature admin chooses another effort.
 - When a new session needs more than 90 seconds to start, Doable's chats show no connected code
   agent until it calls.
 - On a machine without launchd, after a self-update's exec, a session at `claude_code` does not get

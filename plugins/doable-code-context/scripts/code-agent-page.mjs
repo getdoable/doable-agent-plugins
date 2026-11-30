@@ -1705,7 +1705,7 @@ const SERVING = {
   "no log": ["No log yet", "muted", "The serving session has not written anything on this computer. When it runs, its steps show here."],
   "cannot start": ["Cannot start", "bad", "The session ended before it waited for a request, or wrote only errors."],
   "plan limit": ["Plan limit reached", "warn", "The session stopped at the plan limit. The start script starts a new session 5 minutes after one ends."],
-  "between sessions": ["Between sessions", "muted", "The start script starts a new session 5 minutes after one ends, 30 minutes after one that Doable asked for a plugin that this computer does not run, or at once after one that Doable asked for a new session at another effort."],
+  "between sessions": ["Between sessions", "muted", "The start script starts a new session 5 minutes after one ends, 30 minutes after one that Doable asked for a plugin that this computer does not run, or at once after one that Doable asked for a new session at another effort (10 minutes after the last such new session, when that one is more recent)."],
   stopped: ["Stopped", "muted", "Someone ran stop. It serves no request until someone runs start."],
   "not running": ["Not running", "bad", "It is set up, but it does not run. Run start to turn it on."],
 };

@@ -519,13 +519,19 @@ more of your Claude plan. No command on this machine sets it: `status` and the p
   ...". The session ends at once. A session that works on a request, or whose question waits for its
   answer, gets this answer at a wait after its requests end. The start script then writes the new
   effort to `config.json`, `service.log` gets the line "Doable asked for a new session at the effort
-  <effort>: the next session runs at <effort>.", and the next session starts at once. This takes
-  about a minute.
-- So that a fault cannot start one session after another, the start script does not take an ask for
-  the effort that the session ran at, or an ask that comes less than 10 minutes after the last one
-  that it took. Then the next session starts 30 minutes later, at the same effort, and `service.log`
-  says why. When a feature admin changes the effort two times in 10 minutes, the second change
-  reaches the machine about 30 minutes later.
+  <effort>: the next session runs at <effort>.", and the next session starts at once (or later, as
+  the next item says). This takes about a minute.
+- So that a fault cannot start one session after another, new sessions that Doable asks for start
+  at least 10 minutes apart. When an ask comes less than 10 minutes after the last new session that
+  Doable asked for, the start script writes the new effort to `config.json` at once, `service.log`
+  says until when it waits, and the next session starts at the new effort 10 minutes after that last
+  one. Until then, no session serves requests. So when a feature admin changes the effort two times
+  in 10 minutes, the second change reaches the machine at most 10 minutes after the first one.
+- The start script does not take an ask for the effort that the session ran at (a fault): the next
+  session starts 30 minutes later, at the same effort, and `service.log` says why. It does not take
+  an ask for an effort that this release of the plugin does not know (an effort that a newer Doable
+  offers): `service.log` says to update the plugin, `config.json` does not change, and the next
+  session starts 30 minutes later, at the same effort.
 - The start script needs a Claude Code that lists `--effort` in `claude --help` (2.1.332 does). With
   an older one, the session runs at Claude Code's own setting, Doable gets no effort and never asks
   for a new session, and before each session `service.log` says to update Claude Code.
@@ -942,8 +948,11 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   ends.
 - Effort: Doable and the page show the effort that Doable asks for, and nothing records the effort
   at which a session really runs (a settings file, managed settings or a limit of the Claude
-  organization can change it). A second change of the effort in 10 minutes reaches a machine about
-  30 minutes later. When a new session needs more than 90 seconds to start, Doable's chats show no
+  organization can change it). A second change of the effort in 10 minutes reaches a machine up to
+  10 minutes after the first one, and the machine serves no request until then. A machine whose
+  plugin does not know the effort that Doable asks for serves no request until its plugin is
+  updated or a feature admin chooses another effort: a session starts every 30 minutes and ends at
+  its first wait. When a new session needs more than 90 seconds to start, Doable's chats show no
   connected code agent until it calls. On a machine without launchd, after a self-update, a session
   at the machine's own setting (`claude_code`) does not get back a `CLAUDE_CODE_EFFORT_LEVEL` of the
   start script's environment when an earlier session of that start script ran at a level: run `stop`

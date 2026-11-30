@@ -24,7 +24,8 @@
 // Doable MCP (DOABLE_CODE_AGENT_EFFORT, which the plugin's .mcp.json sends as a header with each wait for a request).
 // When the organization's effort is another one, Doable answers the session's next wait, while the session holds no
 // request, with its ask for a new session at that effort, and the session ends. Then `update-request` writes that effort
-// to config.json, and the next session starts with it at once.
+// to config.json, and the next session starts with it at once, or 10 minutes after the last new session that Doable
+// asked for when that one is more recent.
 //
 // Usage:
 //   DOABLE_API_KEY=... node code-agent-service.mjs setup --folder DIR --machine NAME --prompt-file FILE [--auto-update on|off] [--page on|off] [--page-port N]
@@ -131,7 +132,8 @@ const WRITE_LIMIT_S = 120;
 // The exit codes of `update-request` that are not 0: a new release wrote the start script (the start script then runs
 // the new one), Doable asked for a release that this machine does not run or for a new session that this step does not
 // take (the start script waits ASKED_WAIT_S), or Doable asked for a new session at another effort, which this step
-// wrote to config.json (the start script starts the next session at once).
+// wrote to config.json (the start script starts the next session when the step ends: the step waits first when the
+// last new session that Doable asked for is less than 10 minutes old).
 export const NEW_START_SCRIPT = 3;
 export const ASKED_WAIT = 4;
 export const NEW_SESSION_AT_EFFORT = 6;
@@ -148,8 +150,8 @@ const NO_EFFORT_OPTION = "unsupported";
 // How `claude --help` lists the option.
 const EFFORT_OPTION = /^\s*--effort\b/m;
 // The file in the machine's folder that holds the time of the last new session that Doable asked for and that
-// `update-request` took, and how long after it the step takes no other one: a fault (in Doable or on this machine) must
-// not start one session after another.
+// `update-request` started, and how long after it the next such session can start: a fault (in Doable or on this
+// machine) must not start one session after another.
 const EFFORT_RESTART = "effort-restart";
 const EFFORT_RESTART_BOUND_MS = 10 * 60 * 1000;
 // The file in the machine's folder that holds the version that Doable asked for last, until a release at or above it
@@ -257,7 +259,8 @@ function afterSessionStep(node, update) {
   const restart = `sleep "\${DOABLE_CODE_AGENT_RESTART_WAIT_S:-${RESTART_WAIT_S}}"`;
   return `  [ -e "$dir/stopped" ] && break
 ${comment}  # When Doable asked for a new session at another effort, update-request writes it to config.json, and the next
-  # session starts at once with it.
+  # session starts with it when the step ends. The step first waits until 10 minutes after the last such session, when
+  # that one is more recent.
   ${shellQuote(node)} ${shellQuote(SCRIPT)} update-request --dir "$dir" --from "$from" --ran-at "$effort"${target} >> "$dir/service.log" 2>&1
   after=$?
   case $after in
@@ -906,22 +909,24 @@ function toolText(content) {
 const UPDATE_SENTENCE = /^Doable needs the plugin (\d+\.\d+\.\d+) on this machine\./;
 const RESTART_SENTENCE = /^Doable asks for a new session at the effort ([a-z_]+)\./;
 
-// What one answer of the wait for a request asks for, as { update, restart }: the version of Doable's ask for a newer
-// plugin, and the effort of its ask for a new session, each null when the answer does not ask for it. `text` is the
-// text of the call's result. The service's steps and the page (code-agent-page.mjs) read the answers with this one
-// function. Doable MCP's ask for a newer plugin is the words "Doable needs the plugin 0.6.5 on this machine. End the
-// session now, ...", and its ask for a new session the words "Doable asks for a new session at the effort high. End the
-// session now, ...". Claude Code gives the session, and writes in its output, the answer's structured content as compact
-// JSON: {"request":null,"capabilities_missing":false,"update":"Doable needs the plugin 0.6.5 on this machine. ..."}, or
-// with "restart":"Doable asks for a new session at the effort high. ..." in place of `update`. A client that passes
-// only the answer's text block gives the words alone. So an ask is a text that starts with its sentence, or a JSON record
+// What one answer of the wait for a request asks for, as { update, restart, unknownEffort }: the version of Doable's
+// ask for a newer plugin, the effort of its ask for a new session, and the word of an ask for a new session at an
+// effort that this plugin does not know (a value of a newer Doable), each null when the answer does not ask for it.
+// `restart` is always one of CODE_AGENT_EFFORTS. `text` is the text of the call's result. The service's steps and the
+// page (code-agent-page.mjs) read the answers with this one function. Doable MCP's ask for a newer plugin is the words
+// "Doable needs the plugin 0.6.5 on this machine. End the session now, ...", and its ask for a new session the words
+// "Doable asks for a new session at the effort high. End the session now, ...". Claude Code gives the session, and
+// writes in its output, the answer's structured content as compact JSON:
+// {"request":null,"capabilities_missing":false,"update":"Doable needs the plugin 0.6.5 on this machine. ..."}, or with
+// "restart":"Doable asks for a new session at the effort high. ..." in place of `update`. A client that passes only the
+// answer's text block gives the words alone. So an ask is a text that starts with its sentence, or a JSON record
 // with no request (`request` null or absent) whose `update` or `restart` is a text that starts with it. A record that
 // holds a request is never an ask, whatever its texts hold: the same words in a request's text are the asker's words,
-// not Doable's ask. An effort that is not one of CODE_AGENT_EFFORTS is no ask.
+// not Doable's ask.
 export function waitAnswerAsk(text) {
-  const none = { update: null, restart: null };
+  const none = { update: null, restart: null, unknownEffort: null };
   const words = text.trim();
-  if (UPDATE_SENTENCE.test(words) || RESTART_SENTENCE.test(words)) return { update: releaseIn(words), restart: effortIn(words) };
+  if (UPDATE_SENTENCE.test(words) || RESTART_SENTENCE.test(words)) return { update: releaseIn(words), ...effortIn(words) };
   let answer;
   try {
     answer = JSON.parse(text);
@@ -934,7 +939,7 @@ export function waitAnswerAsk(text) {
   if (Object.hasOwn(answer, "request") && answer.request !== null) return none;
   return {
     update: typeof answer.update === "string" ? releaseIn(answer.update) : null,
-    restart: typeof answer.restart === "string" ? effortIn(answer.restart) : null,
+    ...effortIn(typeof answer.restart === "string" ? answer.restart : ""),
   };
 }
 
@@ -942,9 +947,11 @@ function releaseIn(words) {
   return UPDATE_SENTENCE.exec(words)?.[1] ?? null;
 }
 
+// The effort of an ask for a new session in `words`, as { restart, unknownEffort } (see waitAnswerAsk).
 function effortIn(words) {
   const effort = RESTART_SENTENCE.exec(words)?.[1];
-  return effort !== undefined && CODE_AGENT_EFFORTS.includes(effort) ? effort : null;
+  if (effort === undefined) return { restart: null, unknownEffort: null };
+  return CODE_AGENT_EFFORTS.includes(effort) ? { restart: effort, unknownEffort: null } : { restart: null, unknownEffort: effort };
 }
 
 // What the output of a serving session (`claude -p --output-format stream-json`) says about its start: the permission
@@ -1105,7 +1112,8 @@ function printStart(seen, dir, print, selfUpdate) {
   const { permissionMode, waitTool, updateAsked, restartAsked } = seen;
   if (waitTool === null) print(notWaitingWords(seen, dir));
   // Doable records no machine whose wait it answers with its ask for a newer plugin: the session ended, and it is not
-  // connected. An ask for a new session ends the session too, and the start script starts the next one at once.
+  // connected. An ask for a new session ends the session too, and the start script starts the next one at once (or 10
+  // minutes after the last new session that Doable asked for, when that one is more recent: effortRestart).
   else if (updateAsked !== null) {
     print(`Doable needs the plugin ${updateAsked} on this machine, so the session ended at its first wait for a request. ${ASKED_NEXT[selfUpdate]}`);
   } else if (restartAsked !== null) print(`Doable asked for a new session at the effort ${restartAsked}: the start script starts it now.`);
@@ -1502,12 +1510,14 @@ export function checkPage({ dir }, print, mask) {
   return PAGE_NOT_RUNNING;
 }
 
-// What Doable asked for in the output of a serving session (as sessionStart reads it), as { update, restart }: the
-// version and the effort of the last answers of a wait for a request that returned with no error and that are Doable's
-// asks (waitAnswerAsk); each null when none is.
+// What Doable asked for in the output of a serving session (as sessionStart reads it), as { update, restart,
+// unknownEffort } (waitAnswerAsk): the version of the last answer of a wait for a request that returned with no error
+// and that asks for a newer plugin, and the effort of the last one that asks for a new session (in `restart`, or in
+// `unknownEffort` when this plugin does not know it); each null when none is.
 function asksIn(output) {
   let update = null;
   let restart = null;
+  let unknownEffort = null;
   const waitCalls = new Set();
   for (const line of output.split("\n")) {
     let event;
@@ -1525,19 +1535,19 @@ function asksIn(output) {
       if (part?.type === "tool_result" && waitCalls.has(part.tool_use_id) && part.is_error !== true) {
         const asked = waitAnswerAsk(toolText(part.content));
         update = asked.update ?? update;
-        restart = asked.restart ?? restart;
+        if (asked.restart !== null || asked.unknownEffort !== null) ({ restart, unknownEffort } = asked);
       }
     }
   }
-  return { update, restart };
+  return { update, restart, unknownEffort };
 }
 
 // What `--ran-at` takes: what `session-effort` prints.
 const SESSION_EFFORTS = [...CODE_AGENT_EFFORTS, NO_EFFORT_OPTION];
 const LOG_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
 
-// The time (ms) of the last new session that Doable asked for and that the after-session step took (EFFORT_RESTART),
-// or null when it took none.
+// The time (ms) of the last new session that Doable asked for and that the after-session step started (EFFORT_RESTART),
+// or null when it started none.
 function lastEffortRestart(dir) {
   const file = join(dir, EFFORT_RESTART);
   if (!existsSync(file)) return null;
@@ -1547,13 +1557,15 @@ function lastEffortRestart(dir) {
 }
 
 // The after-session step's part for Doable's ask for a new session at `effort`, after a session that ran at `ranAt` (what
-// session-effort printed for it). It takes the ask: it writes the effort to config.json, the time to EFFORT_RESTART,
-// and one line to service.log, and returns NEW_SESSION_AT_EFFORT (the next session starts at once). It does not take it,
-// and returns ASKED_WAIT (the next session starts in 30 minutes, at the same effort), when Doable asks for the effort
-// that the session ran at (a fault: Doable asks only a session that runs at another effort), or less than
-// EFFORT_RESTART_BOUND_MS after the last ask that it took (a time that is later than now, after the clock went back,
-// does not count): one session must not follow another without end.
-function effortRestart({ dir, config, effort, ranAt }, print) {
+// session-effort printed for it). It takes the ask: it writes the effort to config.json and one line to service.log.
+// When the last new session that Doable asked for started less than EFFORT_RESTART_BOUND_MS ago (a time that is later
+// than now, after the clock went back, does not count), the line says until when the step waits, and the step waits
+// until EFFORT_RESTART_BOUND_MS after that session (the `sleep` of the start script's PATH, in `env`): one session must
+// not follow another without end, and a second change of the effort still reaches this machine in at most that time.
+// Then it writes the time to EFFORT_RESTART and returns NEW_SESSION_AT_EFFORT (the next session starts when the step
+// ends). It does not take an ask for the effort that the session ran at (a fault: Doable asks only a session that runs
+// at another effort), and returns ASKED_WAIT: the next session starts in 30 minutes, at the same effort.
+function effortRestart({ dir, config, effort, ranAt }, env, print, mask) {
   const asked = `${logTime()} Doable asked for a new session at the effort ${effort}`;
   if (effort === ranAt) {
     print(
@@ -1563,18 +1575,39 @@ function effortRestart({ dir, config, effort, ranAt }, print) {
   }
   const now = Date.now();
   const last = lastEffortRestart(dir);
-  if (last !== null && now >= last && now - last < EFFORT_RESTART_BOUND_MS) {
-    print(
-      `${asked}, less than 10 minutes after the last new session that it asked for (${new Date(last).toISOString()}): this step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`,
-    );
-    return ASKED_WAIT;
-  }
   writeConfig(dir, { ...config, effort });
+  if (last !== null && now >= last && now - last < EFFORT_RESTART_BOUND_MS) {
+    const startAt = last + EFFORT_RESTART_BOUND_MS;
+    print(
+      `${asked}, less than 10 minutes after the last new session that it asked for (${new Date(last).toISOString()}): the next session runs at ${effort}, and this step waits until ${new Date(startAt).toISOString()}, 10 minutes after that session, to start it. Until then, no session serves requests (README, "Effort").`,
+    );
+    sleepBeforeSession(Math.ceil((startAt - now) / 1000), dir, env, mask);
+  } else print(`${asked}: the next session runs at ${effort}.`);
   const next = join(dir, `${EFFORT_RESTART}.next`);
-  writeFileSync(next, `${new Date(now).toISOString()}\n`, { mode: 0o600 });
+  writeFileSync(next, `${new Date().toISOString()}\n`, { mode: 0o600 });
   renameSync(next, join(dir, EFFORT_RESTART));
-  print(`${asked}: the next session runs at ${effort}.`);
   return NEW_SESSION_AT_EFFORT;
+}
+
+// The after-session step's wait before a new session that Doable asked for: the `sleep` command of the start script's
+// PATH (in `env`), as the start script's own waits, with a time limit of one minute more. `stop` ends it with the start
+// script. A wait that fails stops the step: the start script then waits 5 minutes and starts the next session at the
+// effort that config.json holds.
+function sleepBeforeSession(seconds, dir, env, mask) {
+  const limit = seconds + 60;
+  const failed = failureWords(limitedRun("sleep", [String(seconds)], { cwd: dir, seconds: limit, env }), limit, mask);
+  if (failed !== null) fail(`\`sleep ${seconds}\` ${failed}.`);
+}
+
+// The after-session step's part for Doable's ask for a new session at an effort that this plugin does not know (a
+// value that a newer Doable offers): it writes one line to service.log, changes nothing, and returns ASKED_WAIT, so that
+// the session, which ended at the ask, does not start again every 5 minutes. The next session starts in 30 minutes, at
+// the same effort, and Doable asks again then.
+function unknownEffortRestart(effort, print) {
+  print(
+    `${logTime()} Doable asked for a new session at the effort ${effort}, which this plugin (${ownVersion()}) does not know: update the plugin (README, "Self-update"). This step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`,
+  );
+  return ASKED_WAIT;
 }
 
 // `update-request`: the start script's step after each session, which ran at the effort `ranAt` (what session-effort
@@ -1583,8 +1616,9 @@ function effortRestart({ dir, config, effort, ranAt }, print) {
 // self-update on (`plugin` and `scope` given), it then updates the plugin (selfUpdate), and returns NEW_START_SCRIPT when
 // a new release wrote the start script. When this machine still runs a lower release, or with self-update off or a
 // development folder, it prints that a person must act and returns ASKED_WAIT: the next session starts 30 minutes
-// later. Else, when a wait got Doable's ask for a new session at another effort, it returns what effortRestart returns.
-// It returns 0 when Doable did not ask.
+// later. Else, when a wait got Doable's ask for a new session at another effort, it returns what effortRestart returns,
+// or, for an effort that this plugin does not know, what unknownEffortRestart returns. It returns 0 when Doable did not
+// ask.
 export function updateRequest({ dir, from, ranAt, plugin, scope }, env, print, mask) {
   const config = machineConfig(dir);
   if (!Number.isInteger(from)) fail("--from must be a whole number of bytes.");
@@ -1593,7 +1627,10 @@ export function updateRequest({ dir, from, ranAt, plugin, scope }, env, print, m
   if (updating) checkUpdateTarget(plugin, scope);
   const asks = asksIn(outputAfter(join(dir, "session.jsonl"), from));
   // An ask for a newer plugin wins over an ask for a new session: Doable MCP gives only the first when Doable asks both.
-  if (asks.update === null) return asks.restart === null ? 0 : effortRestart({ dir, config, effort: asks.restart, ranAt }, print);
+  if (asks.update === null) {
+    if (asks.restart !== null) return effortRestart({ dir, config, effort: asks.restart, ranAt }, env, print, mask);
+    return asks.unknownEffort === null ? 0 : unknownEffortRestart(asks.unknownEffort, print);
+  }
   const asked = asks.update;
   const own = ownVersion();
   print(`${logTime()} Doable asked for the plugin ${asked}; this release is ${own}.`);

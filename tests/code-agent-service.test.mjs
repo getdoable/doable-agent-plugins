@@ -1517,6 +1517,15 @@ const restartText = (effort) =>
 const restartAnswer = (effort) => JSON.stringify({ request: null, capabilities_missing: false, restart: restartText(effort) });
 // service.log's line when the step after a session took Doable's ask.
 const restartTaken = (effort) => `Doable asked for a new session at the effort ${effort}: the next session runs at ${effort}.`;
+// service.log's line when the step took Doable's ask less than 10 minutes after the last new session that it started: a
+// pattern whose groups are the time of that session and the time 10 minutes after it, until which the step waits.
+const waitingLine = (effort) =>
+  new RegExp(
+    `^Doable asked for a new session at the effort ${effort}, less than 10 minutes after the last new session that it asked for \\((\\S+)\\): the next session runs at ${effort}, and this step waits until (\\S+), 10 minutes after that session, to start it\\. Until then, no session serves requests \\(README, "Effort"\\)\\.$`,
+  );
+// service.log's line when the step got Doable's ask for a new session at an effort that this plugin does not know.
+const unknownEffortLine = (effort) =>
+  `Doable asked for a new session at the effort ${effort}, which this plugin (${RELEASE}) does not know: update the plugin (README, "Self-update"). This step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`;
 const configOf = (dir) => JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
 const writeEffort = (dir, effort) => writeFileSync(join(dir, "config.json"), JSON.stringify({ ...configOf(dir), effort }));
 const noTime = (line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ /, "");
@@ -1623,26 +1632,33 @@ const looksOf = (seen) =>
       return [/--chrome (.*?)--disallowedTools/.exec(words)[1], effort, level];
     });
 
-test("the start script runs a session at a level with --effort, without CLAUDE_CODE_EFFORT_LEVEL; at claude_code with neither; takes Doable's ask at once; and does not take a second ask in 10 minutes", () => {
+test("the start script runs a session at a level with --effort, without CLAUDE_CODE_EFFORT_LEVEL; at claude_code with neither; takes Doable's ask at once; starts a second ask in 10 minutes at its effort 10 minutes after the first; and waits 30 minutes at an effort it does not know", () => {
   const m = machine();
   const calls = join(m.base, "calls");
   const seen = join(m.base, "seen");
   const dir = serviceDir(m.env, "mac-mini-1");
   // (1) at xhigh, Doable asks for claude_code; (2) at claude_code, a wait with no request; (3) Doable asks for high, less
-  // than 10 minutes after the ask that the step took; (4) still at claude_code, the last session.
-  const outputs = [restartAnswer("claude_code"), '{"request":null,"capabilities_missing":false}', restartAnswer("high"), '{"request":null,"capabilities_missing":false}'];
+  // than 10 minutes after the new session that the step started; (4) at high, Doable asks for an effort that this plugin
+  // does not know; (5) still at high, the last session.
+  const noRequest = '{"request":null,"capabilities_missing":false}';
+  const outputs = [restartAnswer("claude_code"), noRequest, restartAnswer("high"), restartAnswer("ultra"), noRequest];
   outputs.forEach((text, i) => writeFileSync(join(m.base, `output-${i + 1}.jsonl`), waitedWith(`toolu_${i + 1}`, text)));
-  fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsThatLook(m.base, dir, 4, seen), calls });
+  fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsThatLook(m.base, dir, 5, seen), calls });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   // The start script's environment names an effort of its own.
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
 
-  // No wait after the ask that the step took; 5 minutes after a session that Doable did not ask; 30 after the ask that
-  // it did not take.
-  assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session", "session", "sleep 300", "session", "sleep 1800", "session"]);
+  // No wait after the first ask; 5 minutes after a session that Doable did not ask; after the second ask, the step's wait
+  // (the `sleep` of the start script's PATH) until 10 minutes after the first new session; 30 minutes after the ask for
+  // an effort that this plugin does not know.
+  const called = readFileSync(calls, "utf8").trim().split("\n");
+  assert.deepEqual([...called.slice(0, 4), ...called.slice(5)], ["session", "session", "sleep 300", "session", "session", "sleep 1800", "session"]);
+  const waited = Number(/^sleep (\d+)$/.exec(called[4])?.[1]);
+  assert.ok(waited > 540 && waited <= 600, called[4]);
   const own = ["", "claude_code", "medium"];
-  assert.deepEqual(looksOf(seen), [['--effort xhigh ', "xhigh", "unset"], own, own, own]);
+  const atHigh = ["--effort high ", "high", "unset"];
+  assert.deepEqual(looksOf(seen), [["--effort xhigh ", "xhigh", "unset"], own, own, atHigh, atHigh]);
   const logged = logLines(dir);
   assert.deepEqual(logged.slice(0, 10), [
     ...sessionLines("xhigh"),
@@ -1650,15 +1666,43 @@ test("the start script runs a session at a level with --effort, without CLAUDE_C
     ...sessionLines("claude_code"),
     ...sessionLines("claude_code"),
   ]);
-  const taken = readFileSync(join(dir, "effort-restart"), "utf8").trim();
-  assert.equal(
-    logged[10],
-    `Doable asked for a new session at the effort high, less than 10 minutes after the last new session that it asked for (${taken}): this step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`,
-  );
-  assert.deepEqual(logged.slice(11), sessionLines("claude_code"));
-  assert.equal(configOf(dir).effort, "claude_code");
-  assert.ok(Date.now() - Date.parse(taken) < 60000, taken);
+  // The second ask: the time of the first new session, and the time 10 minutes after it, until which the step waited.
+  const [, first, until] = waitingLine("high").exec(logged[10]) ?? assert.fail(logged[10]);
+  assert.equal(Date.parse(until) - Date.parse(first), 10 * 60000);
+  assert.ok(Date.now() - Date.parse(first) < 60000, first);
+  assert.deepEqual(logged.slice(11), [...sessionLines("high"), unknownEffortLine("ultra"), ...sessionLines("high")]);
+  assert.equal(configOf(dir).effort, "high");
+  // The time of the new session at high, after the step's wait: the next new session can start 10 minutes after it.
+  const second = readFileSync(join(dir, "effort-restart"), "utf8").trim();
+  assert.ok(Date.parse(second) >= Date.parse(first) && Date.now() - Date.parse(second) < 60000, second);
   assert.ok(!readFileSync(join(dir, "service.log"), "utf8").includes(KEY));
+});
+
+test("a session with a Claude Code that has no --effort gets back the start script's own CLAUDE_CODE_EFFORT_LEVEL, also after an earlier session at a level ran without it", () => {
+  const m = machine();
+  const calls = join(m.base, "calls");
+  const seen = join(m.base, "seen");
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const noRequest = '{"request":null,"capabilities_missing":false}';
+  for (const n of [1, 2]) writeFileSync(join(m.base, `output-${n}.jsonl`), waitedWith(`toolu_${n}`, noRequest));
+  // Claude Code's help lists --effort before the first session, and not after it: as when a person puts an older Claude
+  // Code first on the start script's PATH while the service runs. The first session writes the count of sessions.
+  const count = q(join(m.base, "sessions"));
+  const help = `if [ -e ${count} ]; then printf '%s\\n' ${q(HELP_WITHOUT_EFFORT)}; else printf '%s\\n' ${q(HELP_WITH_EFFORT)}; fi`;
+  fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, help, session: sessionsThatLook(m.base, dir, 2, seen), calls });
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  writeFileSync(calls, "");
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
+
+  assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session", "sleep 300", "session"]);
+  // The first session at xhigh runs without the start script's level, and the second gets it back, with no effort for
+  // Doable.
+  assert.deepEqual(looksOf(seen), [["--effort xhigh ", "xhigh", "unset"], ["", "unset", "medium"]]);
+  assert.deepEqual(logLines(dir), [
+    ...sessionLines("xhigh"),
+    `session-effort: Claude Code (${m.claude}) does not list --effort in \`claude --help\`, so the session runs at Claude Code's own effort setting, not at xhigh, and Doable gets no effort and asks for none. Update Claude Code (README, "Effort").`,
+    ...sessionLines("unsupported"),
+  ]);
 });
 
 test("with a Claude Code that has no --effort, the session gets no --effort and sends Doable no effort; with no effort from session-effort, no session starts and the next try is in 30 minutes", () => {
@@ -1700,7 +1744,7 @@ test("with a Claude Code that has no --effort, the session gets no --effort and 
   assert.equal(logLines(otherDir).length, 2);
 });
 
-test("only Doable's own ask for a new session counts: the answer of a wait that returned, with no request, its first sentence whole, and one of the six efforts", () => {
+test("only Doable's own ask for a new session counts: the answer of a wait that returned, with no request, and its first sentence whole", () => {
   const m = machine();
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, autoUpdate: false }, m.env, () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
@@ -1726,8 +1770,8 @@ test("only Doable's own ask for a new session counts: the answer of a wait that 
 
   // Contrasts: the words in the result of another tool (a text that a file or a page holds); an answer that holds a
   // request whose text quotes them, also with them in `restart`; a first sentence with no period, a wrong one, and one
-  // after other words; an effort that is not one of the six; a `restart` that is not a text; and the answer of a wait
-  // that failed.
+  // after other words; an effort in capitals, which is no effort word of Doable; a `restart` that is not a text; and the
+  // answer of a wait that failed.
   const quoting = { request: { id: "CA-ABC123", request: `What does "${restartText("high")}" mean?` }, capabilities_missing: false };
   for (const output of [
     `${initLine()}${jsonLine({ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "cat notes" } }] } })}${resultLine("toolu_2", { text: restartAnswer("high") })}`,
@@ -1737,8 +1781,6 @@ test("only Doable's own ask for a new session counts: the answer of a wait that 
     waitedWith("toolu_1", answer("Doable asks for a new session at effort high. End the session now.")),
     waitedWith("toolu_1", answer(`Note: ${restartText("high")}`)),
     waitedWith("toolu_1", `Note: ${restartText("high")}`),
-    waitedWith("toolu_1", restartAnswer("ultra")),
-    waitedWith("toolu_1", restartText("ultra")),
     waitedWith("toolu_1", restartAnswer("HIGH")),
     waitedWith("toolu_1", JSON.stringify({ request: null, capabilities_missing: false, restart: [restartText("high")] })),
     `${initLine()}${callLine("toolu_1")}${resultLine("toolu_1", { isError: true, text: restartAnswer("high") })}`,
@@ -1750,18 +1792,24 @@ test("only Doable's own ask for a new session counts: the answer of a wait that 
   assert.deepEqual(step(`${earlier}${callLine("toolu_2")}${resultLine("toolu_2")}`, Buffer.byteLength(earlier)), notTaken);
 });
 
-test("the step after a session does not take an ask for the effort that the session ran at, nor one less than 10 minutes after the last ask that it took: both wait 30 minutes", () => {
+test("the step after a session does not take an ask for the effort that the session ran at (a 30-minute wait); it takes one less than 10 minutes after the last new session that it started, and waits until 10 minutes after that session", () => {
   const m = machine();
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
   const file = join(dir, "effort-restart");
+  const calls = join(m.base, "calls");
+  // The step waits with the `sleep` of its PATH: here a fake that writes its call to `calls` and does not wait.
+  const { PATH } = withFakeSleep(m, calls);
   writeFileSync(join(dir, "session.jsonl"), waitedWith("toolu_1", restartAnswer("high")));
-  const step = (ranAt) => {
+  const step = (ranAt, path = PATH) => {
+    writeFileSync(calls, "");
     const printed = [];
-    const code = updateRequest({ dir, from: 0, ranAt, plugin: "doable-code-context@doable", scope: "user" }, { PATH: m.env.PATH }, (line) => printed.push(noTime(line)), maskSecrets);
-    return { code, printed, effort: configOf(dir).effort };
+    const code = updateRequest({ dir, from: 0, ranAt, plugin: "doable-code-context@doable", scope: "user" }, { PATH: path }, (line) => printed.push(noTime(line)), maskSecrets);
+    return { code, printed, effort: configOf(dir).effort, slept: readFileSync(calls, "utf8").trim() };
   };
   const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60000).toISOString();
+  const takenAtOnce = { code: NEW_SESSION_AT_EFFORT, printed: [restartTaken("high")], effort: "high", slept: "" };
+  const recent = () => Date.now() - Date.parse(readFileSync(file, "utf8").trim()) < 60000;
 
   // Doable asks for the effort that the session ran at: a fault.
   writeEffort(dir, "high");
@@ -1771,42 +1819,85 @@ test("the step after a session does not take an ask for the effort that the sess
       'Doable asked for a new session at the effort high, but the session ran at that effort: this step does not take the ask, and the next session starts in 30 minutes, at the same effort. If service.log says this again, tell the Doable team (README, "Effort").',
     ],
     effort: "high",
+    slept: "",
   });
   assert.equal(existsSync(file), false);
 
-  // Contrast: a session at another effort. The step takes the ask and keeps its time.
+  // Contrast: a session at another effort. The step takes the ask at once and keeps the new session's time.
   writeEffort(dir, "xhigh");
-  assert.deepEqual(step("xhigh"), { code: NEW_SESSION_AT_EFFORT, printed: [restartTaken("high")], effort: "high" });
-  assert.ok(Date.now() - Date.parse(readFileSync(file, "utf8").trim()) < 60000);
+  assert.deepEqual(step("xhigh"), takenAtOnce);
+  assert.ok(recent());
 
-  // The last ask that the step took was 5 minutes ago: not taken. 11 minutes ago, or at a time later than now (the
-  // clock went back): taken.
-  for (const [at, takes] of [
-    [minutesAgo(5), false],
-    [minutesAgo(9.9), false],
-    [minutesAgo(11), true],
-    [minutesAgo(-60), true],
+  // The last new session started 5 or 9.9 minutes ago: the step takes the ask, writes the effort, and waits until 10
+  // minutes after that session (about 300 and 6 seconds), then keeps the time of the new session. 11 minutes ago, or at
+  // a time later than now (the clock went back): at once.
+  for (const [minutes, seconds] of [
+    [5, 300],
+    [9.9, 6],
+    [11, null],
+    [-60, null],
   ]) {
     writeEffort(dir, "xhigh");
+    const at = minutesAgo(minutes);
     writeFileSync(file, `${at}\n`);
-    const result = step("xhigh");
-    if (takes) assert.deepEqual(result, { code: NEW_SESSION_AT_EFFORT, printed: [restartTaken("high")], effort: "high" }, at);
+    const { slept, ...result } = step("xhigh");
+    if (seconds === null) assert.deepEqual({ ...result, slept }, takenAtOnce, at);
     else {
-      assert.deepEqual(result, {
-        code: ASKED_WAIT,
-        printed: [
-          `Doable asked for a new session at the effort high, less than 10 minutes after the last new session that it asked for (${at}): this step does not take the ask, and the next session starts in 30 minutes, at the same effort; Doable asks again then (README, "Effort").`,
-        ],
-        effort: "xhigh",
-      }, at);
+      const until = new Date(Date.parse(at) + 10 * 60000).toISOString();
+      assert.deepEqual(result, { code: NEW_SESSION_AT_EFFORT, printed: [result.printed[0]], effort: "high" }, at);
+      assert.deepEqual(waitingLine("high").exec(result.printed[0])?.slice(1), [at, until], result.printed[0]);
+      const waited = Number(/^sleep (\d+)$/.exec(slept)?.[1]);
+      assert.ok(waited > seconds - 5 && waited <= seconds, `${at}: ${slept}`);
     }
+    assert.ok(recent(), at);
   }
+
+  // A wait that fails stops the step: config.json already holds the asked effort, and the time stays.
+  const failing = join(m.base, "failing-bin");
+  mkdirSync(failing);
+  writeFileSync(join(failing, "sleep"), "#!/bin/bash\nexit 1\n", { mode: 0o700 });
+  writeEffort(dir, "xhigh");
+  const at = minutesAgo(5);
+  writeFileSync(file, `${at}\n`);
+  assert.throws(() => step("xhigh", `${failing}:${m.env.PATH}`), /^Error: `sleep \d+` ended with code 1, with no output\.$/);
+  assert.equal(configOf(dir).effort, "high");
+  assert.equal(readFileSync(file, "utf8"), `${at}\n`);
 
   // A file that holds no time, and a --ran-at that session-effort never prints, stop the step.
   writeFileSync(file, "soon\n");
   assert.throws(() => step("xhigh"), new RegExp(`^Error: ${escaped(file)} does not hold a time \\(YYYY-MM-DDTHH:MM:SSZ\\): "soon"\\.$`));
   assert.throws(() => step("ultra"), /^Error: --ran-at must be what session-effort printed for the session: one of low, medium, high, xhigh, max, claude_code, unsupported\.$/);
   assert.equal(parseArgs(["update-request", "--dir", dir, "--from", "0", "--ran-at", "high"]).options.ranAt, "high");
+});
+
+test("an ask for a new session at an effort that this plugin does not know waits 30 minutes, says in service.log to update the plugin, and changes neither config.json nor the time of the last new session", () => {
+  const m = machine();
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, autoUpdate: false }, m.env, () => {});
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const file = join(dir, "effort-restart");
+  const at = new Date(Date.now() - 60 * 60000).toISOString();
+  writeFileSync(file, `${at}\n`);
+  const step = (output) => {
+    writeFileSync(join(dir, "session.jsonl"), output);
+    const before = readFileSync(join(dir, "config.json"), "utf8");
+    const printed = [];
+    const code = updateRequest({ dir, from: 0, ranAt: "xhigh" }, { PATH: m.env.PATH }, (line) => printed.push(noTime(line)), maskSecrets);
+    assert.equal(readFileSync(join(dir, "config.json"), "utf8"), before);
+    assert.equal(readFileSync(file, "utf8"), `${at}\n`);
+    return { code, printed };
+  };
+  // The structured content, and the words alone.
+  for (const [text, effort] of [
+    [restartAnswer("ultra"), "ultra"],
+    [restartText("extra_high"), "extra_high"],
+  ]) {
+    assert.deepEqual(step(waitedWith("toolu_1", text)), { code: ASKED_WAIT, printed: [unknownEffortLine(effort)] }, text);
+  }
+  assert.equal(configOf(dir).effort, "xhigh");
+  // Contrast: an effort of the six, in the same answer, is taken at once.
+  writeFileSync(join(dir, "session.jsonl"), waitedWith("toolu_1", restartAnswer("max")));
+  assert.equal(updateRequest({ dir, from: 0, ranAt: "xhigh" }, { PATH: m.env.PATH }, () => {}, maskSecrets), NEW_SESSION_AT_EFFORT);
+  assert.equal(configOf(dir).effort, "max");
 });
 
 test("an ask for a newer plugin wins over an ask for a new session, in one answer or in two", () => {
