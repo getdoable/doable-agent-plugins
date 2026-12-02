@@ -1,8 +1,13 @@
 // The page of an Always on code agent (`code-agent-service.mjs page --machine NAME [--port N]`, which the start script
 // runs with `--pid-file`): a web page on this computer that shows what the serving session does now, what needs a
-// person, and each request that it served. It reads only the files of the machine's folder (session.1.jsonl, then
-// session.jsonl, service.log, update-asked, the stop file through serviceState, and config.json through selfUpdateState
-// and pageSetting) and calls nothing on the network.
+// person, the services that the session recorded, and each request that it served. The page reads only the files of
+// the machine's folder (session.1.jsonl, then session.jsonl, service.log, update-asked, services.json,
+// service-state.json, the stop file through serviceState, and config.json through selfUpdateState and pageSetting).
+//
+// The process that the start script runs (`--pid-file`) is also the helper of code-agent-service-checks.mjs: it checks
+// the services and reports them to Doable MCP, the one call of this process on the network. With the page off, the
+// start script runs it with `--port off`: the helper alone, with no server. A page that a person runs by hand runs no
+// helper.
 //
 // The page reads /data.json every 5 seconds: the session's state, the request in progress and one short line of each
 // request. It reads the rest only for the part that the person opens: one request (/request.json?id=CA-...), a page of
@@ -33,7 +38,17 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-import { ANY_DOABLE_KEY, DEFAULT_PAGE_PORT, pageSetting, selfUpdateState, serviceDir, serviceState, waitAnswerAsk } from "./code-agent-service.mjs";
+import { ServiceHelper, servicesKey, servicesView } from "./code-agent-service-checks.mjs";
+import {
+  ANY_DOABLE_KEY,
+  DEFAULT_PAGE_PORT,
+  helperRunsLine,
+  pageSetting,
+  selfUpdateState,
+  serviceDir,
+  serviceState,
+  waitAnswerAsk,
+} from "./code-agent-service.mjs";
 
 // The port of the page command with no --port: the port of the page that the start script runs with no --page-port.
 export const DEFAULT_PORT = DEFAULT_PAGE_PORT;
@@ -1103,8 +1118,12 @@ function sessionRefs(sessions) {
 // The data of the page for one state of the files at the time `now` (ms), with every string masked. Each part is built
 // when a route asks. `changesAt` is the time when a status changes with the time alone (QUESTION_WAIT_MS). `page` is the
 // service's page (pageSetting), with `runsThisPage`: whether the service runs this page (the page command's
-// `--pid-file`), not a person by hand.
-function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpdate: asked = null, page = null, serviceLog, currentLogTime, logFound, now = Date.now() }) {
+// `--pid-file`), not a person by hand. `services` is what the helper's files say of the services (servicesView), or
+// null.
+function pageModel(
+  state,
+  { machine, serviceState: service, selfUpdate, askedUpdate: asked = null, page = null, services = null, serviceLog, currentLogTime, logFound, now = Date.now() },
+) {
   const mask = makeMasker(state.passwords);
   const sessions = state.sessions;
   const last = sessions.length - 1;
@@ -1146,6 +1165,7 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
           requests: requests.map((request) => requestRow(request, statusOf(request), mask)),
           otherOutput: output,
           logLineCount: serviceLog.lines.length,
+          services,
         },
         mask,
       );
@@ -1217,10 +1237,10 @@ export function pageView(state, options) {
   return pageModel(state, options).summary();
 }
 
-// The data of one machine's page. Its model is built again when a log, service.log, update-asked, config.json's choices
-// or the service's state changed, or when the time reached its `changesAt`; each answer's text is made once for each
-// model. `now` gives the time (ms). `byService` says whether the service runs this page (the page command's
-// `--pid-file`).
+// The data of one machine's page. Its model is built again when a log, service.log, update-asked, config.json's choices,
+// the service's state, services.json or service-state.json changed, or when the time reached its `changesAt`; each
+// answer's text is made once for each model. `now` gives the time (ms). `byService` says whether the service runs this
+// page (the page command's `--pid-file`).
 export class PageData {
   constructor({ machine, env, now = Date.now, byService = false }) {
     this.machine = machine;
@@ -1242,10 +1262,12 @@ export class PageData {
     const serviceLog = this.serviceLog.read();
     const current = statOrNull(join(this.dir, CURRENT_LOG));
     const currentLogTime = current === null ? null : current.mtime.toISOString();
-    const key = [this.logs.generation, service, selfUpdate, page.on, page.address, asked?.version, asked?.at, serviceLog.key, currentLogTime].join("|");
+    const servicesAt = servicesKey(this.dir);
+    const key = [this.logs.generation, service, selfUpdate, page.on, page.address, asked?.version, asked?.at, serviceLog.key, currentLogTime, servicesAt].join("|");
     const now = this.now();
     if (key !== this.cached.key || now >= this.cached.model.changesAt) {
-      const model = pageModel(state, { machine: this.machine, serviceState: service, selfUpdate, askedUpdate: asked, page, serviceLog, currentLogTime, logFound: this.logs.found, now });
+      const services = servicesView(this.dir);
+      const model = pageModel(state, { machine: this.machine, serviceState: service, selfUpdate, askedUpdate: asked, page, services, serviceLog, currentLogTime, logFound: this.logs.found, now });
       this.cached = { key, model, texts: new Map() };
     }
     return this.cached;
@@ -1453,12 +1475,18 @@ const PAGE_MASK =
 // the page then writes its own process id to that file first, because the node of the start script's PATH can be a
 // program that runs node as its child, and the start script stops the process of that file. Its messages then name the
 // service's steps: a person stops the service's page with `stop`, and moves it with `--page-port` of `start`. The page's
-// header says whether the service runs it or a person ran it by hand (PageData's `byService`).
+// header says whether the service runs it or a person ran it by hand (PageData's `byService`). The service's page is
+// also the helper (ServiceHelper): it checks the services and reports them to Doable until the service stops it
+// (SIGTERM). With `--port off` (the start script's, with the page off) it is the helper alone: it serves no page, and
+// says that it runs in one line of page.log, which check-page reads.
 export async function page(options, env, print = console.log) {
   const { machine, pidFile } = options;
   const port = options.port ?? DEFAULT_PORT;
   // The checks and the messages of the other commands: a valid name, of a machine that is set up.
   serviceState(machine, env);
+  if (port === "off" && pidFile === undefined) {
+    throw new Error("--port off runs the helper of the Always on service with no page: only the start script runs it, with --pid-file.");
+  }
   if (pidFile !== undefined) {
     // By a rename: the start script's check-page reads the file at the same time, and a file that a write has emptied
     // names no page, so the start script would start a second page.
@@ -1466,23 +1494,37 @@ export async function page(options, env, print = console.log) {
     writeFileSync(next, `${process.pid}\n`, { mode: 0o600 });
     renameSync(next, pidFile);
   }
-  let server;
-  try {
-    server = await startPageServer({ machine, env, port, byService: pidFile !== undefined });
-  } catch (error) {
-    if (error.code !== "EADDRINUSE") throw error;
-    const move =
-      pidFile === undefined
-        ? "Start the page on another port with --port <number>."
-        : `Run stop, then start --machine ${machine} --page-port <number>, or stop the program that uses the port.`;
-    throw new Error(`Port ${port} is in use on this computer. ${move}`);
+  // Made before the page listens: a helper that cannot start (for example with no .mcp.json) ends the process, and
+  // check-page says why.
+  const helper = pidFile === undefined ? null : new ServiceHelper({ dir: serviceDir(env, machine), machine, env, mask: (text) => maskSecrets(text) });
+  let server = null;
+  if (port !== "off") {
+    try {
+      server = await startPageServer({ machine, env, port, byService: pidFile !== undefined });
+    } catch (error) {
+      if (error.code !== "EADDRINUSE") throw error;
+      const move =
+        pidFile === undefined
+          ? "Start the page on another port with --port <number>."
+          : `Run stop, then start --machine ${machine} --page-port <number>, or stop the program that uses the port.`;
+      throw new Error(`Port ${port} is in use on this computer. ${move}`);
+    }
+    print(`The page of the code agent "${machine}": http://127.0.0.1:${server.address().port}/`);
+    print(PAGE_ACCESS);
+    print(PAGE_MASK);
+    print(pidFile === undefined ? "Stop the page with Ctrl-C. The code agent goes on." : "The code agent's service runs this page: it stops when the code agent stops.");
+  } else print(helperRunsLine(machine));
+  if (helper !== null) {
+    helper.start();
+    // `stop`, `remove` and the start script's stop-page end the helper with SIGTERM: its script checks end with it.
+    process.once("SIGTERM", () => {
+      helper.stop();
+      process.exit(0);
+    });
   }
-  print(`The page of the code agent "${machine}": http://127.0.0.1:${server.address().port}/`);
-  print(PAGE_ACCESS);
-  print(PAGE_MASK);
-  print(pidFile === undefined ? "Stop the page with Ctrl-C. The code agent goes on." : "The code agent's service runs this page: it stops when the code agent stops.");
   process.once("SIGINT", () => {
-    server.close();
+    helper?.stop();
+    server?.close();
     process.exit(0);
   });
 }
@@ -1670,6 +1712,10 @@ table { table-layout: fixed; border-collapse: collapse; width: 100%; margin: 6px
 th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
 th:first-child, td:first-child { width: 36%; overflow-wrap: break-word; }
 th { color: var(--muted); font-weight: 600; }
+/* The services: six columns, which scroll in their box on a narrow window. */
+.table-scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 4px 8px; }
+table.services { min-width: 640px; }
+table.services th:first-child, table.services td:first-child { width: 24%; }
 ul.files { margin: 4px 0; padding-left: 18px; }
 ul.files li { overflow-wrap: anywhere; }
 details.fold { margin-top: 14px; }
@@ -2343,6 +2389,41 @@ function renderNow(data) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Services: what the session recorded, as the helper checked them last (README, "Services"). Read-only: only the
+// serving session records a service, and only a person unblocks one.
+// ---------------------------------------------------------------------------------------------------------------------
+const SERVICE_KIND = { script: "Script check", agent: "Agent check", none: "Not on this machine" };
+const SERVICE_STATE = { ok: ["OK", "ok"], failed: ["Failed", "bad"], unknown: ["Not checked yet", "muted"], not_here: ["Not here", "muted"] };
+function serviceRow(service) {
+  const [label, tone] = SERVICE_STATE[service.state] || [service.state, "muted"];
+  const name = el("td", null, service.label);
+  if (service.description) name.title = service.description;
+  // Since when it works or fails: a service that is not checked yet, or not on this machine, has no such time.
+  const timed = service.state === "ok" || service.state === "failed";
+  const since = el("td", null, timed ? clock(service.since) : "");
+  if (timed) since.title = when(service.since);
+  const checked = add(el("td"), service.checkedAt ? liveTime(service.checkedAt, ago) : el("span", "muted", service.state === "not_here" ? "" : "None yet"));
+  return add(el("tr"), name, el("td", null, SERVICE_KIND[service.kind] || service.kind), add(el("td"), pill(label, tone)), since, checked, el("td", null, service.note || ""));
+}
+// Only when the session recorded a service, when services.json is not valid, or when the helper's report to Doable fails.
+function renderServices(data) {
+  const services = data.services;
+  if (!services || (!services.list.length && !services.reportProblem && !services.fileProblem)) return null;
+  const box = attr(el("section", "services-part"), "aria-label", "Services");
+  add(box, el("h2", "section-title", "Services"));
+  if (services.fileProblem) add(box, el("p", "callout", services.fileProblem));
+  if (services.reportProblem) {
+    add(box, el("p", "callout", "The report to Doable failed at " + when(services.reportProblem.at) + ": " + services.reportProblem.words + ". The helper sends it again every 30 seconds."));
+  } else if (services.reportedAt) add(box, add(el("p", "note"), el("span", null, "Last report to Doable "), liveTime(services.reportedAt, ago), el("span", null, ".")));
+  if (services.list.length) {
+    const head = add(el("thead"), add(el("tr"), ...["Service", "Kind", "State", "Since", "Last check", "Note"].map((heading) => el("th", null, heading))));
+    add(box, add(el("div", "table-scroll"), add(el("table", "services"), head, add(el("tbody"), ...services.list.map(serviceRow)))));
+  }
+  add(box, el("p", "note", "The helper of the Always on service runs each script check every 5 minutes, with no model. Doable asks the session for an agent check. A person unblocks a service that failed."));
+  return box;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The tabs
 // ---------------------------------------------------------------------------------------------------------------------
 function renderTabs(data) {
@@ -2696,7 +2777,7 @@ function render(focusKey) {
   listBox = null;
   renderedDay = new Date().toDateString();
   renderHeader(data);
-  content.replaceChildren(...[renderAttention(data), renderNow(data), renderTabs(data), renderPanel(data)].filter(Boolean));
+  content.replaceChildren(...[renderAttention(data), renderNow(data), renderServices(data), renderTabs(data), renderPanel(data)].filter(Boolean));
   // The log shows its newest lines, unless the person scrolled up in it.
   if (logBox) logBox.scrollTop = logAtEnd ? logBox.scrollHeight : oldLog.scrollTop;
   // The row or card that the person reads stays where it was in the window: a new request above it moves the window.

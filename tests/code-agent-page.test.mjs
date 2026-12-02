@@ -17,6 +17,7 @@ import {
   pageView,
   startPageServer,
 } from "../plugins/doable-code-context/scripts/code-agent-page.mjs";
+import { ServiceHelper, saveResult, saveService } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
 import { parseArgs, serviceDir } from "../plugins/doable-code-context/scripts/code-agent-service.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -233,7 +234,8 @@ class Log {
 function machine(t, name = "mac-mini-1") {
   const base = mkdtempSync(join(tmpdir(), "code-agent-page-"));
   t.after(() => rmSync(base, { recursive: true, force: true }));
-  const env = { PATH: "/usr/bin:/bin", DOABLE_CODE_AGENT_HOME: join(base, "home"), DOABLE_CODE_AGENT_NO_LAUNCH: "1" };
+  // The page that a test runs with --pid-file is also the helper: it sends no report to Doable MCP.
+  const env = { PATH: "/usr/bin:/bin", DOABLE_CODE_AGENT_HOME: join(base, "home"), DOABLE_CODE_AGENT_NO_LAUNCH: "1", DOABLE_CODE_AGENT_NO_REPORT: "1" };
   const dir = serviceDir(env, name);
   mkdirSync(dir, { recursive: true });
   // The part of setup's config.json that the page reads: self-update is on, for the installed plugin.
@@ -2633,4 +2635,87 @@ test("a machine whose session has not written anything says so once in the heade
   turnOn(t, m);
   const page = await scriptPage(t, m);
   assert.equal(page.parts.status.childNodes[0].textContent, "No log yetThe serving session has not written anything on this computer. When it runs, its steps show here.");
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------------------------------------------------
+
+test("the page shows the services that the session recorded, as the helper checked them last, between Now and the tabs, with its notes masked and the report's problem", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1")).text());
+  // No service recorded: no Services part.
+  assert.deepEqual(summaryOf(m).services, { list: [], reportedAt: null, reportProblem: null, fileProblem: null });
+  const quiet = await scriptPage(t, m);
+  assert.deepEqual(headings(quiet.parts.content, "H2"), ["Now"]);
+
+  saveService(m.dir, { id: "vpn", label: "Office VPN", kind: "script", description: "The VPN to the internal sites.", command: "exit 0" });
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki: OK when it shows the page list." });
+  saveService(m.dir, { id: "crm", label: "CRM", kind: "none" });
+  saveResult(m.dir, { id: "wiki", ok: false, note: `A sign-in page; password=${NAMED_PASSWORD} was in its form.` });
+  // The helper's round: the machine's environment keeps it from sending a report.
+  await new ServiceHelper({ dir: m.dir, machine: m.name, env: m.env, mask: (text) => maskSecrets(text) }).round();
+  const state = JSON.parse(readFileSync(join(m.dir, "service-state.json"), "utf8")).services;
+  const masked = "A sign-in page; password=**** was in its form.";
+  assert.deepEqual(summaryOf(m).services, {
+    list: [
+      { id: "vpn", label: "Office VPN", description: "The VPN to the internal sites.", kind: "script", state: "ok", since: state.vpn.since, checkedAt: state.vpn.checked_at, note: null },
+      { id: "wiki", label: "Team wiki", description: "", kind: "agent", state: "failed", since: state.wiki.since, checkedAt: state.wiki.checked_at, note: masked },
+      { id: "crm", label: "CRM", description: "", kind: "none", state: "not_here", since: state.crm.since, checkedAt: null, note: null },
+    ],
+    reportedAt: null,
+    reportProblem: null,
+    fileProblem: null,
+  });
+  // Neither the command nor the look words reach the page.
+  const data = new PageData({ machine: m.name, env: m.env, now: CLOCK }).json();
+  assert.ok(!data.includes("exit 0") && !data.includes("page list") && !data.includes(NAMED_PASSWORD));
+
+  const page = await scriptPage(t, m);
+  const { content } = page.parts;
+  assert.deepEqual(headings(content, "H2"), ["Now", "Services"]);
+  const part = find(content, (node) => node.getAttribute?.("aria-label") === "Services");
+  assert.equal(content.childNodes.indexOf(part), 1);
+  const rows = descendants(part).filter((node) => node.tagName === "TR").map((row) => row.childNodes.map((cell) => cell.textContent));
+  assert.deepEqual(rows[0], ["Service", "Kind", "State", "Since", "Last check", "Note"]);
+  assert.deepEqual(rows.slice(1).map((row) => [row[0], row[1], row[2], row[5]]), [
+    ["Office VPN", "Script check", "OK", ""],
+    ["Team wiki", "Agent check", "Failed", masked],
+    ["CRM", "Not on this machine", "Not here", ""],
+  ]);
+  assert.deepEqual(rows[3].slice(3, 5), ["", ""]);
+  assert.notEqual(rows[1][4], "None yet");
+  assert.equal(find(part, (node) => node.tagName === "TD" && node.textContent === "Office VPN").title, "The VPN to the internal sites.");
+
+  // A report that Doable did not take: the page says so, with the helper's words.
+  const pluginDir = join(m.base, "plugin");
+  mkdirSync(pluginDir);
+  const port = await freePort();
+  writeFileSync(join(pluginDir, ".mcp.json"), JSON.stringify({ mcpServers: { doable: { url: `http://127.0.0.1:${port}/mcp`, headers: { "X-Doable-Plugin-Version": "9.8.7" } } } }));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8")), pluginDir }));
+  const { DOABLE_CODE_AGENT_NO_REPORT: _noReport, ...reporting } = m.env;
+  await new ServiceHelper({ dir: m.dir, machine: m.name, env: { ...reporting, DOABLE_API_KEY: KEY }, mask: (text) => maskSecrets(text) }).round();
+  await page.load();
+  const callout = find(page.parts.content, (node) => node.className === "callout" && node.textContent.startsWith("The report to Doable failed"));
+  assert.match(callout.textContent, new RegExp(`: http://127\\.0\\.0\\.1:${port}/code-agent/services could not be reached \\(ECONNREFUSED\\)\\. The helper sends it again every 30 seconds\\.$`));
+});
+
+test("a services.json that a person broke shows why in the Services part, and the rest of the page stays", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1")).text());
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." });
+  const file = join(m.dir, "services.json");
+  writeFileSync(file, readFileSync(file, "utf8").replace('"agent"', '"web"'));
+  const why = `${file} holds a service that is not valid: The kind must be script, agent or none. Only the service command writes it: save that service again with it.`;
+  const summary = summaryOf(m);
+  assert.deepEqual(summary.services, { list: [], reportedAt: null, reportProblem: null, fileProblem: why });
+  assert.deepEqual(summary.requests.map((row) => row.id), ["CA-AAAAA1"]);
+
+  const page = await scriptPage(t, m);
+  assert.deepEqual(headings(page.parts.content, "H2"), ["Now", "Services"]);
+  const part = find(page.parts.content, (node) => node.getAttribute?.("aria-label") === "Services");
+  assert.ok(find(part, (node) => node.className === "callout" && node.textContent === why));
+  assert.equal(find(part, (node) => node.tagName === "TABLE"), undefined);
 });

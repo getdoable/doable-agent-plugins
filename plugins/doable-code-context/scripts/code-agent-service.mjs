@@ -33,24 +33,36 @@
 //   node code-agent-service.mjs status|stop|remove --machine NAME
 //   node code-agent-service.mjs page --machine NAME [--port N]
 //   node code-agent-service.mjs browser
+//   node code-agent-service.mjs service save|remove|list|show|check|result [--machine NAME] ...
 // Each command refuses an option that it does not take (COMMAND_OPTIONS): for example the page command takes its port
 // as --port, and setup and start take the page's port as --page-port. setup and start refuse to run as root, except in a
 // sandbox on a machine without launchd (refuseRoot): Claude Code refuses the bypass permission mode for root.
 // The start script runs these (DIR is the machine's folder; EFFORT is what session-effort printed for the session;
-// --plugin and --scope only with self-update on):
+// --plugin and --scope only with self-update on; N is the page's port, or `off` with the page off):
 //   node code-agent-service.mjs session-effort --dir DIR
 //   node code-agent-service.mjs update-request --dir DIR --from BYTES --ran-at EFFORT [--plugin doable-code-context@MARKETPLACE --scope SCOPE]
 //   node code-agent-service.mjs write-start-script --dir DIR
 //   node code-agent-service.mjs stop-page|check-page --dir DIR
-//   node code-agent-service.mjs page --machine NAME --port N --pid-file DIR/page.pid
+//   node code-agent-service.mjs page --machine NAME --port N|off --pid-file DIR/page.pid
 //
 // `page` serves a page at http://127.0.0.1:N/ (N is 47615 unless --port gives another) that other computers cannot open
 // (any account of this computer can): the serving session and the requests that it served, from its files on this
-// computer (code-agent-page.mjs). The start script runs it next to the serving session, unless setup or start got
-// `--page off` (N is `--page-port`, else 47615), and starts it again when it ended; `stop` and `remove` stop it. With
-// `--pid-file`, the page writes its own process id to that file, and its messages name the service's steps. A person
-// runs it by hand, until Ctrl-C, for a machine with the page off or on another port. `browser` prints the Chrome that
-// the person chose in Claude Code: the serving session runs it before it uses the browser (the Skill's "The browser").
+// computer (code-agent-page.mjs). The start script runs it next to the serving session (N is `--page-port`, else 47615),
+// and starts it again when it ended; `stop` and `remove` stop it. With `--pid-file`, the page writes its own process id
+// to that file, its messages name the service's steps, and its process is also the helper: it checks the services that
+// the serving session recorded and reports their states to Doable (code-agent-service-checks.mjs, README "Services").
+// With `--page off` at setup or start, the start script runs the same command with `--port off`: the helper alone, with
+// no page. A person runs the page by hand, until Ctrl-C, for a machine with the page off or on another port: that page
+// runs no helper. `browser` prints the Chrome that the person chose in Claude Code: the serving session runs it before it
+// uses the browser (the Skill's "The browser").
+//
+// `service` is the serving session's record of the services of this machine (README, "Services"), in the machine's
+// folder (DOABLE_CODE_AGENT_HOME, which the start script exports, else the default place); the machine is --machine,
+// else DOABLE_MACHINE_NAME, which the serving session has:
+//   service save --id ID --label TEXT --kind script|agent|none [--description TEXT] [--command TEXT | --look TEXT]
+//   service remove|show|check --id ID
+//   service list
+//   service result --id ID --ok|--failed [--note TEXT]
 //
 // The serving session can use every tool with no permission check, and Claude in Chrome, so that it can open a page in
 // this machine's Chrome, for example the link of a sign-up mail from the request's test inbox. Only the rules of its
@@ -59,11 +71,12 @@
 // project-scoped Doable MCP server of that name), so that the session cannot send a request to itself with it.
 //
 // For development, DOABLE_CODE_AGENT_PLUGIN_DIR at setup makes the serving session load the plugin from that folder
-// (`claude --plugin-dir`) in place of the installed plugin. For tests, DOABLE_CODE_AGENT_NO_LAUNCH writes the files and
-// starts nothing, DOABLE_CODE_AGENT_NO_LAUNCHD starts the start script on a Mac as on a machine without launchd, and
-// DOABLE_CODE_AGENT_WAIT_S sets how many seconds (a whole number) setup and start wait for the session's first wait for a
-// request. In the environment of the start script, DOABLE_CODE_AGENT_RESTART_WAIT_S and DOABLE_CODE_AGENT_ASKED_WAIT_S
-// take the place of its waits of 5 and 30 minutes between two sessions.
+// (`claude --plugin-dir`) in place of the installed plugin, and the helper report to the Doable MCP of that folder's
+// .mcp.json. For tests, DOABLE_CODE_AGENT_NO_LAUNCH writes the files and starts nothing, DOABLE_CODE_AGENT_NO_LAUNCHD
+// starts the start script on a Mac as on a machine without launchd, and DOABLE_CODE_AGENT_WAIT_S sets how many seconds
+// (a whole number) setup and start wait for the session's first wait for a request. In the environment of the start
+// script, DOABLE_CODE_AGENT_RESTART_WAIT_S and DOABLE_CODE_AGENT_ASKED_WAIT_S take the place of its waits of 5 and 30
+// minutes between two sessions, and DOABLE_CODE_AGENT_NO_REPORT keeps the helper from sending its report.
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
@@ -87,13 +100,26 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  ANY_DOABLE_KEY,
+  checkServiceNow,
+  logTime,
+  removeService,
+  saveResult,
+  saveService,
+  serviceLines,
+  serviceShowLines,
+  servicesStatusLines,
+} from "./code-agent-service-checks.mjs";
+
+// Any Doable API key: `status` and the page (code-agent-page.mjs) mask each one in what they show.
+export { ANY_DOABLE_KEY };
+
 // Not '.' or '..': the machine's folder would be the folder of all machines or the one above it, which `page` would
 // read and `remove` would delete.
 const MACHINE_NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/;
 // An organization API key: the code agent tools refuse a personal key and a login token.
 const ORGANIZATION_KEY = /^sk-doable-(?!personal-)[A-Za-z0-9_-]{16,}$/;
-// Any Doable API key: `status` and the page (code-agent-page.mjs) mask each one in what they show.
-export const ANY_DOABLE_KEY = /sk-doable-[A-Za-z0-9_-]+/;
 // The prefix of the tool names of the plugin's Doable MCP server: the server that sends the key and the machine name of
 // this setup (the env file) to Doable.
 const PLUGIN_TOOLS = "mcp__plugin_doable-code-context_doable__";
@@ -282,30 +308,35 @@ function pageAddress(port) {
   return `http://127.0.0.1:${port}/`;
 }
 
-// The start script's lines for the page (README, "The code agent's page") before its loop. `page` is null with the page
-// off, else the machine's name and the page's port. Each start script first stops the page that an earlier one started
-// (`stop-page`): also the page of an older release, after a self-update's exec. With the page on, it then starts this
-// release's page in the background with the start script's node, unless the stop file is there (launchd runs the start
-// script of a stopped machine at each login): its output goes to page.log, which each start empties, and its process
-// id to page.pid. The page also writes its own process id there (`--pid-file`): the node of the start script's PATH can
-// be a program that runs node as its child (for example a version manager's shim), and then `$!` names that program,
-// not the page. Each write of page.pid is a rename, so that no reader (check-page, stop) finds the file empty. The page
-// finds the machine's folder in DOABLE_CODE_AGENT_HOME, which the environment of launchd does not hold.
+// The start script's lines for the page and the helper (README, "The code agent's page" and "Services") before its
+// loop. The page's process is the helper: it checks the services that the serving session recorded and reports them to
+// Doable. `page` gives the machine's name, whether the page is on, and its port. Each start script first stops the page
+// that an earlier one started (`stop-page`): also the page of an older release, after a self-update's exec. It then
+// starts this release's page in the background with the start script's node, unless the stop file is there (launchd
+// runs the start script of a stopped machine at each login): with the page off, the same command with `--port off`,
+// which runs the helper alone. Its output goes to page.log, which each start empties, and its process id to page.pid.
+// The page also writes its own process id there (`--pid-file`): the node of the start script's PATH can be a program
+// that runs node as its child (for example a version manager's shim), and then `$!` names that program, not the page.
+// Each write of page.pid is a rename, so that no reader (check-page, stop) finds the file empty. The page finds the
+// machine's folder in DOABLE_CODE_AGENT_HOME, which the start script exports (the environment of launchd does not hold
+// it).
 //
 // Keep these in each release: after a self-update's exec, the start script of the new release stops the page that the
 // start script of the old release started. They are the page's process id in page.pid of the machine's folder; the
 // stop-page step before the page starts; a page command line that holds
-// `code-agent-service.mjs page --machine <machine> --port ` (pageCommand); and the keys `page` and `pagePort` of
-// config.json, where a missing key means on and 47615 (pageOf).
+// `code-agent-service.mjs page --machine <machine> --port ` (pageCommand), with the page on and off; and the keys `page`
+// and `pagePort` of config.json, where a missing key means on and 47615 (pageOf).
 function pageStart(node, dir, page) {
   const stopEarlier = `${shellQuote(node)} ${shellQuote(SCRIPT)} stop-page --dir "$dir" >> "$dir/service.log" 2>&1\n`;
-  if (page === null) return `# The page is off (--page off): a page that an earlier start script started stops.\n${stopEarlier}`;
-  return `# The page runs next to the serving session, from this release. A page that an earlier start script started stops
-# first: also the page of an older release, after a self-update. After \`stop\` (the stop file), no page starts.
+  const started = page.on ? `the page starts at ${pageAddress(page.port)}` : "the helper starts, with the page off";
+  return `# The page runs next to the serving session, from this release: its process is also the helper, which checks this
+# machine's services and reports them to Doable, and with --page off it runs with no page (--port off). A page that an
+# earlier start script started stops first: also the page of an older release, after a self-update. After \`stop\` (the
+# stop file), no page starts.
 start_page() {
   : > "$dir/${PAGE_LOG}"
-  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the page starts at ${pageAddress(page.port)}" >> "$dir/service.log"
-  DOABLE_CODE_AGENT_HOME=${shellQuote(dirname(resolve(dir)))} ${shellQuote(node)} ${shellQuote(SCRIPT)} page --machine ${shellQuote(page.machine)} --port ${page.port} --pid-file "$dir/${PAGE_PID}" >> "$dir/${PAGE_LOG}" 2>&1 &
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ${started}" >> "$dir/service.log"
+  ${shellQuote(node)} ${shellQuote(SCRIPT)} page --machine ${shellQuote(page.machine)} --port ${page.on ? page.port : "off"} --pid-file "$dir/${PAGE_PID}" >> "$dir/${PAGE_LOG}" 2>&1 &
   echo $! > "$dir/${PAGE_PID}.start"
   mv -f "$dir/${PAGE_PID}.start" "$dir/${PAGE_PID}"
   # Else bash writes a line with the page's command to its stderr (service.log under launchd) when the page is stopped.
@@ -315,7 +346,7 @@ ${stopEarlier}[ -e "$dir/stopped" ] || start_page
 `;
 }
 
-// The start script's step for the page before each session's start, with the page on.
+// The start script's step for the page (or the helper alone, with the page off) before each session's start.
 function pageCheck(node) {
   return `  # When the page does not run (it ended, or its port is in use), check-page writes why to service.log, and the page
   # starts again. The session starts in any case.
@@ -370,7 +401,9 @@ function effortStep(node) {
 
 // The start script. `service` is null in a script with no step before or after a session and no page (the tests of the
 // session's command line). Else it gives `node` (findNode), the installed plugin to update (`update`, see
-// afterSessionStep), and the page (`page`, see pageStart). Keep the session's command line's start as it is,
+// afterSessionStep), and the page (`page`, see pageStart). The script exports DOABLE_CODE_AGENT_HOME, the folder of all
+// machines: the page and the session's `service` commands find this machine's folder in it, also when setup put it in
+// another place than the default. Keep the session's command line's start as it is,
 // `<claude> -p [--plugin-dir <folder>] --permission-mode bypassPermissions --chrome`: start reads an older start script
 // by it (scriptEnvironment). --effort comes after it.
 export function runScript({ dir, folder, claude, path, wake, pluginDir = null, service = null }) {
@@ -388,7 +421,7 @@ export function runScript({ dir, folder, claude, path, wake, pluginDir = null, s
   let end = "";
   if (service !== null) {
     start = `${EFFORT_START}${pageStart(service.node, dir, service.page)}`;
-    before = `${service.page === null ? "" : pageCheck(service.node)}  # The size of the session's output before this session: update-request reads only what this session adds.
+    before = `${pageCheck(service.node)}  # The size of the session's output before this session: update-request reads only what this session adds.
   from=0
   [ -f "$dir/session.jsonl" ] && from=$(wc -c < "$dir/session.jsonl" | tr -d ' ')
 ${effortStep(service.node)}`;
@@ -407,6 +440,7 @@ set -u
 umask 077
 dir=${shellQuote(dir)}
 . "$dir/env"
+export DOABLE_CODE_AGENT_HOME=${shellQuote(dirname(resolve(dir)))}
 unset ANTHROPIC_API_KEY
 export PATH=${shellQuote(path)}
 # In print mode the MCP servers can connect after the first turn starts; the skill's first call needs Doable's tools.
@@ -493,7 +527,7 @@ function writeRunScript(dir, config, update, node) {
     path: config.path,
     wake: config.wake,
     pluginDir: config.pluginDir,
-    service: { node, update, page: page.on ? { machine: config.machine, port: page.port } : null },
+    service: { node, update, page: { machine: config.machine, on: page.on, port: page.port } },
   });
   const next = join(dir, "run.sh.next");
   writeFileSync(next, script, { mode: 0o700 });
@@ -914,11 +948,12 @@ const RESTART_SENTENCE = /^Doable asks for a new session at the effort ([a-z_]+)
 // effort that this plugin does not know (a value of a newer Doable), each null when the answer does not ask for it.
 // `restart` is always one of CODE_AGENT_EFFORTS. `text` is the text of the call's result. The service's steps and the
 // page (code-agent-page.mjs) read the answers with this one function. Doable MCP's ask for a newer plugin is the words
-// "Doable needs the plugin 0.6.5 on this machine. End the session now, ...", and its ask for a new session the words
+// "Doable needs the plugin 0.6.6 on this machine. End the session now, ...", and its ask for a new session the words
 // "Doable asks for a new session at the effort high. End the session now, ...". Claude Code gives the session, and
 // writes in its output, the answer's structured content as compact JSON:
-// {"request":null,"capabilities_missing":false,"update":"Doable needs the plugin 0.6.5 on this machine. ..."}, or with
-// "restart":"Doable asks for a new session at the effort high. ..." in place of `update`. A client that passes only the
+// {"request":null,"capabilities_missing":false,"update":"Doable needs the plugin 0.6.6 on this machine. ..."}, or with
+// "restart":"Doable asks for a new session at the effort high. ..." in place of `update`. An answer with Doable's
+// `service_work` (services to set up or check, README "Services") asks for neither. A client that passes only the
 // answer's text block gives the words alone. So an ask is a text that starts with its sentence, or a JSON record
 // with no request (`request` null or absent) whose `update` or `restart` is a text that starts with it. A record that
 // holds a request is never an ask, whatever its texts hold: the same words in a request's text are the asker's words,
@@ -1320,12 +1355,27 @@ function pageState(dir, machine, state) {
   return `The page: on, at ${address}; it does not run now (service.log and ${join(dir, PAGE_LOG)} say why).`;
 }
 
+// What `status` says about the helper (README, "Services"), with the code agent's `state` (serviceState): the page's
+// process, which also runs with the page off. A start script of plugin 0.6.5 or older runs no helper: it exports no
+// DOABLE_CODE_AGENT_HOME.
+function helperState(dir, machine, state) {
+  const what = "The helper (it checks the services of this machine and reports them to Doable)";
+  if (runningPage(dir, machine) !== null) return `${what}: it runs now.`;
+  if (!readFileSync(join(dir, "run.sh"), "utf8").includes("export DOABLE_CODE_AGENT_HOME=")) {
+    return `${what}: the start script of this machine is from an older release, which runs no helper. Run stop, then start --machine ${machine} (a self-update starts it too).`;
+  }
+  if (state !== "on") return `${what}: it runs only while the code agent runs.`;
+  return `${what}: it does not run now (service.log and ${join(dir, PAGE_LOG)} say why).`;
+}
+
 export function status(machine, env, print = console.log) {
   const state = serviceState(machine, env);
   const dir = serviceDir(env, machine);
   print(`Code agent "${machine}": ${state}.`);
   print(SELF_UPDATE_WORDS[selfUpdateState(machine, env)](machine));
   print(pageState(dir, machine, state));
+  print(helperState(dir, machine, state));
+  for (const line of servicesStatusLines(dir)) print(line.replace(new RegExp(ANY_DOABLE_KEY.source, "g"), "sk-doable-****"));
   print(effortWords(effortOf(setupConfig(machine, env))));
   const asked = askedRelease(dir);
   if (asked !== null) {
@@ -1360,11 +1410,6 @@ export function remove(machine, env, print = console.log) {
 function machineConfig(dir) {
   if (!dir || !isAbsolute(dir) || !existsSync(join(dir, "config.json"))) fail("--dir must be the folder of a code agent that setup set up.");
   return JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
-}
-
-// A time as the start script writes it to service.log: UTC, in whole seconds.
-function logTime() {
-  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 // The installed plugins that Claude Code lists, as `{ list }`: entries with `id` (name@marketplace), `version`, `scope`
@@ -1450,15 +1495,23 @@ export function writeStartScript({ dir }, env) {
 }
 
 // `stop-page`: the start script's step at its start and after its loop. It stops the page that a start script started
-// (page.pid), of this release or of another one, and prints a line for service.log when it stopped one.
+// (page.pid), of this release or of another one, also the helper alone with the page off, and prints a line for
+// service.log when it stopped one.
 export function stopPageStep({ dir }, print) {
   const config = machineConfig(dir);
   const pids = stopPage(dir, config.machine);
-  if (pids.length > 0) print(`${logTime()} the page (${processWords(pids)}) stopped.`);
+  if (pids.length > 0) print(`${logTime()} the ${pageOf(config).on ? "page" : "helper"} (${processWords(pids)}) stopped.`);
 }
 
-// The page's address line in page.log: the page prints it when it listens.
+// The page's address line in page.log, which the page prints when it listens, and the line of the helper with the page
+// off (`page --port off`), which it prints when it runs.
 const PAGE_LISTENS = /^The page of the code agent ".+": http:\/\/127\.0\.0\.1:\d+\/$/m;
+const HELPER_RUNS = /^The helper of the code agent ".+" runs, with the page off\.$/m;
+
+// The line that the helper prints with the page off (HELPER_RUNS).
+export function helperRunsLine(machine) {
+  return `The helper of the code agent "${machine}" runs, with the page off.`;
+}
 
 // The last lines of page.log, masked with `mask` (the page's output holds the error that ended it, and can hold
 // another text of a log). Eight lines keep the error's message above a short stack.
@@ -1474,13 +1527,18 @@ function pageLogEnd(dir, mask) {
 }
 
 // The process id of the page that the start script started (runningPage) once that page listens (its address line in
-// page.log), or null once it ended. A page that has just started can still end, for example when its port is in use:
-// this waits up to PAGE_START_S seconds for one or the other.
+// page.log), or, with the page off, once the helper runs (its line in page.log); or null once it ended. A page that has
+// just started can still end, for example when its port is in use: this waits up to PAGE_START_S seconds for one or the
+// other.
 function settledPage(dir, machine) {
   const log = join(dir, PAGE_LOG);
   const until = Date.now() + PAGE_START_S * 1000;
+  const runs = () => {
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+    return PAGE_LISTENS.test(text) || HELPER_RUNS.test(text);
+  };
   let pid = runningPage(dir, machine);
-  while (pid !== null && Date.now() < until && !(existsSync(log) && PAGE_LISTENS.test(readFileSync(log, "utf8")))) {
+  while (pid !== null && Date.now() < until && !runs()) {
     pause(100);
     pid = runningPage(dir, machine);
   }
@@ -1497,16 +1555,18 @@ function pageAfterLaunch(dir, config, seen, mask) {
   return { runs: false, why: pageLogEnd(dir, mask) };
 }
 
-// `check-page`: the start script's step before each session's start, with the page on. It returns 0 while the page
-// that the start script started (page.pid) runs, once it listens (settledPage). When the page does not run, it prints
-// one line for service.log, with the last lines of page.log masked with `mask`, and returns PAGE_NOT_RUNNING: the start
-// script then starts the page again.
+// `check-page`: the start script's step before each session's start, with the page on or off. It returns 0 while the
+// page that the start script started (page.pid) runs, once it listens, or with the page off once the helper runs
+// (settledPage). When it does not run, it prints one line for service.log, with the last lines of page.log masked with
+// `mask`, and returns PAGE_NOT_RUNNING: the start script then starts it again.
 export function checkPage({ dir }, print, mask) {
   const config = machineConfig(dir);
   if (settledPage(dir, config.machine) !== null) return 0;
-  print(
-    `${logTime()} the page at ${pageAddress(pageOf(config).port)} does not run (README, "The code agent's page"); the start script starts it again. ${pageLogEnd(dir, mask)}`,
-  );
+  const page = pageOf(config);
+  const what = page.on
+    ? `the page at ${pageAddress(page.port)} does not run (README, "The code agent's page")`
+    : 'the helper (the page is off) does not run (README, "Services")';
+  print(`${logTime()} ${what}; the start script starts it again. ${pageLogEnd(dir, mask)}`);
   return PAGE_NOT_RUNNING;
 }
 
@@ -1671,9 +1731,39 @@ export function sessionEffort({ dir }, env, log, mask) {
   return NO_EFFORT_OPTION;
 }
 
+// `service ...`: the serving session's record of the services of this machine (README, "Services"), which a person can
+// read and check too. `action` is save, remove, list, show, check or result. The machine is --machine, else
+// DOABLE_MACHINE_NAME (the serving session has it), and its folder is in DOABLE_CODE_AGENT_HOME (the start script exports
+// it), else in the default place. `mask` masks the output of a check that `service check` prints. It fails, as the other
+// commands do, for a machine that is not set up: a session that a person started by hand has no helper to check and
+// report the services.
+export async function service(action, options, env, print = console.log, mask = maskBasic) {
+  const machine = options.machine ?? env.DOABLE_MACHINE_NAME;
+  if (machine === undefined) fail("Give the machine's name with --machine, or in DOABLE_MACHINE_NAME.");
+  const config = setupConfig(machine, env);
+  const dir = serviceDir(env, machine);
+  if (action === "save") {
+    const saved = saveService(dir, options);
+    print(`Saved the service ${saved.id} (${saved.kind}). The helper of the Always on service takes it at its next round, in 30 seconds or less.`);
+  } else if (action === "remove") {
+    removeService(dir, options.id);
+    print(`Removed the service ${options.id}.`);
+  } else if (action === "list") {
+    for (const line of serviceLines(dir)) print(line);
+  } else if (action === "show") {
+    for (const line of serviceShowLines(dir, options.id)) print(line);
+  } else if (action === "check") {
+    for (const line of await checkServiceNow(dir, { id: options.id, folder: config.folder, env, mask })) print(line);
+  } else if (action === "result") {
+    const result = saveResult(dir, { id: options.id, ok: options.ok, note: options.note });
+    print(`Saved the result of ${options.id} (${result.ok ? "OK" : "failed"}). The helper takes it at its next round, in 30 seconds or less.`);
+  } else fail("Use service save, remove, list, show, check or result.");
+}
+
 // The options that each command takes. A command refuses an option of another command, and names the options that it
 // takes: it would not use that option, and the person would think that it did (for example the page command's --port,
-// given to start to move the service's page). main refuses a command that this list does not name.
+// given to start to move the service's page). main refuses a command that this list does not name. The `service`
+// command's options are those of its action (for example "service save").
 const COMMAND_OPTIONS = {
   setup: ["--folder", "--machine", "--prompt-file", "--auto-update", "--page", "--page-port"],
   start: ["--machine", "--auto-update", "--page", "--page-port"],
@@ -1687,11 +1777,25 @@ const COMMAND_OPTIONS = {
   "write-start-script": ["--dir"],
   "stop-page": ["--dir"],
   "check-page": ["--dir"],
+  "service save": ["--machine", "--id", "--label", "--kind", "--description", "--command", "--look"],
+  "service remove": ["--machine", "--id"],
+  "service list": ["--machine"],
+  "service show": ["--machine", "--id"],
+  "service check": ["--machine", "--id"],
+  "service result": ["--machine", "--id", "--ok", "--failed", "--note"],
 };
 const KNOWN_OPTIONS = new Set(Object.values(COMMAND_OPTIONS).flat());
+// The options that take no value: the result of `service result`.
+const FLAGS = new Set(["--ok", "--failed"]);
+const SERVICE_ACTIONS = ["save", "remove", "list", "show", "check", "result"];
 
 export function parseArgs(argv) {
-  const [command, ...rest] = argv;
+  const [first, ...words] = argv;
+  // `service` and its action are one command: its options are the action's.
+  const action = first === "service" ? words.shift() : undefined;
+  if (first === "service" && !SERVICE_ACTIONS.includes(action)) fail(`Use service ${SERVICE_ACTIONS.join(", ")}.`);
+  const command = first === "service" ? `service ${action}` : first;
+  const rest = words;
   const options = {};
   let i = 0;
   while (i < rest.length) {
@@ -1703,12 +1807,26 @@ export function parseArgs(argv) {
       const pagePort = name === "--port" && takes.includes("--page-port") ? " The page's port is --page-port <number>." : "";
       fail(`${command} does not take ${name}: it takes ${takes.length === 0 ? "no option" : takes.join(", ")}.${pagePort}`);
     }
+    if (FLAGS.has(name)) {
+      if (options.ok !== undefined) fail("Give --ok or --failed, not both.");
+      options.ok = name === "--ok";
+      i += 1;
+      continue;
+    }
     const value = rest[i + 1];
     if (value === undefined) fail(`${name} needs a value.`);
     if (name === "--folder") options.folder = value;
     else if (name === "--machine") options.machine = value;
     else if (name === "--prompt-file") options.promptFile = value;
-    else if (name === "--port") options.port = portNumber(name, value);
+    // The start script runs the helper with the page off as `page --port off`.
+    else if (name === "--port") options.port = value === "off" ? "off" : portNumber(name, value);
+    else if (name === "--id") options.id = value;
+    else if (name === "--label") options.label = value;
+    else if (name === "--kind") options.kind = value;
+    else if (name === "--description") options.description = value;
+    else if (name === "--command") options.command = value;
+    else if (name === "--look") options.look = value;
+    else if (name === "--note") options.note = value;
     else if (name === "--pid-file") options.pidFile = value;
     else if (name === "--auto-update") options.autoUpdate = onOrOff(name, value);
     else if (name === "--page") options.page = onOrOff(name, value);
@@ -1721,7 +1839,7 @@ export function parseArgs(argv) {
     else fail(`Unknown option ${name}.`);
     i += 2;
   }
-  return { command, options };
+  return action === undefined ? { command, options } : { command: "service", action, options };
 }
 
 function onOrOff(name, value) {
@@ -1742,7 +1860,7 @@ function portNumber(name, value) {
 }
 
 async function main() {
-  const { command, options } = parseArgs(process.argv.slice(2));
+  const { command, action, options } = parseArgs(process.argv.slice(2));
   const env = process.env;
   if (command === "setup" || command === "start") {
     // The page's mask for the last lines of page.log that they print, loaded only for these commands, as for `page`.
@@ -1773,7 +1891,11 @@ async function main() {
     // The page's mask, loaded only for this command, as for `page`.
     const { maskSecrets } = await import("./code-agent-page.mjs");
     process.exitCode = checkPage(options, console.log, (text) => maskSecrets(text));
-  } else fail("Use setup, status, stop, start, remove, page or browser (see the comment at the top of this file).");
+  } else if (command === "service") {
+    // The page's mask for the output of a check that `service check` prints, loaded only for this command, as for `page`.
+    const { maskSecrets } = await import("./code-agent-page.mjs");
+    await service(action, options, env, console.log, (text) => maskSecrets(text));
+  } else fail("Use setup, status, stop, start, remove, page, browser or service (see the comment at the top of this file).");
 }
 
 // The real path: with a link in the path (a linked ~/.claude), the script must run, not end with no output.

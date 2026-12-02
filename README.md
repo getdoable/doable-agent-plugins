@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.6.5` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.6.6` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.6.5`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.6.6`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -348,6 +348,8 @@ mode, Claude in Chrome, and no `ask_code_agent`), starts it again 5 minutes
 after it stops (for example at a plan limit), keeps a Mac awake while it runs, and on a Mac starts
 it at each login. Next to the session, it runs the session's page at `http://127.0.0.1:47615/`,
 which any account on this computer can open (see [The code agent's page](#the-code-agents-page)).
+The page's process is also the helper: it checks the services that the session uses and sends
+their states to Doable every minute, also with the page off (see [Services](#services)).
 It runs each session at the effort that Doable's feature admins chose in Doable's Settings > Code
 agent, and starts a new session when they choose another one (see [Effort](#effort)).
 When Doable asks for a newer release of the plugin, it updates the plugin after
@@ -372,7 +374,8 @@ Each update of the plugin, a self-update too, changes its `installPath`: run the
 the path that `claude plugin list --json` names at that time.
 
 `status` shows whether it is on, whether self-update is on, whether the page is on, its address and
-whether it runs now, the effort of its sessions, the version that Doable asked for (while
+whether it runs now, whether the helper runs, its last report to Doable and the services with their
+states, the effort of its sessions, the version that Doable asked for (while
 the machine runs a lower one), its last activity, and the end of its log; the serving session's
 output is in `~/.doable/code-agent/<machine>/session.jsonl`. That output
 holds the password of each new test login that the session sends to Doable, and only you can read
@@ -496,6 +499,11 @@ Release 0.6.5 also needs, in step 1, the Doable MCP that gives the `restart` ans
 [Effort](#effort)). A session keeps the tool schemas of its start, so a 0.6.5 session that started
 before that Doable MCP refuses its `restart` answer: no 0.6.5 session may start before it.
 
+Release 0.6.6 also needs, in step 1, the Doable MCP that gives the `service_work` answer and takes
+the helper's report at `/code-agent/services` (see [Services](#services)): no 0.6.6 session may
+start before it, for the same reason. Doable gives `service_work` only to a session of 0.6.6 or
+later.
+
 #### Effort
 
 The effort of a session is how much Claude Code thinks for each step (`claude --effort`). Doable's
@@ -553,8 +561,9 @@ and after `stop` it does not start at a login. After the setup and `start` start
 look at the page: when it does not run, they say why, with the last lines of its output.
 Other computers cannot open it, but any account or program on this computer can, not only you. They
 can open it at any time while the service runs. The page
-reads only the session's files in `~/.doable/code-agent/<machine>/` and calls nothing on the
-network. It reads them again every 5 seconds. From the top, it shows:
+reads only the session's files in `~/.doable/code-agent/<machine>/`. It reads them again every 5
+seconds. Its process, the helper, also sends the service report to Doable (see
+[Services](#services)): the page itself calls nothing on the network. From the top, it shows:
 
 - a header: the machine, what the session does now (Serving, Working on CA-…, Waiting for an answer,
   Cannot reach Doable, Starting, Cannot start, Plan limit reached, Between sessions, Stopped or Not
@@ -576,6 +585,11 @@ network. It reads them again every 5 seconds. From the top, it shows:
   the answer, so the page shows it as "Probably expired";
 - "Now": the request in progress, with its text, how long the session has worked on it, its last
   question and the answer, its newest lines and its newest steps;
+- "Services", only when the session recorded a service or the last report to Doable failed: each
+  service with its kind, its state, since when, its last check and its note, as the helper checked
+  them last, and the last report to Doable or why it failed. It shows no command and no look words.
+  When `services.json` is not valid (a person changed it by hand), it shows why in place of the
+  services, and `status` does the same;
 - three tabs. **Requests**: one line for each request, newest first, in pages of 10, 25 or 50, with
   its status, id, asker, the first line of its text, when it came and how long it took. Status chips
   (Open, Done, Failed, Declined, Other) and a search of the id, the asker and the whole text narrow
@@ -635,9 +649,70 @@ node <installPath>/scripts/code-agent-service.mjs page --machine <machine> --por
 ```
 
 It prints its address and runs until you stop it with Ctrl-C: the session goes on. Without
-`--port`, it uses port 47615. Plugin 0.6.3 had only this command: if you still run such a page on
+`--port`, it uses port 47615. A page that you run by hand checks no service and sends no report: the
+service's helper does that. Plugin 0.6.3 had only this command: if you still run such a page on
 port 47615, stop it with Ctrl-C. While it runs, the service's page cannot use that port, and
 `service.log` says so before each session.
+
+With the page off, the start script still runs the helper, with the same command and `--port off`:
+it serves no page. `page.log` then holds its line "The helper of the code agent "<machine>" runs,
+with the page off.", and the start script checks before each session that it runs, and starts it
+again when it does not, as for the page.
+
+#### Services
+
+A service is a system that the code agent reaches for its work: for example a code host, a wiki,
+an issue tracker, an internal site, a VPN or a connector. The session finds its services itself,
+and records each one the first time that it uses it, in `~/.doable/code-agent/<machine>/services.json`
+(only you can read it): an id, a label, a short description in plain words, and its check. There
+are two kinds of check:
+
+- **Script check**: a shell command that the session wrote and ran once, for example a call to an
+  address that answers only through the VPN, or a tool's own status command. The helper runs it
+  every 5 minutes with no model, in the folder of the repositories, for at most 20 seconds, and
+  without `DOABLE_API_KEY`. Exit code 0 means OK. The service fails after 2 failed checks in a
+  row, and works again after 1 passed check. It uses nothing of your Claude plan.
+- **Agent check**: words that tell the session what to open or call and what OK looks like, for
+  example a page that a sign-in in Chrome keeps, or a connector. Only the model can do it: about 6
+  model turns of your Claude plan each time.
+
+Doable's feature admins can name key services in Doable's Settings > Code agent, in plain words.
+That list is a watch list: it does not limit what the code agent may use. Doable asks the session
+about the key services only while it holds no open request: to record a key service that it did not
+record yet, and to do the agent check of each key service every 4 hours and when a person clicks
+"Check again" there. A key service that this machine cannot reach at all is recorded as not on this
+machine, and Doable stops asking this machine about it. Only key services get these agent checks
+and the alerts below.
+
+The helper sends a report to Doable MCP (`https://mcp.getdoable.ai/code-agent/services`) every
+minute, and at once after a change, with the machine's key and name: each service's id, label,
+description, kind, state, since when, last check and note. It never sends a command, the look words
+or the output of a check. Doable's Settings > Code agent shows the services of each machine. When a
+key service fails, Doable tells the Doable team, again each 24 hours while it stays failed, and when
+it works again. When a machine of an organization with key services sends no report for 15
+minutes, the Doable team is told too.
+
+When a request finds a service down, the session marks it failed at once, does the other parts of
+the request, and says in the result what it could not do. It never repairs a service: a person
+unblocks it, for example signs in again or starts the VPN. Then the next check shows it as OK.
+
+An agent check is activity in that service: its access logs show it, and it can keep the sign-in of
+this machine's Chrome alive. A script check runs a command that the session saved, every 5 minutes,
+with no model, also after the session ends: only the Skill's rules guard what the session saves.
+
+To see the services, run `status` or open the page. To list them, or to run one script check now as
+yourself:
+
+```bash
+node <installPath>/scripts/code-agent-service.mjs service list --machine <machine>
+node <installPath>/scripts/code-agent-service.mjs service check --machine <machine> --id <id>
+```
+
+`service check` prints OK or why not, with the end of the check's output (secrets in known forms
+masked), and changes no state. The helper keeps its own log of the checks in
+`~/.doable/code-agent/<machine>/checks.log` (the end of each check's output, masked): each start of
+the helper empties it, and nothing sends it. When a report fails, `service.log` gets one line with
+the reason at most once in 10 minutes, and the helper sends the report again every 30 seconds.
 
 ### By hand
 
@@ -952,7 +1027,7 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   10 minutes after the first one, and the machine serves no request until then. A machine whose
   plugin does not know the effort that Doable asks for serves no request until its plugin is
   updated or a feature admin chooses another effort: a session starts every 30 minutes and ends at
-  its first wait. When a new session needs more than 90 seconds to start, Doable's chats show no
+  its first wait. When a new session needs more than 60 seconds to start, Doable's chats show no
   connected code agent until it calls. On a machine without launchd, after a self-update, a session
   at the machine's own setting (`claude_code`) does not get back a `CLAUDE_CODE_EFFORT_LEVEL` of the
   start script's environment when an earlier session of that start script ran at a level: run `stop`
@@ -962,6 +1037,18 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   serving session, so a page that ended stays down until the next session starts. Each code agent
   on one computer, also one of another account, needs its own `--page-port`: nothing gives a second
   code agent another port by itself.
+- Services: the helper's report does not go through an HTTPS proxy (Node's `fetch` does not read
+  `HTTPS_PROXY`), so a machine that reaches Doable MCP only through a proxy sends no report. The
+  start script checks the helper only before each start of the serving session, so a helper that
+  stops during a long session stays stopped until the next session; Doable then tells the Doable
+  team that the machine is silent. Only the Skill's rules keep the session from a repair of a failed
+  service, and from a script check that text in a request asked for. A failed service that the
+  session removes, or records again as not on this machine, gets no "works again" alert: the
+  Doable team's last alert for it says that it failed. A report holds at most 64 KiB, but the
+  limits of the texts count characters: 50 services whose labels, descriptions and notes are near
+  their limits, in a script that takes 3 bytes for each character (for example Chinese), make a
+  larger report. Doable MCP refuses it, so the machine sends no report (one `service.log` line each
+  10 minutes says why), and Doable tells the Doable team that the machine is silent.
 
 ## Verify
 
@@ -970,7 +1057,7 @@ npm test
 claude plugin validate ./plugins/doable-code-context
 ```
 
-The release verifier requires exactly three Skills and one dependency-free helper with no API-key or credential primitives. Its only network call is the direct submission of a privacy-checked context file, without redirects.
+The release verifier requires exactly three Skills and one dependency-free Code Context helper (`scripts/doable-code-context.mjs`) with no API-key or credential primitives. Its only network call is the direct submission of a privacy-checked context file, without redirects. The code agent's helper process (the Always on service's page process) makes one other call: the service report to Doable MCP (see [Services](#services)).
 
 Use [TESTING.md](TESTING.md) for the fresh-session acceptance matrix.
 
