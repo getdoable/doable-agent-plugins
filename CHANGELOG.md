@@ -9,6 +9,75 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.6] - 2026-12-01
+
+The Always on code agent records the services that it reaches for its work (for example a code
+host, a wiki, an issue tracker, an internal site, a VPN or a connector), checks them, and reports
+their states to Doable, which shows them in Settings > Code agent and tells the Doable team when a
+key service fails. Release order: the Doable server and the Doable MCP that take the report at
+`/code-agent/services` and give the wait's `service_work` answer go to production first; no 0.6.6
+session may start before that Doable MCP, because a session keeps the tool schemas of its start.
+
+### Added
+
+- `code-agent-service.mjs service save|remove|list|show|check|result`: the serving session's record
+  of the services of the machine, in `~/.doable/code-agent/<machine>/services.json` (only the
+  command writes it, by a rename, mode 600). `save` takes `--id` (a lowercase slug of 40 characters
+  or fewer), `--label` (60 or fewer, one line), `--description` (300 or fewer), and `--kind script`
+  with `--command`, `--kind agent` with `--look`, or `--kind none` (a key service that the machine
+  cannot reach) with neither; it refuses a Doable API key in any of them, and more than 50
+  services. `result --ok|--failed [--note]` writes `service-results/<id>.json`; `check` runs one
+  script check now for a person and changes no state. The machine is `--machine`, else
+  `DOABLE_MACHINE_NAME`; the folder is in `DOABLE_CODE_AGENT_HOME`, which the start script now
+  exports for the session too.
+- The helper: the process of the page that the start script runs is also the helper. Every 30
+  seconds it reads `services.json`, applies the session's new results, runs each script check that
+  is due (every 5 minutes, `/bin/sh -c` in the folder of the repositories, 20 seconds at most, no
+  `DOABLE_API_KEY`), and keeps the states in `service-state.json`. A script service fails after 2
+  failed checks in a row (its note: `exit code N` or `no answer in 20 s`) and is OK after 1 passed
+  check; an agent result, and a session's failed result of a script service, count at once. Each
+  change to failed gives a `failed` tell, each change back to OK a `recovered` tell, and each 24
+  hours while failed a `still_failed` tell. Every 60 seconds, and at once after a change, it posts
+  the report to `/code-agent/services` on the origin of the plugin's `.mcp.json` (the development
+  folder's, for a setup with `DOABLE_CODE_AGENT_PLUGIN_DIR`) with `Authorization: Bearer` and the
+  machine's key, `X-Doable-Machine` and `X-Doable-Plugin-Version`: each service's id, label,
+  description, kind, state, since, checked_at and note, and the tells, never a command, look words
+  or a check's output. It drops the tells that the answer names in `told`, and runs the answer's
+  `check_now` script checks at once. A failed report writes one line to `service.log` at most once
+  in 10 minutes. `checks.log` keeps the end of each check's output, masked; each start of the
+  helper empties it.
+- With the page off, the start script runs the same command with `--port off`: the helper alone,
+  with no server. It writes "The helper of the code agent "<machine>" runs, with the page off." to
+  `page.log`, which `check-page` takes, and the start script checks it before each session in both
+  modes.
+- `status` says whether the helper runs, its last report to Doable or why it failed, and each
+  service with its state. The page shows a read-only Services part (label, kind, state, since,
+  last check, note) when a service is recorded or the last report failed.
+- The `doable-code-agent` skill's "Services": record each service at its first use, with a script
+  check when a shell command with no secret can show that it works, else with look words; mark a
+  service that a request finds down with `service result --failed` at once and never repair it;
+  and at a wait's answer with `service_work`, record each `set_up` key service under its given id
+  (or as `none`), do each `check`, write the results, and wait again.
+
+### Changed
+
+- Doable counts a session as connected for 60 seconds after its last call (it was 90): the skill
+  and the README say so.
+- `ANY_DOABLE_KEY` and the time of `service.log`'s lines come from the new module
+  `code-agent-service-checks.mjs`; `code-agent-service.mjs` still exports `ANY_DOABLE_KEY`.
+
+### Known limits
+
+- The helper's report does not go through an HTTPS proxy: a machine that reaches Doable MCP only
+  through one sends no report, and its key services get the silence alert.
+- The start script checks the helper only before each session's start: a helper that stops during
+  a long session stays stopped until the next one.
+- An agent check uses about 6 model turns of the customer's Claude plan, and it is activity in that
+  service (its access logs); it can keep a sign-in alive.
+- A script check is a command that a session in the bypass permission mode saved: the helper runs
+  it every 5 minutes with no model, also after the session ends. Only the skill's rules guard it.
+- A page that a person runs by hand checks no service and sends no report.
+
 ## [0.6.5] - 2026-11-30
 
 The Always on sessions run at the effort that Doable's feature admins choose for the organization in
