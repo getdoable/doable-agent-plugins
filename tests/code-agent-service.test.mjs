@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { maskSecrets } from "../plugins/doable-code-context/scripts/code-agent-page.mjs";
+import { ServiceHelper } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
 import {
   ASKED_WAIT,
   DEFAULT_PAGE_PORT,
@@ -22,6 +23,7 @@ import {
   remove,
   runScript,
   selfUpdate,
+  service,
   serviceDir,
   sessionEffort,
   setup,
@@ -121,11 +123,17 @@ function machine() {
     DOABLE_CODE_AGENT_HOME: join(base, "home"),
     DOABLE_CLAUDE_BIN: claude,
     DOABLE_CODE_AGENT_NO_LAUNCH: "1",
+    // The helper of a start script that a test launches sends no report to Doable MCP.
+    DOABLE_CODE_AGENT_NO_REPORT: "1",
     // No config file of Claude Code, so no chosen Chrome. Without it, the tests would read the developer's own file.
     CLAUDE_CONFIG_DIR: join(base, "claude-config"),
   };
   return { base, folder, prompt, env, claude, oldClaude, otherClaude, listFile };
 }
+
+// The environment of a start script that a test runs: the short PATH of launchd, and no report of the helper to Doable
+// MCP (the start script runs the helper next to the session, also with the page off).
+const RUN_ENV = { PATH: "/usr/bin:/bin", DOABLE_CODE_AGENT_NO_REPORT: "1" };
 
 // A key of an MCP server in Claude Code's config file, next to the choice of the Chrome.
 const CONFIG_SECRET = "mcp-server-secret";
@@ -1029,12 +1037,16 @@ const UPDATE_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --from 
 const REQUEST_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --from "$from" --ran-at "$effort" >> "$dir/service.log" 2>&1`;
 // service.log's lines of a session that ended with code 0, at the effort of a config.json with none (xhigh) or `effort`.
 const sessionLines = (effort = "xhigh") => ["the serving session starts", `the session runs at the effort ${effort}`, "the serving session ended with code 0"];
-// service.log's lines with no time.
-const logLines = (dir) =>
+// service.log's lines with no time. With the page off, the start script still runs the helper, and writes when it
+// starts and stops: a test of the sessions reads the lines without them, and the helper's own test reads them
+// (helperLogLines).
+const HELPER_LINE = /^the helper (?:starts, with the page off|\(process \d+\) stopped\.)$/;
+const helperLogLines = (dir) =>
   readFileSync(join(dir, "service.log"), "utf8")
     .trim()
     .split("\n")
     .map((line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ /, ""));
+const logLines = (dir) => helperLogLines(dir).filter((line) => !HELPER_LINE.test(line));
 
 test("setup turns self-update on and says how to turn it off, start keeps or changes the choice, and status shows it", () => {
   const m = machine();
@@ -1183,7 +1195,7 @@ test("after a session whose wait got Doable's ask, the start script updates the 
   });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
   const update = ["plugin marketplace update doable", "plugin update doable-code-context@doable --scope user", "plugin list --json"];
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), [
@@ -1330,7 +1342,7 @@ test("with self-update off, service.log says that Doable asked for a newer plugi
   writeFileSync(join(m.base, "output-2.jsonl"), waitedWith("toolu_2", QUOTING_ANSWER));
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsInTurn(m.base, dir, 2), calls });
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session", "sleep 1800", "session"]);
   const session = sessionLines();
   assert.deepEqual(logLines(dir), [...session, asked, needs("Self-update is off"), ...session]);
@@ -1405,7 +1417,7 @@ exit 3`,
     calls,
   });
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
   assert.deepEqual(logLines(dir), [
     "the serving session starts",
     "the session runs at the effort xhigh",
@@ -1647,7 +1659,7 @@ test("the start script runs a session at a level with --effort, without CLAUDE_C
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   // The start script's environment names an effort of its own.
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
 
   // No wait after the first ask; 5 minutes after a session that Doable did not ask; after the second ask, the step's wait
   // (the `sleep` of the start script's PATH) until 10 minutes after the first new session; 30 minutes after the ask for
@@ -1692,7 +1704,7 @@ test("a session with a Claude Code that has no --effort gets back the start scri
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, help, session: sessionsThatLook(m.base, dir, 2, seen), calls });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
 
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session", "sleep 300", "session"]);
   // The first session at xhigh runs without the start script's level, and the second gets it back, with no effort for
@@ -1715,7 +1727,7 @@ test("with a Claude Code that has no --effort, the session gets no --effort and 
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeEffort(dir, "high");
   writeFileSync(calls, "");
-  const env = { PATH: "/usr/bin:/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" };
+  const env = { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" };
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env, stdio: "pipe", timeout: 60000 });
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session"]);
   assert.deepEqual(looksOf(seen), [["", "unset", "medium"]]);
@@ -1948,10 +1960,12 @@ const pageAddress = (port) => `http://127.0.0.1:${port}/`;
 const pageOn = (port) =>
   `The page: ${pageAddress(port)}. It runs while the code agent runs, and stops with it (README, "The code agent's page"). Other computers cannot open it, but any account or program on this computer can, not only you. To turn it off, run stop, then start --machine mac-mini-1 --page off.`;
 const PAGE_OFF = `The page is off. To turn it on, run stop, then start --machine mac-mini-1 --page on. To run it by hand until Ctrl-C: node ${script} page --machine mac-mini-1`;
-// The start script's line that starts the page of this release, with the node of its PATH and the folder of all
-// machines (launchd's environment does not hold DOABLE_CODE_AGENT_HOME).
+// The start script's line that starts the page of this release, with the node of its PATH: `port` is the page's port,
+// or `off` for the helper alone. The page finds the folder of all machines in the start script's export of
+// DOABLE_CODE_AGENT_HOME (launchd's environment does not hold it), which the serving session gets too.
 const pageStartLine = (dir, port) =>
-  `  DOABLE_CODE_AGENT_HOME=${q(dirname(dir))} ${q(NODE)} ${q(script)} page --machine 'mac-mini-1' --port ${port} --pid-file "$dir/page.pid" >> "$dir/page.log" 2>&1 &\n`;
+  `  ${q(NODE)} ${q(script)} page --machine 'mac-mini-1' --port ${port} --pid-file "$dir/page.pid" >> "$dir/page.log" 2>&1 &\n`;
+const homeExport = (dir) => `. "$dir/env"\nexport DOABLE_CODE_AGENT_HOME=${q(dirname(dir))}\n`;
 const CHECK_PAGE = `  ${q(NODE)} ${q(script)} check-page --dir "$dir" >> "$dir/service.log" 2>&1\n  [ $? = 5 ] && start_page\n`;
 const STOP_PAGE = `${q(NODE)} ${q(script)} stop-page --dir "$dir" >> "$dir/service.log" 2>&1\n`;
 // The page's command line, as ps shows the page that a start script of this release started.
@@ -2107,6 +2121,7 @@ test("setup turns the page on at port 47615 and says its address, who can open i
   // Before the loop it stops a page that an earlier start script started, then starts its own; it checks the page
   // before each session's start; and after the loop it stops the page.
   assert.ok(run().includes(pageStartLine(dir, 47615)), run());
+  assert.ok(run().includes(homeExport(dir)), run());
   // The page's process id goes in place of page.pid by a rename: check-page and stop never read an emptied file.
   assert.ok(run().includes(`${pageStartLine(dir, 47615)}  echo $! > "$dir/page.pid.start"\n  mv -f "$dir/page.pid.start" "$dir/page.pid"\n`), run());
   assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\nwhile [ ! -e "$dir/stopped" ]; do\n`), run());
@@ -2118,12 +2133,15 @@ test("setup turns the page on at port 47615 and says its address, who can open i
   // Nothing was launched: the code agent does not run.
   assert.equal(pageLine(), ONLY_WHILE_ON(47615));
 
-  // start --page off: kept in config.json and said. The start script starts and checks no page, but still stops one
-  // that an earlier start script started.
+  // start --page off: kept in config.json and said. The start script runs the helper with no page (--port off), checks
+  // it before each session as it checks the page, and first stops a page that an earlier start script started.
   assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { page: false })), [NOT_STARTED, CHROME_NOTE, PAGE_OFF]);
   assert.deepEqual(saved(), [false, 47615]);
-  assert.ok(!run().includes("page --machine") && !run().includes("check-page"), run());
-  assert.ok(run().includes(`${STOP_PAGE}while [ ! -e "$dir/stopped" ]; do\n`) && run().endsWith(`done\n${STOP_PAGE}`), run());
+  assert.ok(run().includes(pageStartLine(dir, "off")) && !run().includes("--port 47615"), run());
+  assert.ok(run().includes('echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the helper starts, with the page off" >> "$dir/service.log"\n'), run());
+  assert.ok(run().includes(CHECK_PAGE) && run().indexOf(CHECK_PAGE) < run().indexOf("the serving session starts"), run());
+  assert.ok(run().includes(homeExport(dir)), run());
+  assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\nwhile [ ! -e "$dir/stopped" ]; do\n`) && run().endsWith(`done\n${STOP_PAGE}`), run());
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
   assert.equal(pageLine(), "The page: off. To turn it on, run stop, then start --machine mac-mini-1 --page on.");
   // start without the options keeps the choice, and says nothing of it.
@@ -2168,7 +2186,7 @@ test("the start script runs the page of its release next to the session, starts 
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 2), calls });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
   const [first, second] = looks(seen);
   assert.deepEqual([first.code, first.command], ["200", pageCommand(dir, port)]);
@@ -2188,6 +2206,105 @@ test("the start script runs the page of its release next to the session, starts 
   assert.deepEqual([commandOf(first.pid), commandOf(second.pid)], [null, null]);
 });
 
+test("with the page off, the start script runs the helper alone, checks it before each session, and stops it at the end; the session finds its services with the start script's environment, and the helper reports them with the machine's key", { timeout: 60000 }, async (t) => {
+  const m = machine();
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const calls = join(m.base, "calls");
+  const seen = join(m.base, "seen");
+  t.after(() => endPagesOf(dir, join(m.base, "no-looks")));
+  // A fake Doable MCP, in the .mcp.json of a development folder (config.json's pluginDir): it keeps each report, and
+  // writes the file `reported` at the first one.
+  const reports = [];
+  const reported = join(m.base, "reported");
+  const doable = createServer((request, response) => {
+    let text = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => {
+      text += chunk;
+    });
+    request.on("end", () => {
+      reports.push({ path: request.url, headers: request.headers, body: JSON.parse(text) });
+      writeFileSync(reported, "");
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ told: [], check_now: [] }));
+    });
+  });
+  await new Promise((done) => doable.listen(0, "127.0.0.1", done));
+  t.after(() => doable.close());
+  const pluginDir = join(m.base, "dev-plugin");
+  mkdirSync(pluginDir);
+  writeFileSync(
+    join(pluginDir, ".mcp.json"),
+    JSON.stringify({ mcpServers: { doable: { type: "http", url: `http://127.0.0.1:${doable.address().port}/mcp`, headers: { "X-Doable-Plugin-Version": RELEASE } } } }),
+  );
+  // The session writes the folder of all machines that it got, the services that `service list` finds with no
+  // --machine, and, once Doable has a report, the helper's command line.
+  writeFileSync(
+    join(m.base, "session-1.sh"),
+    `printf 'home=%s\\n' "$DOABLE_CODE_AGENT_HOME" >> ${q(seen)}
+${q(NODE)} ${q(script)} service list >> ${q(seen)} 2>&1
+i=0
+while [ ! -f ${q(reported)} ] && [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+/bin/ps -ww -o command= -p "$(/bin/cat ${q(join(dir, "page.pid"))})" >> ${q(seen)}
+`,
+  );
+  fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 1), calls });
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, m.env, () => {});
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), pluginDir }));
+  writeFileSync(calls, "");
+  // In the background, so that this process's fake Doable MCP answers while the start script runs. Its helper reports.
+  const run = spawn("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "ignore" });
+  const code = await new Promise((done) => run.on("exit", done));
+  assert.equal(code, 0);
+
+  const [home, listed, command] = readFileSync(seen, "utf8").trim().split("\n");
+  assert.equal(home, `home=${dirname(dir)}`);
+  assert.match(listed, /^vpn: Office VPN \(script check\); /);
+  assert.equal(command, `${NODE} ${script} page --machine mac-mini-1 --port off --pid-file ${join(dir, "page.pid")}`);
+  assert.equal(readFileSync(join(dir, "page.log"), "utf8"), 'The helper of the code agent "mac-mini-1" runs, with the page off.\n');
+  const logged = helperLogLines(dir);
+  assert.deepEqual(logged.slice(0, 4), ["the helper starts, with the page off", ...sessionLines()]);
+  assert.match(logged.at(-1), /^the helper \(process \d+\) stopped\.$/);
+  assert.equal(logged.length, 5, logged.join("\n"));
+  assert.equal(existsSync(join(dir, "page.pid")), false);
+  // The report: to the development folder's Doable MCP, with the key of the machine's env file and its name.
+  assert.ok(reports.length >= 1);
+  assert.equal(reports[0].path, "/code-agent/services");
+  assert.equal(reports[0].headers.authorization, `Bearer ${KEY}`);
+  assert.deepEqual([reports[0].headers["x-doable-machine"], reports[0].headers["x-doable-plugin-version"]], ["mac-mini-1", RELEASE]);
+  assert.deepEqual(reports[0].body.services.map((one) => [one.id, one.kind]), [["vpn", "script"]]);
+});
+
+test("status says whether the helper runs and lists the services with their states, and names a start script that runs no helper", async () => {
+  const m = machine();
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const lines = () => printedBy((print) => status("mac-mini-1", m.env, print));
+  const helperLine = (words) => `The helper (it checks the services of this machine and reports them to Doable): ${words}`;
+  assert.ok(lines().includes(helperLine("it runs only while the code agent runs.")), lines().join("\n"));
+  assert.ok(lines().includes("Services: none is recorded."), lines().join("\n"));
+  await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, m.env, () => {});
+  await service("save", { machine: "mac-mini-1", id: "crm", label: "CRM", kind: "none" }, m.env, () => {});
+  assert.deepEqual(lines().slice(lines().indexOf("Services:")), [
+    "Services:",
+    "  vpn: Office VPN (script check); not checked yet, no check yet",
+    "  crm: CRM (not on this machine); not here",
+    effortStatus("xhigh"),
+  ]);
+  // After the helper's round, its states.
+  const helper = new ServiceHelper({ dir, machine: "mac-mini-1", env: m.env, mask: (text) => maskSecrets(text) });
+  await helper.round();
+  const [vpn] = lines().filter((line) => line.startsWith("  vpn:"));
+  assert.match(vpn, /^ {2}vpn: Office VPN \(script check\); OK since \S+Z, last check \S+Z$/);
+  // A start script of 0.6.5 or older runs no helper.
+  writeFileSync(join(dir, "run.sh"), readFileSync(join(dir, "run.sh"), "utf8").replace(/^export DOABLE_CODE_AGENT_HOME=.*\n/m, ""));
+  assert.ok(
+    lines().includes(helperLine("the start script of this machine is from an older release, which runs no helper. Run stop, then start --machine mac-mini-1 (a self-update starts it too).")),
+    lines().join("\n"),
+  );
+});
+
 test("a page whose port is in use never keeps the session from its start: service.log says why before each start", { timeout: 60000 }, async (t) => {
   const m = machine();
   const taken = createServer();
@@ -2203,7 +2320,7 @@ test("a page whose port is in use never keeps the session from its start: servic
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 2), calls });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["session", "sleep 300", "session"]);
   const started = `the page starts at ${pageAddress(port)}`;
@@ -2238,7 +2355,7 @@ test("a new start script, as after a self-update's exec, stops the page that an 
   writeFileSync(join(dir, "page.pid"), `${earlier.pid}\n`);
   await answered(port);
   assert.ok(commandOf(earlier.pid).includes(join(older, "scripts", "code-agent-service.mjs")));
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
   const [look] = looks(seen);
   assert.equal(commandOf(earlier.pid), null);
@@ -2435,7 +2552,7 @@ test("a start script that starts after stop, as launchd runs it at each login, s
   stop("mac-mini-1", m.env, () => {});
   // The reason why the page of the last run ended, which check-page had not read yet.
   writeFileSync(join(dir, "page.log"), "Error: the reason of the last run\n");
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
   assert.equal(readFileSync(join(dir, "service.log"), "utf8"), "");
   assert.equal(readFileSync(join(dir, "page.log"), "utf8"), "Error: the reason of the last run\n");
   assert.equal(existsSync(join(dir, "page.pid")), false);
@@ -2487,7 +2604,8 @@ test("setup again keeps the page's choice of config.json unless an option change
   const again = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: join(dir, "prompt.md") }, m.env, print));
   assert.deepEqual(saved(), [false, 48001]);
   assert.ok(again.includes(PAGE_OFF), again.join("\n"));
-  assert.ok(!readFileSync(join(dir, "run.sh"), "utf8").includes("start_page"));
+  // The page stays off: the start script runs the helper alone.
+  assert.ok(readFileSync(join(dir, "run.sh"), "utf8").includes(pageStartLine(dir, "off")));
   // An option changes the choice, and the port stays.
   const on = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: join(dir, "prompt.md"), page: true }, m.env, print));
   assert.deepEqual(saved(), [true, 48001]);
@@ -2511,7 +2629,7 @@ test("with a node on the start script's PATH that runs node as its child, page.p
     () => {},
   );
   assert.ok(readFileSync(join(dir, "run.sh"), "utf8").includes(`${q(join(shimBin, "node"))} ${q(script)} page --machine`));
-  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "pipe", timeout: 60000 });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
   // The session saw node itself in page.pid, not the shim: the page wrote its own process id.
   const [look] = looks(seen);
