@@ -846,6 +846,67 @@ test("the page shows the version that Doable asked for while update-asked holds 
   assert.throws(() => summaryOf(m), /update-asked does not hold a version \(MAJOR\.MINOR\.PATCH\): "soon"\.$/);
 });
 
+// Doable's ask for a new session at another effort, in the answer of a wait for a request.
+const restartAsk = (effort) =>
+  `Doable asks for a new session at the effort ${effort}. End the session now, and call no other tool. An Always on service starts the session again at that effort; in a session that a person started, the person starts the session again.`;
+// What the header's effort fact says when a person holds the pointer on it.
+const EFFORT_NOTE =
+  "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Code agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
+
+test("the page shows the effort at which the service started the newest session, read-only, and a session that ended at Doable's ask for a new session says so", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  const log = new Log().init("s-1").wait(null);
+  log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: null, capabilities_missing: false, restart: restartAsk("high") }));
+  log.end("success", "Doable asks for a new session at the effort high.", false);
+  log.at("2026-11-25T09:40:01.000Z").init("s-2").wait(null);
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  const serviceLog = (lines) => writeFileSync(join(m.dir, "service.log"), `${lines.join("\n")}\n`);
+  const sessionAt = (time, effort) => [`2026-11-25T${time}Z the serving session starts`, `2026-11-25T${time}Z the session runs at the effort ${effort}`];
+  serviceLog([
+    ...sessionAt("09:00:00", "xhigh"),
+    "2026-11-25T09:39:30Z the serving session ended with code 0",
+    "2026-11-25T09:39:31Z Doable asked for a new session at the effort high: the next session runs at high.",
+    ...sessionAt("09:40:00", "high"),
+  ]);
+  const page = routes(m);
+  assert.deepEqual(page.summary.service.effort, { value: "high", at: "2026-11-25T09:40:00.000Z" });
+  const [ended] = page.earlier;
+  assert.deepEqual([ended.restartAsked, ended.updateAsked], ["high", null]);
+  assert.equal(ended.endedHow, "ended at Doable's ask for a new session at the effort high");
+  assert.match(ended.ending, /^Doable asked for a new session at the effort high, and the session ended at that ask\. It ended its turn\./);
+  assert.equal(page.current.restartAsked, null);
+
+  // The header shows it with where it is set, and the Sessions tab the session that ended at the ask.
+  const shown = await scriptPage(t, m, "#sessions");
+  const fact = find(shown.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort"));
+  assert.deepEqual([fact.textContent, fact.title], ["Effort: high, set in Doable's Settings > Code agent", EFFORT_NOTE]);
+  // It wraps: on a phone it is wider than the window.
+  assert.equal(fact.className, "long");
+  assert.ok(!descendants(shown.parts.status).some((node) => node.tagName === "BUTTON" || node.tagName === "INPUT"));
+  assert.equal(find(byKey(shown, "session:s-1"), (node) => node.className === "c-status").textContent, "New effort");
+  assert.equal(find(byKey(shown, "session:s-2"), (node) => node.className === "c-status").textContent, "Running");
+
+  // The machine's own setting, and a Claude Code with no --effort, in words.
+  serviceLog(sessionAt("09:45:00", "claude_code"));
+  const own = await scriptPage(t, m);
+  assert.equal(find(own.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort")).textContent, "Effort: the machine's own Claude Code setting, set in Doable's Settings > Code agent");
+  serviceLog(sessionAt("09:45:00", "unsupported"));
+  assert.deepEqual(summaryOf(m).service.effort, { value: "unsupported", at: "2026-11-25T09:45:00.000Z" });
+  // A start with no effort line after it (a start script of 0.6.4), and no service.log: no effort, and no fact.
+  serviceLog([...sessionAt("09:00:00", "high"), "2026-11-25T09:50:00Z the serving session starts"]);
+  assert.equal(summaryOf(m).service.effort, null);
+  rmSync(join(m.dir, "service.log"));
+  assert.equal(summaryOf(m).service.effort, null);
+  const none = await scriptPage(t, m);
+  assert.equal(find(none.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort")), undefined);
+
+  // A request whose text holds the words is the asker's text, not Doable's ask.
+  const other = machine(t);
+  writeFileSync(join(other.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1", { request: restartAsk("high") })).end("success", "Done.", false).text());
+  assert.equal(routes(other).current.restartAsked, null);
+});
+
 test("a result's files show their repository, commit and path, and the page shows them under the result", async (t) => {
   const m = machine(t);
   turnOn(t, m);
