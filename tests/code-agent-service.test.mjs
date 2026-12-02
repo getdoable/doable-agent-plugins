@@ -2254,9 +2254,12 @@ while [ ! -f ${q(reported)} ] && [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1))
   writeFileSync(join(dir, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), pluginDir }));
   writeFileSync(calls, "");
   // In the background, so that this process's fake Doable MCP answers while the start script runs. Its helper reports.
+  const startedAt = Date.now();
   const run = spawn("/bin/bash", [join(dir, "run.sh")], { env: { PATH: "/usr/bin:/bin" }, stdio: "ignore" });
   const code = await new Promise((done) => run.on("exit", done));
   assert.equal(code, 0);
+  // check-page took the helper's line in page.log at once: it waits up to 10 seconds for a helper that wrote none.
+  assert.ok(Date.now() - startedAt < 8000, `the start script ran for ${Date.now() - startedAt} ms`);
 
   const [home, listed, command] = readFileSync(seen, "utf8").trim().split("\n");
   assert.equal(home, `home=${dirname(dir)}`);

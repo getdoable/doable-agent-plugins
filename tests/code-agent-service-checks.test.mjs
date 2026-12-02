@@ -353,9 +353,10 @@ test("the session's results: an agent service takes each result at once, a faile
   assert.deepEqual(pick(state.services.vpn), { state: "failed", since: at(T0 + MINUTE), note: "The internal site did not answer.", fails_in_a_row: 1 });
   assert.deepEqual([state.services.wiki.state, state.services.wiki.since], ["failed", at(T0 + MINUTE)]);
   assert.equal(vpn.runs(), 1);
-  // The same results at the next rounds: no second tell.
+  // The same results at the next rounds count no more: no second tell, and no more failed checks in a row.
   await roundAt(m, helper, 3 * MINUTE);
-  await roundAt(m, helper, 4 * MINUTE);
+  const counted = await roundAt(m, helper, 4 * MINUTE);
+  assert.deepEqual([counted.services.vpn.fails_in_a_row, counted.services.wiki.fails_in_a_row], [1, 1]);
   // The tells come in the order of services.json.
   assert.deepEqual(
     readServiceState(m.dir).tells.map((tell) => [tell.id, tell.event]),
