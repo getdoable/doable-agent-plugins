@@ -1,0 +1,18 @@
+id: github-context-running-revision-v1
+version: 1
+scope: Publish workflow release 1.2.0, which reads the revision that the test environment runs.
+repositories:
+  - name: getdoable/doable-agent-plugins
+    branch: feat/github-context-running-revision
+    changes: Public template 1.2.0, release manifest, install guide section.
+  - name: getdoable/trd
+    source: docs/examples/doable-code-context.yml and docs/change-sets/github-context-running-revision-v1.yaml.
+migrations: []
+contracts:
+  task: Optional field revision_prompt. Submission unchanged; the revision stays in the job summary.
+  permissions: Unchanged.
+deployment:
+  order: Merge this after the trd source is on main. Customers upgrade through their own pull requests.
+minimum_compatible_versions:
+  backend: Any. Without revision_prompt the runner reads the default branch as 1.1.0 did.
+rollback: Reinstall the 1.1.0 workflow copy. No backend or database change.
