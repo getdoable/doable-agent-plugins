@@ -2405,12 +2405,13 @@ function serviceRow(service) {
   const checked = add(el("td"), service.checkedAt ? liveTime(service.checkedAt, ago) : el("span", "muted", service.state === "not_here" ? "" : "None yet"));
   return add(el("tr"), name, el("td", null, SERVICE_KIND[service.kind] || service.kind), add(el("td"), pill(label, tone)), since, checked, el("td", null, service.note || ""));
 }
-// Only when the session recorded a service, or when the helper's report to Doable fails.
+// Only when the session recorded a service, when services.json is not valid, or when the helper's report to Doable fails.
 function renderServices(data) {
   const services = data.services;
-  if (!services || (!services.list.length && !services.reportProblem)) return null;
+  if (!services || (!services.list.length && !services.reportProblem && !services.fileProblem)) return null;
   const box = attr(el("section", "services-part"), "aria-label", "Services");
   add(box, el("h2", "section-title", "Services"));
+  if (services.fileProblem) add(box, el("p", "callout", services.fileProblem));
   if (services.reportProblem) {
     add(box, el("p", "callout", "The report to Doable failed at " + when(services.reportProblem.at) + ": " + services.reportProblem.words + ". The helper sends it again every 30 seconds."));
   } else if (services.reportedAt) add(box, add(el("p", "note"), el("span", null, "Last report to Doable "), liveTime(services.reportedAt, ago), el("span", null, ".")));

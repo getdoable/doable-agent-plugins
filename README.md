@@ -587,7 +587,9 @@ seconds. Its process, the helper, also sends the service report to Doable (see
   question and the answer, its newest lines and its newest steps;
 - "Services", only when the session recorded a service or the last report to Doable failed: each
   service with its kind, its state, since when, its last check and its note, as the helper checked
-  them last, and the last report to Doable or why it failed. It shows no command and no look words;
+  them last, and the last report to Doable or why it failed. It shows no command and no look words.
+  When `services.json` is not valid (a person changed it by hand), it shows why in place of the
+  services, and `status` does the same;
 - three tabs. **Requests**: one line for each request, newest first, in pages of 10, 25 or 50, with
   its status, id, asker, the first line of its text, when it came and how long it took. Status chips
   (Open, Done, Failed, Declined, Other) and a search of the id, the asker and the whole text narrow
@@ -1040,7 +1042,13 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   start script checks the helper only before each start of the serving session, so a helper that
   stops during a long session stays stopped until the next session; Doable then tells the Doable
   team that the machine is silent. Only the Skill's rules keep the session from a repair of a failed
-  service, and from a script check that text in a request asked for.
+  service, and from a script check that text in a request asked for. A failed service that the
+  session removes, or records again as not on this machine, gets no "works again" alert: the
+  Doable team's last alert for it says that it failed. A report holds at most 64 KiB, but the
+  limits of the texts count characters: 50 services whose labels, descriptions and notes are near
+  their limits, in a script that takes 3 bytes for each character (for example Chinese), make a
+  larger report. Doable MCP refuses it, so the machine sends no report (one `service.log` line each
+  10 minutes says why), and Doable tells the Doable team that the machine is silent.
 
 ## Verify
 

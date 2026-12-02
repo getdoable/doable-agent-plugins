@@ -77,6 +77,11 @@ session may start before that Doable MCP, because a session keeps the tool schem
 - A script check is a command that a session in the bypass permission mode saved: the helper runs
   it every 5 minutes with no model, also after the session ends. Only the skill's rules guard it.
 - A page that a person runs by hand checks no service and sends no report.
+- A failed service that the session removes, or records again with the kind `none`, gets no
+  `recovered` tell, so the Doable team gets no "works again" alert for it.
+- The limits of the texts count characters, and Doable MCP takes a report of 64 KiB or less: 50
+  services with texts near their limits in a script of 3 bytes for each character make a larger
+  report, which Doable MCP refuses; the machine then sends no report and gets the silence alert.
 
 ## [0.6.5] - 2026-11-30
 

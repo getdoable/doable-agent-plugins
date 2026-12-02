@@ -12,6 +12,7 @@ import {
   ServiceHelper,
   readServiceState,
   readServices,
+  removeService,
   saveResult,
   saveService,
 } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
@@ -191,7 +192,7 @@ test("the service command takes the machine from --machine, else from DOABLE_MAC
   // The serving session runs the command with the start script's environment: the machine's name, and the folder of all
   // machines.
   const shown = execFileSync(process.execPath, [script, "service", "show", "--id", "vpn"], { env: { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-1" }, encoding: "utf8" });
-  assert.match(shown, /^id: vpn\nlabel: Office VPN\nkind: script\ndescription: \ncommand: exit 0\nsaved at: \S+\nstate: not checked yet, no check yet\n$/);
+  assert.match(shown, /^id: vpn\nlabel: Office VPN\nkind: script\ndescription: \ncommand: exit 0\nsaved at: \S+ \(its first save as a script service\)\nstate: not checked yet, no check yet\n$/);
 });
 
 test("service remove, list, show and result: a result goes to its own file, and only for a recorded script or agent service", async (t) => {
@@ -366,7 +367,8 @@ test("the session's results: an agent service takes each result at once, a faile
     ],
   );
 
-  // The wiki is recorded again as a script service: the agent's results of its earlier record do not count.
+  // The wiki is recorded again as a script service: the agent's results of its earlier record do not count, and its
+  // passed script check ends its failure.
   saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "script", command: "exit 0" }, T0 + 5 * MINUTE);
   m.clock.now = T0 + 5 * MINUTE;
   const before = readServiceState(m.dir);
@@ -382,8 +384,63 @@ test("the session's results: an agent service takes each result at once, a faile
       ["wiki", "failed"],
       ["vpn", "failed"],
       ["vpn", "recovered"],
+      ["wiki", "recovered"],
     ],
   );
+});
+
+test("a failed service whose check moves between an agent and a script check stays failed: its 24-hour tell goes on, and its first passed check gives the recovered tell; an OK service whose kind changes starts unknown", async (t) => {
+  const m = machine(t);
+  const code = join(m.base, "wiki-code");
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0);
+  saveService(m.dir, { id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, T0);
+  saveResult(m.dir, { id: "wiki", ok: false, note: "A sign-in page." }, T0);
+  const helper = helperOf(m, { noReport: true });
+  await roundAt(m, helper, 0);
+  // The session finds a shell command that shows the wiki's state and records the wiki again as a script service, whose
+  // check still fails; and it records the VPN, which works, again as an agent service.
+  writeFileSync(code, "7\n");
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "script", command: `exit "$(cat '${code}')"` }, T0 + HOUR);
+  saveService(m.dir, { id: "vpn", label: "Office VPN", kind: "agent", look: "Open an internal site." }, T0 + HOUR);
+  let state = await roundAt(m, helper, HOUR);
+  assert.deepEqual([state.services.wiki.kind, state.services.wiki.checked_at], ["script", at(T0 + HOUR)]);
+  assert.deepEqual(pick(state.services.wiki), { state: "failed", since: at(T0), note: "A sign-in page.", fails_in_a_row: 1 });
+  assert.deepEqual([state.services.vpn.kind, state.services.vpn.state, state.services.vpn.since, state.services.vpn.checked_at], ["agent", "unknown", at(T0 + HOUR), null]);
+  await roundAt(m, helper, 24 * HOUR);
+  writeFileSync(code, "0\n");
+  state = await roundAt(m, helper, 24 * HOUR + 5 * MINUTE);
+  assert.deepEqual(pick(state.services.wiki), { state: "ok", since: at(T0 + 24 * HOUR + 5 * MINUTE), note: null, fails_in_a_row: 0 });
+  assert.deepEqual(
+    state.tells.map((tell) => [tell.id, tell.event, tell.at]),
+    [
+      ["wiki", "failed", at(T0)],
+      ["wiki", "still_failed", at(T0 + 24 * HOUR)],
+      ["wiki", "recovered", at(T0 + 24 * HOUR + 5 * MINUTE)],
+    ],
+  );
+});
+
+test("a result that the session wrote before it saved the same service again with the same kind still counts; the result of a removed record does not count for a new one", async (t) => {
+  const m = machine(t);
+  const wiki = { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki's home page." };
+  saveService(m.dir, { ...wiki, label: "Wiki" }, T0);
+  const helper = helperOf(m, { noReport: true });
+  await roundAt(m, helper, 0);
+  // The session meets the wiki down, then gives it a better label, both before the helper's next round.
+  saveResult(m.dir, { id: "wiki", ok: false, note: "A sign-in page." }, T0 + 10 * 1000);
+  saveService(m.dir, wiki, T0 + 20 * 1000);
+  assert.deepEqual([readServices(m.dir)[0].label, readServices(m.dir)[0].saved_at], ["Team wiki", at(T0)]);
+  let state = await roundAt(m, helper, 30 * 1000);
+  assert.deepEqual([state.services.wiki.state, state.services.wiki.note], ["failed", "A sign-in page."]);
+  assert.deepEqual(state.tells.map((tell) => [tell.id, tell.event]), [["wiki", "failed"]]);
+
+  // Contrast: the session removes the wiki and records it again: its new record starts with no result.
+  removeService(m.dir, "wiki");
+  await roundAt(m, helper, 60 * 1000);
+  saveService(m.dir, wiki, T0 + 90 * 1000);
+  assert.equal(readServices(m.dir)[0].saved_at, at(T0 + 90 * 1000));
+  state = await roundAt(m, helper, 2 * MINUTE);
+  assert.deepEqual([state.services.wiki.state, state.services.wiki.result_at, state.tells], ["unknown", null, []]);
 });
 
 test("a script check with no answer in its limit is killed with what it started, fails with that note, runs with no DOABLE_API_KEY, and checks.log keeps the end of its output masked", async (t) => {
@@ -565,4 +622,34 @@ test("a round that fails on a services.json that a person broke writes why to se
   writeFileSync(file, good);
   await roundAt(m, helper, 30 * 1000);
   assert.deepEqual(doable.requests.map((request) => request.body.services.map((one) => one.id)), [["wiki"]]);
+});
+
+test("a round that keeps failing writes its traceback to page.log, masked, only with its service.log line: at most once in 10 minutes", async (t) => {
+  const m = machine(t);
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0);
+  // A result file that is not JSON: the error of JSON.parse quotes its text.
+  mkdirSync(join(m.dir, "service-results"));
+  writeFileSync(join(m.dir, "service-results", "wiki.json"), "password=hunter2-x");
+  const traces = t.mock.method(console, "error", () => {});
+  const helper = helperOf(m, { noReport: true });
+  // Stopped first, so that no tick starts the timer of the next round: the test runs each round itself.
+  helper.stop();
+  const tickAt = async (ms) => {
+    m.clock.now = T0 + ms;
+    await helper.tick();
+  };
+  await tickAt(0);
+  await tickAt(30 * 1000);
+  await tickAt(10 * MINUTE - 1000);
+  assert.equal(traces.mock.callCount(), 1);
+  await tickAt(10 * MINUTE);
+  assert.equal(traces.mock.callCount(), 2);
+  const [trace] = traces.mock.calls[0].arguments;
+  assert.equal(typeof trace, "string");
+  assert.match(trace, /^SyntaxError: Unexpected token 'p', "password=\*\*\*\*/);
+  assert.match(trace, /\n\s+at readResult /);
+  assert.ok(!trace.includes("hunter2-x"), trace);
+  const lines = readFileSync(join(m.dir, "service.log"), "utf8").trim().split("\n");
+  assert.deepEqual(lines.map((line) => line.slice(0, 20)), ["2026-12-01T10:00:00Z", "2026-12-01T10:10:00Z"]);
+  assert.ok(lines.every((line) => line.includes("a round of the service checks failed: Unexpected token") && !line.includes("hunter2-x")));
 });

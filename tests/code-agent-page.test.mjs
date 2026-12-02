@@ -2646,7 +2646,7 @@ test("the page shows the services that the session recorded, as the helper check
   turnOn(t, m);
   writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1")).text());
   // No service recorded: no Services part.
-  assert.deepEqual(summaryOf(m).services, { list: [], reportedAt: null, reportProblem: null });
+  assert.deepEqual(summaryOf(m).services, { list: [], reportedAt: null, reportProblem: null, fileProblem: null });
   const quiet = await scriptPage(t, m);
   assert.deepEqual(headings(quiet.parts.content, "H2"), ["Now"]);
 
@@ -2666,6 +2666,7 @@ test("the page shows the services that the session recorded, as the helper check
     ],
     reportedAt: null,
     reportProblem: null,
+    fileProblem: null,
   });
   // Neither the command nor the look words reach the page.
   const data = new PageData({ machine: m.name, env: m.env, now: CLOCK }).json();
@@ -2698,4 +2699,23 @@ test("the page shows the services that the session recorded, as the helper check
   await page.load();
   const callout = find(page.parts.content, (node) => node.className === "callout" && node.textContent.startsWith("The report to Doable failed"));
   assert.match(callout.textContent, new RegExp(`: http://127\\.0\\.0\\.1:${port}/code-agent/services could not be reached \\(ECONNREFUSED\\)\\. The helper sends it again every 30 seconds\\.$`));
+});
+
+test("a services.json that a person broke shows why in the Services part, and the rest of the page stays", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1")).text());
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." });
+  const file = join(m.dir, "services.json");
+  writeFileSync(file, readFileSync(file, "utf8").replace('"agent"', '"web"'));
+  const why = `${file} holds a service that is not valid: The kind must be script, agent or none. Only the service command writes it: save that service again with it.`;
+  const summary = summaryOf(m);
+  assert.deepEqual(summary.services, { list: [], reportedAt: null, reportProblem: null, fileProblem: why });
+  assert.deepEqual(summary.requests.map((row) => row.id), ["CA-AAAAA1"]);
+
+  const page = await scriptPage(t, m);
+  assert.deepEqual(headings(page.parts.content, "H2"), ["Now", "Services"]);
+  const part = find(page.parts.content, (node) => node.getAttribute?.("aria-label") === "Services");
+  assert.ok(find(part, (node) => node.className === "callout" && node.textContent === why));
+  assert.equal(find(part, (node) => node.tagName === "TABLE"), undefined);
 });

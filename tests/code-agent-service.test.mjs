@@ -2300,6 +2300,15 @@ test("status says whether the helper runs and lists the services with their stat
   await helper.round();
   const [vpn] = lines().filter((line) => line.startsWith("  vpn:"));
   assert.match(vpn, /^ {2}vpn: Office VPN \(script check\); OK since \S+Z, last check \S+Z$/);
+  // A services.json that a person broke: status says why in place of the services, and goes on to its next lines.
+  const file = join(dir, "services.json");
+  const good = readFileSync(file, "utf8");
+  writeFileSync(file, good.replace('"none"', '"web"'));
+  const broken = lines();
+  const why = `Services: ${file} holds a service that is not valid: The kind must be script, agent or none. Only the service command writes it: save that service again with it.`;
+  assert.ok(broken.includes(why), broken.join("\n"));
+  assert.equal(broken[broken.indexOf(why) + 1], effortStatus("xhigh"));
+  writeFileSync(file, good);
   // A start script of 0.6.5 or older runs no helper.
   writeFileSync(join(dir, "run.sh"), readFileSync(join(dir, "run.sh"), "utf8").replace(/^export DOABLE_CODE_AGENT_HOME=.*\n/m, ""));
   assert.ok(

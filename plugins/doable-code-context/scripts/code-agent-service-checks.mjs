@@ -7,7 +7,9 @@
 // The files in the machine's folder:
 // - services.json, the session's own record: {"services": [{"id", "label", "description", "kind", "command" (script
 //   only), "look" (agent only), "saved_at"}]}. Only the `service` command writes it, after it checked each value, by a
-//   rename, readable only by its owner. The command and the look words never leave this machine.
+//   rename, readable only by its owner. The command and the look words never leave this machine. `saved_at` is the
+//   time of the service's first save with its kind: a new save of the same id and kind keeps it, so that the session's
+//   results from that time on still count.
 // - service-state.json, written only by the helper: each service's state, since when, its last check, its note and its
 //   failed checks in a row; the tells that Doable has not taken yet; and the helper's last report.
 // - service-results/<id>.json, written only by `service result` (the serving session), by a rename: {"ok", "note",
@@ -140,8 +142,11 @@ function serviceProblem(entry) {
   return null;
 }
 
+// A services.json that is not a record that the `service` command wrote (a person or the session changed it by hand).
+class ServicesFileNotValid extends Error {}
+
 // The services that the session recorded, in their order: none when services.json is not there. A file that is not
-// valid fails, with the reason: only the `service` command writes it.
+// valid fails with ServicesFileNotValid, with the reason: only the `service` command writes it.
 export function readServices(dir) {
   const file = join(dir, SERVICES_FILE);
   if (!existsSync(file)) return [];
@@ -150,11 +155,11 @@ export function readServices(dir) {
     data = JSON.parse(readFileSync(file, "utf8"));
   } catch (error) {
     // The error of JSON.parse quotes the text that it could not read, and a command can hold a secret.
-    if (error instanceof SyntaxError) fail(`${file} is not valid JSON. Only the service command writes it: remove it, and record the services again.`);
+    if (error instanceof SyntaxError) throw new ServicesFileNotValid(`${file} is not valid JSON. Only the service command writes it: remove it, and record the services again.`);
     throw error;
   }
   const services = data?.services;
-  if (!Array.isArray(services)) fail(`${file} has no list of services. Only the service command writes it: remove it, and record the services again.`);
+  if (!Array.isArray(services)) throw new ServicesFileNotValid(`${file} has no list of services. Only the service command writes it: remove it, and record the services again.`);
   const ids = new Set();
   for (const entry of services) {
     const problem =
@@ -167,11 +172,24 @@ export function readServices(dir) {
             : ids.has(entry.id)
               ? `The id ${entry.id} is there two times.`
               : serviceProblem(entry);
-    if (problem !== null) fail(`${file} holds a service that is not valid: ${problem} Only the service command writes it: save that service again with it.`);
+    if (problem !== null) throw new ServicesFileNotValid(`${file} holds a service that is not valid: ${problem} Only the service command writes it: save that service again with it.`);
     ids.add(entry.id);
   }
-  if (services.length > SERVICE_LIMIT) fail(`${file} holds more than ${SERVICE_LIMIT} services: remove some with the service command.`);
+  if (services.length > SERVICE_LIMIT) throw new ServicesFileNotValid(`${file} holds more than ${SERVICE_LIMIT} services: remove some with the service command.`);
   return services;
+}
+
+// The recorded services and null, or no service and the reason why services.json is not valid. The page and `status`
+// show that reason in place of the services, and their other parts stay.
+function servicesOrProblem(dir) {
+  try {
+    return { services: readServices(dir), problem: null };
+  } catch (error) {
+    // Only a services.json that a person or the session changed by hand: one bad file must not stop the page's
+    // other parts or the rest of `status`. The helper's rounds fail on it too, and service.log says why.
+    if (!(error instanceof ServicesFileNotValid)) throw error;
+    return { services: [], problem: error.message };
+  }
 }
 
 function writeServices(dir, services) {
@@ -195,6 +213,9 @@ export function saveService(dir, { id, label, kind, description = "", command, l
   if (problem !== null) fail(problem);
   const services = readServices(dir);
   const at = services.findIndex((one) => one.id === id);
+  // A new save of the same kind (for example a better label) keeps the time of the first one: a result that the session
+  // wrote between the two saves still counts.
+  if (at >= 0 && services[at].kind === kind) entry.saved_at = services[at].saved_at;
   if (at >= 0) services[at] = entry;
   else if (services.length >= SERVICE_LIMIT) fail(`This machine records ${SERVICE_LIMIT} services or fewer: remove one first (service remove).`);
   else services.push(entry);
@@ -276,8 +297,9 @@ function newEntry(kind, now) {
 }
 
 // Makes the state follow services.json: a new service, or one whose kind changed, starts unknown (not_here for the kind
-// none); a removed service leaves, with its tells, and so do the tells of a service of the kind none. Returns whether
-// the state changed.
+// none); a removed service leaves, with its tells, and so do the tells of a service of the kind none. A failed service
+// whose check moves between a script and an agent check stays failed, since the same time, until a check passes: then
+// Doable gets its `recovered` tell, and its `still_failed` tells go on meanwhile. Returns whether the state changed.
 function follow(state, services, now) {
   let changed = false;
   const kinds = new Map(services.map((service) => [service.id, service.kind]));
@@ -288,8 +310,13 @@ function follow(state, services, now) {
     }
   }
   for (const service of services) {
-    if (state.services[service.id]?.kind === service.kind) continue;
-    state.services[service.id] = newEntry(service.kind, now);
+    const old = state.services[service.id];
+    if (old?.kind === service.kind) continue;
+    const entry = newEntry(service.kind, now);
+    if (old?.state === "failed" && service.kind !== "none") {
+      Object.assign(entry, { state: "failed", since: old.since, note: old.note, last_still_failed_at: old.last_still_failed_at });
+    }
+    state.services[service.id] = entry;
     changed = true;
   }
   const tells = state.tells.filter((tell) => kinds.has(tell.id) && kinds.get(tell.id) !== "none");
@@ -320,8 +347,9 @@ function record(state, id, { ok, note, at, atOnce }) {
   Object.assign(entry, { state: "failed", since: at, last_still_failed_at: null });
 }
 
-// Applies each result of the session that is newer than the last one applied, and not older than the service's record
-// (a result of an earlier record with another kind does not count). Returns whether the state changed.
+// Applies each result of the session that is newer than the last one applied, and not older than the service's first
+// save with its kind (a result of an earlier record with another kind, or of a record that the session removed, does
+// not count). Returns whether the state changed.
 function applyResults(dir, state, services) {
   let changed = false;
   for (const service of services) {
@@ -527,10 +555,10 @@ export class ServiceHelper {
       await this.round();
     } catch (error) {
       // The helper's loop outlives one round that fails (for example on a services.json that a person changed by hand):
-      // service.log says why, at most once in 10 minutes, page.log has the traceback, and the next round tries again.
-      // Until a round works, Doable gets no report, and the Doable team gets its alert for a machine that is silent.
-      console.error(error);
-      this.problemLine(`a round of the service checks failed: ${error.message}`);
+      // service.log says why and page.log has the masked traceback, both at most once in 10 minutes (a failure that
+      // stays must not fill page.log every 30 seconds), and the next round tries again. Until a round works, Doable
+      // gets no report, and the Doable team gets its alert for a machine that is silent.
+      if (this.problemLine(`a round of the service checks failed: ${error.message}`)) console.error(this.mask(String(error?.stack ?? error)));
     }
     if (!this.stopped) this.timer = setTimeout(() => this.tick(), ROUND_MS);
   }
@@ -638,12 +666,13 @@ export class ServiceHelper {
     return answer;
   }
 
-  // One masked line in service.log, at most once in 10 minutes.
+  // One masked line in service.log, at most once in 10 minutes. Returns whether it wrote the line.
   problemLine(words) {
     const now = this.now();
-    if (this.lastProblemLineAt !== null && now - this.lastProblemLineAt < PROBLEM_LINE_EVERY_MS) return;
+    if (this.lastProblemLineAt !== null && now - this.lastProblemLineAt < PROBLEM_LINE_EVERY_MS) return false;
     this.lastProblemLineAt = now;
     appendFileSync(join(this.dir, SERVICE_LOG), `${logTime(now)} ${this.mask(words)}\n`);
+    return true;
   }
 }
 
@@ -682,7 +711,7 @@ export function serviceShowLines(dir, id) {
   const lines = [`id: ${service.id}`, `label: ${service.label}`, `kind: ${service.kind}`, `description: ${service.description}`];
   if (service.kind === "script") lines.push(`command: ${service.command}`);
   if (service.kind === "agent") lines.push(`look: ${service.look}`);
-  lines.push(`saved at: ${service.saved_at}`, `state: ${stateWords(stateOf(readServiceState(dir), service))}`);
+  lines.push(`saved at: ${service.saved_at} (its first save as a ${service.kind} service)`, `state: ${stateWords(stateOf(readServiceState(dir), service))}`);
   return lines;
 }
 
@@ -700,23 +729,27 @@ export async function checkServiceNow(dir, { id, folder, env, mask }) {
   ];
 }
 
-// What `status` says of the services: the last report to Doable, and one line for each service.
+// What `status` says of the services: the last report to Doable, and one line for each service, or why services.json
+// is not valid.
 export function servicesStatusLines(dir) {
   const state = readServiceState(dir);
   const lines = [];
   if (state.report_problem !== null) lines.push(`The last service report to Doable failed at ${state.report_problem.at}: ${state.report_problem.words}`);
   else if (state.reported_at !== null) lines.push(`Last service report to Doable: ${state.reported_at}.`);
-  const services = readServices(dir);
-  if (services.length === 0) lines.push("Services: none is recorded.");
+  const { services, problem } = servicesOrProblem(dir);
+  if (problem !== null) lines.push(`Services: ${problem}`);
+  else if (services.length === 0) lines.push("Services: none is recorded.");
   else lines.push("Services:", ...services.map((service) => `  ${service.id}: ${service.label} (${KIND_WORDS[service.kind]}); ${stateWords(stateOf(state, service))}`));
   return lines;
 }
 
-// What the page shows of the services: each one with its state, and the helper's last report.
+// What the page shows of the services: each one with its state, the helper's last report, and why services.json is
+// not valid (`fileProblem`, else null).
 export function servicesView(dir) {
   const state = readServiceState(dir);
+  const { services, problem } = servicesOrProblem(dir);
   return {
-    list: readServices(dir).map((service) => {
+    list: services.map((service) => {
       const entry = stateOf(state, service);
       return {
         id: service.id,
@@ -731,6 +764,7 @@ export function servicesView(dir) {
     }),
     reportedAt: state.reported_at,
     reportProblem: state.report_problem,
+    fileProblem: problem,
   };
 }
 
