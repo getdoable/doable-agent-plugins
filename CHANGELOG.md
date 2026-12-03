@@ -9,6 +9,20 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.7] - 2026-12-03
+
+No Doable server or Doable MCP needs to go first: this release changes only the page and a skill text.
+
+### Fixed
+
+- The page shows a question that waits for its answer whole. `/data.json` cut it at 1,000 characters, so a longer question
+  (Doable takes up to 2,000) showed cut also after "Show more".
+
+### Changed
+
+- The `doable-code-agent` skill's result format names no upper limit for `summary`: Doable and Doable MCP take a summary
+  of any length since 2026-12-03 (orchestration #796, Doable MCP #91).
+
 ## [0.6.6] - 2026-12-01
 
 The Always on code agent records the services that it reaches for its work (for example a code

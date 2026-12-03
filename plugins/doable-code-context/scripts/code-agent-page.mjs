@@ -72,9 +72,11 @@ const COMMAND_CHARS = 300;
 const TARGET_CHARS = 300;
 const MESSAGE_CHARS = 500;
 const REASON_CHARS = 1000;
-// What /data.json gives of each request: the start of its text, and of a question that waits for its answer.
+// What /data.json gives of each request: the start of its text, and a question that waits for its answer whole. Doable
+// takes a question of at most 2,000 characters (Doable MCP's `question`): before 0.6.7 the page cut it at 1,000, so a
+// longer question showed cut also after "Show more" (a HireEZ request of 2026-12-03 waited on a question of 1,323).
 const ROW_TEXT_CHARS = 300;
-const QUESTION_CHARS = 1000;
+const QUESTION_CHARS = 2000;
 // The newest steps of the request in progress that /data.json gives.
 const NOW_STEPS = 3;
 // The files that a result names (each with its repository, commit and path): Doable takes 50 or fewer.
