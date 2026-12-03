@@ -437,11 +437,6 @@ for (const plugin of plugins) {
           "`code_agent_owner`: a choice about this machine's own environment that the session's rules allow but do not settle",
           "`question_for` tells the asker not to decide it itself",
           "an access is never a `code_agent_owner` question.",
-          // The usual `code_agent_owner` question: a change that the request did not ask for, of what other people of
-          // the test environment use or see. Before 0.6.8 the session made it and only listed it under Also done. A rule
-          // that allows changes in general (the README's start prompt has one) does not settle it, so the session asks.
-          "so the people who run this machine decide it.",
-          "does not settle such a change.",
           "The request's status becomes `needs_answer`.",
           "- `needs_answer`: no answer yet.",
           "- `working` with an `answer`: the asker answered, and the request is yours again.",

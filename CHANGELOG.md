@@ -20,19 +20,13 @@ docs: the helper and the page do not change.
 - The `doable-code-agent` skill gives `question_for` with each question (`update_code_agent_request` with `question`):
   `asker` for what the request wants (its goal, which test, data or account it means, or a product decision), and
   `code_agent_owner` for a choice about the machine's own environment that the session's rules allow but do not settle,
-  such as whether to make a CSV export template the default for the whole team in the test environment. Both still go
-  to the asker, because the session asks nobody at the machine. The asker does not decide a `code_agent_owner` question: a chat's
-  agent answers it only with the words of the people who run the machine that the chat already holds, else it asks its
-  person on a question card, and the request's card in the chat reads "For the code agent's owner". An access that the
-  machine does not have is never such a question: the session declines the request, as before.
-- A change that the request did not ask for, of what other people of the test environment use or see (shared data, a
-  setting or a default for the whole team, a listed account), now waits for the yes of the people who run the machine
-  (a `code_agent_owner` question). Before, the session made it and listed it under **Also done**. A rule that allows
-  changes in general, as the README's start prompt does, does not settle such a change; a line that says what to do
-  with it does, and then the session does not ask. When new data of the session's own serves the tests, it asks
-  nothing, as before.
-- The README says whom a question is for, which line of the session's rules settles such a change, and that the code
-  agent's page does not show whom a question is for.
+  such as whether to make a CSV export template the default for the whole team in the test environment or select it
+  only for the test's account. Both still go to the asker, because the session asks nobody at the machine. The asker
+  does not decide a `code_agent_owner` question: a chat's agent answers it only with the words of the people who run
+  the machine that the chat already holds, else it asks its person on a question card, and the request's card in the
+  chat reads "For the code agent's owner". An access that the machine does not have is never such a question: the
+  session declines the request, as before. When the session asks does not change.
+- The README says whom a question is for, and that the code agent's page does not show it.
 
 ## [0.6.7] - 2026-12-03
 

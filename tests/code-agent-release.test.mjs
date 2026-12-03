@@ -455,25 +455,3 @@ test('the release verifier refuses a skill whose question does not say whose ans
     assert.ok(oldAskStep.stderr.includes('missing machine rule: Call `update_code_agent_request` with the request id'), oldAskStep.stderr);
   });
 });
-
-test('the release verifier refuses a skill that lets a general rule settle a change that other people of the test environment see and that the request did not ask for', () => {
-  withReleaseCopy((directory) => {
-    for (const rule of [
-      'so the people who run this machine decide it.',
-      'does not settle such a change.',
-    ]) {
-      const pattern = wrapped(rule);
-      assert.match(readFileSync(join(directory, skill), 'utf8'), pattern);
-      const noRule = verifyWith(directory, skill, (text) => text.replace(pattern, ''));
-      assert.notEqual(noRule.status, 0, `a skill without this rule must fail: ${rule}`);
-      assert.ok(noRule.stderr.includes(`missing machine rule: ${rule}`), noRule.stderr);
-    }
-
-    // The words of the README's start prompt read as a rule that settles such a change: the session would change shared
-    // data with no question, as it did before it marked whose answer a question needs.
-    const settled = verifyWith(directory, skill, (text) =>
-      text.replace(wrapped('does not settle such a change.'), 'settles such a change.'));
-    assert.notEqual(settled.status, 0, 'a skill in which a general rule settles such a change must fail');
-    assert.ok(settled.stderr.includes('missing machine rule: does not settle such a change.'), settled.stderr);
-  });
-});

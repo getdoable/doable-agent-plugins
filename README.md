@@ -978,21 +978,16 @@ API key, a fenced code block, an HTML `<pre>` tag or a header line of a diff.
 Each question says whose answer it needs (`question_for`). A question for the asker (`asker`) is
 about what the request wants, such as its goal, which test, data or account it means, or a product
 decision. A question for you, the people who run the machine (`code_agent_owner`), is about a
-choice in the machine's own environment that the session's rules allow but do not settle. The
-usual one is a change that the request did not ask for, of what other people of the test
-environment use or see (shared data, a setting or a default for the whole team, a listed
-account), such as making a CSV export template the default for the whole team. The session asks
-before such a change. A rule that allows changes in general, as the start prompt's second rule
-does, does not settle it; when new data of the session's own serves the tests, it asks nothing.
-Such a question goes to the asker too, but the asker does not decide it. A chat's agent answers it
-only with your words that the chat already holds; else it asks its person on a question card, and
-the request's card in the chat reads "For the code agent's owner". With such a question, what a
-person's Claude Code gets from `ask_code_agent` has `question_for: "code_agent_owner"`. To settle
-such changes, add a line to the session's rules, for example
-`Never change a default that other people of the test environment see.` or
-`You may change shared data and settings that a goal needs, with no question.` A question never
-asks for an access: when the work needs one that the machine does not have, the session declines
-the request.
+choice in the machine's own environment that the session's rules allow but do not settle, such as
+which of two ways to take when either reaches the goal and one of them changes what other people
+of the test environment see (making a CSV export template the default for the whole team, or
+selecting it only for the test's account). Such a question goes to the asker too, but the asker
+does not decide it. A chat's agent answers it only with your words that the chat already holds;
+else it asks its person on a question card, and the request's card in the chat reads "For the
+code agent's owner". With such a question, what a person's Claude Code gets from `ask_code_agent`
+has `question_for: "code_agent_owner"`. The mark does not change when the session asks, only whom
+the question is for. A question never asks for an access: when the work needs one that
+the machine does not have, the session declines the request.
 
 ## Shared grounding and privacy boundary
 
