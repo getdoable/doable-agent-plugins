@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.6.7` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.6.8` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.6.7`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.6.8`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -503,6 +503,10 @@ Release 0.6.6 also needs, in step 1, the Doable MCP that gives the `service_work
 the helper's report at `/code-agent/services` (see [Services](#services)): no 0.6.6 session may
 start before it, for the same reason. Doable gives `service_work` only to a session of 0.6.6 or
 later.
+
+Release 0.6.8 also needs, in step 1, the Doable server and then the Doable MCP that take
+`question_for` with a machine's question (see [What a session does](#what-a-session-does)): only
+they bring it to the chat's agent and to the request's card.
 
 #### Effort
 
@@ -971,6 +975,18 @@ causes no real payment and no message to a real person, and puts no other secret
 Doable refuses a result, a progress text, a question, or a capability summary that holds a Doable
 API key, a fenced code block, an HTML `<pre>` tag or a header line of a diff.
 
+Each question says whose answer it needs (`question_for`). A question for the asker (`asker`) is
+about what the request wants, such as its goal, which test, data or account it means, or a product
+decision. A question for you, the people who run the machine (`code_agent_owner`), is about a
+choice in the machine's own environment that the session's rules allow but do not settle, such as
+whether to make a CSV export template the default for the whole team in the test environment. Such
+a question goes to the asker too, but the asker does not decide it. A chat's agent answers it only
+with your words that the chat already holds; else it asks its person on a question card, and the
+request's card in the chat reads "For the code agent's owner". A person's Claude Code gets
+`question_for` with the question. To get fewer such questions, settle the choice in a line of the session's
+rules. A question never asks for an access: when the work needs one that the machine does not
+have, the session declines the request.
+
 ## Shared grounding and privacy boundary
 
 The connected plugin:
@@ -1049,6 +1065,9 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   their limits, in a script that takes 3 bytes for each character (for example Chinese), make a
   larger report. Doable MCP refuses it, so the machine sends no report (one `service.log` line each
   10 minutes says why), and Doable tells the Doable team that the machine is silent.
+- Whom a question is for: only the session's own judgment sets `question_for`, and nothing checks
+  it. A choice about the machine that the session marks `asker` reaches a chat's agent as a
+  question that the agent may answer itself.
 
 ## Verify
 
