@@ -1498,6 +1498,22 @@ test("a refusal while the request's question waits for its answer, or of a field
   assert.deepEqual(requests["CA-GGGGG2"].steps.map((step) => step.target), ["/repo/g.ts"]);
 });
 
+test("a question that waits for its answer reaches the page whole, also at 2,000 characters, the most that Doable takes", (t) => {
+  // Before 0.6.7 /data.json cut it at 1,000 characters, so a longer question showed cut also after "Show more" (a HireEZ
+  // request of 2026-12-03 waited on a question of 1,323 characters).
+  const m = machine(t);
+  turnOn(t, m);
+  const question = `Which of the 3 tenants should the login use? ${"Each tenant has its own roles. ".repeat(64)}`.slice(0, 2000);
+  const asking = task("CA-FFFFF1");
+  const log = new Log().init("s-1").wait(asking);
+  log.update({ request_id: "CA-FFFFF1", question, wait_seconds: 50 }, { ...asking, status: "needs_answer", question });
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  const requests = byId(routes(m).requests);
+  assert.equal(question.length, 2000);
+  assert.equal(requests["CA-FFFFF1"].status, "waiting for an answer");
+  assert.equal(requests["CA-FFFFF1"].question, question);
+});
+
 test("the steps after a request ended and before the next request are the session's own, also hours later", (t) => {
   const m = machine(t);
   turnOn(t, m);
