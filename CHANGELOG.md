@@ -9,6 +9,25 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.8] - 2026-12-03
+
+Each question of the code agent says whose answer it needs. Release order: the Doable server, then the Doable MCP, that
+take `question_for` with a machine's question go to production first. This release changes only a skill text and the
+docs: the helper and the page do not change.
+
+### Changed
+
+- The `doable-code-agent` skill gives `question_for` with each question (`update_code_agent_request` with `question`):
+  `asker` for what the request wants (its goal, which test, data or account it means, or a product decision), and
+  `code_agent_owner` for a choice about the machine's own environment that the session's rules allow but do not settle,
+  such as whether to make a CSV export template the default for the whole team in the test environment or select it
+  only for the test's account. Both still go to the asker, because the session asks nobody at the machine. The asker
+  does not decide a `code_agent_owner` question: a chat's agent answers it only with the words of the people who run
+  the machine that the chat already holds, else it asks its person on a question card, and the request's card in the
+  chat reads "For the code agent's owner". An access that the machine does not have is never such a question: the
+  session declines the request, as before. When the session asks does not change.
+- The README says whom a question is for, and that the code agent's page does not show it.
+
 ## [0.6.7] - 2026-12-03
 
 No Doable server or Doable MCP needs to go first: this release changes only the page and a skill text.
