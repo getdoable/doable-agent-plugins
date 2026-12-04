@@ -431,3 +431,27 @@ test('the release verifier refuses a skill without the service work of a wait\'s
     }
   });
 });
+
+test('the release verifier refuses a skill whose question does not say whose answer it needs, or that lets a missing access be a question for the code agent\'s owner', () => {
+  withReleaseCopy((directory) => {
+    for (const rule of [
+      'Call `update_code_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.',
+      'With each question, give `question_for`: whose answer it needs.',
+      "`code_agent_owner`: a choice about this machine's own environment that the session's rules allow but do not settle",
+      '`question_for` tells the asker not to decide it itself',
+      'an access is never a `code_agent_owner` question.',
+    ]) {
+      const pattern = wrapped(rule);
+      assert.match(readFileSync(join(directory, skill), 'utf8'), pattern);
+      const noRule = verifyWith(directory, skill, (text) => text.replace(pattern, ''));
+      assert.notEqual(noRule.status, 0, `a skill without this rule must fail: ${rule}`);
+      assert.ok(noRule.stderr.includes(`missing machine rule: ${rule}`), noRule.stderr);
+    }
+
+    // The ask step of 0.6.7, which gave no question_for: a session that follows it sends every question as the asker's.
+    const oldAskStep = verifyWith(directory, skill, (text) =>
+      text.replace(wrapped('its `question_for` (`asker` or `code_agent_owner`), and'), 'and'));
+    assert.notEqual(oldAskStep.status, 0, 'a skill whose ask step gives no question_for must fail');
+    assert.ok(oldAskStep.stderr.includes('missing machine rule: Call `update_code_agent_request` with the request id'), oldAskStep.stderr);
+  });
+});

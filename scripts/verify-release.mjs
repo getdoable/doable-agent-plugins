@@ -11,7 +11,7 @@ const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:
 const plugins = [
   {
     name: "doable-code-context",
-    version: "0.6.7",
+    version: "0.6.8",
     skillNames: ["doable-connect", "doable-answer-questions", "doable-code-agent"],
     network: "bundled-doable-mcp-config",
   },
@@ -427,7 +427,16 @@ for (const plugin of plugins) {
           // or asks a person in the chat itself, or a person's Claude Code). The request waits in `needs_answer`, and
           // the reply comes back as `answer`.
           "You never ask a person about a request. When you need an answer, ask the request's asker with `update_code_agent_request` and `question`.",
-          "Call `update_code_agent_request` with the request id, one `question` of 1-2000 characters, and `wait_seconds: 50`.",
+          "Call `update_code_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.",
+          // Each question says whose answer it needs (the owner's decision of 2026-12-03). Both kinds go to the asker,
+          // because nobody sits at the machine. For `code_agent_owner` (a choice about the machine's own environment
+          // that the session's rules allow but do not settle), the asker must not decide: Doable's chat agent passes on
+          // the answer of the people who run the machine, or asks its person on a question card. An access that the
+          // machine does not have is never such a question: the session declines the request, as before.
+          "With each question, give `question_for`: whose answer it needs.",
+          "`code_agent_owner`: a choice about this machine's own environment that the session's rules allow but do not settle",
+          "`question_for` tells the asker not to decide it itself",
+          "an access is never a `code_agent_owner` question.",
           "The request's status becomes `needs_answer`.",
           "- `needs_answer`: no answer yet.",
           "- `working` with an `answer`: the asker answered, and the request is yours again.",
