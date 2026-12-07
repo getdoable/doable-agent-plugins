@@ -331,9 +331,9 @@ no permission check and with Claude in Chrome: read
 The Always on service runs on macOS and Linux, not on Windows. On a Mac, it starts again at each
 login. On Linux, nothing starts it again after a reboot: run `start`.
 
-Doable's Settings > Code agent page has a "Set up the code agent" prompt and a "Start the code
-agent again" prompt that do these steps for you: paste one into Claude Code on this machine. The
-page also shows whether each machine is connected.
+Doable's Settings > Code agent page has a "Set up the code agent" prompt that does these steps for
+you: paste it into Claude Code on this machine. Its "Start the code agent again" prompt starts a
+machine that was set up before.
 
 1. Install the plugin as above, and read its `installPath` in `claude plugin list --json`.
 2. Remove each other Doable MCP server from your Claude Code settings, as
@@ -695,10 +695,12 @@ are two kinds of check:
 Doable's feature admins can name key services in Doable's Settings > Code agent, in plain words.
 That list is a watch list: it does not limit what the code agent may use. Doable asks the session
 about the key services only while it holds no open request: to record a key service that it did not
-record yet, and to do the agent check of each key service every 4 hours and when a person clicks
-"Check again" there. A key service that this machine cannot reach at all is recorded as not on this
-machine, and Doable stops asking this machine about it. Only key services get these agent checks
-and the alerts below.
+record yet, and to do the agent check of each key service every 4 hours. Any member of the
+organization can click "Check again" on a service of a machine there: for an agent check, each click
+after the last ask makes the session check again, which uses about 6 model turns of the Claude plan
+of the machine's owner and is activity in that service. A key service that this machine cannot reach
+at all is recorded as not on this machine, and Doable stops asking this machine about it. Only key
+services get the scheduled agent checks and the alerts below.
 
 The helper sends a report to Doable MCP (`https://mcp.getdoable.ai/code-agent/services`) every
 minute, and at once after a change, with the machine's key and name: each service's id, label,
@@ -810,8 +812,8 @@ Chrome, with Claude in Chrome. The Always on setup always starts the session wit
 - Choose this machine's Chrome in Claude Code one time, also when it is your only one. Close Chrome
   on your other computers first: the list names a Chrome "Browser 1" or "Browser 2" when it has no
   name of its own, and does not say which one is on this machine. Then, as the user that runs the
-  session, run `claude --chrome`, then `/chrome`, "Choose browser" ("Select browser" in an older
-  Claude Code), and choose it. Claude Code keeps the choice for each later session of that user,
+  session, run `claude --chrome`, then `/chrome`, "Choose browser" (the setup's own
+  output still says "Select browser"), and choose it. Claude Code keeps the choice for each later session of that user,
   yours too. Choose it again after you install the extension again, use it in another Chrome
   profile, or choose another Chrome in a session of your own. If the code agent's session runs,
   stop and start it.
@@ -972,7 +974,8 @@ update start it again with the new start prompt (and the command of
 
 The watch lasts one agent turn and writes nothing while no request comes. Nothing restarts a
 session that you started by hand after a reboot, a sleep, or a plan limit; the Always on script
-starts its session again. A session serves one request at a time; requests that wait behind a busy
+starts its session again (after a reboot: on a Mac when you log in, and on Linux when you run
+`start`). A session serves one request at a time; requests that wait behind a busy
 session do not expire. The session never asks a person. When the work cannot go on without an
 answer that the request and the sources it can read do not give, it asks the request's asker with
 the Doable MCP tool `update_code_agent_request`. A chat's agent answers from what the chat holds,
@@ -1031,7 +1034,7 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
 - Multiple workspaces are selected in Doable before publishing the round; the coding agent never guesses across workspaces.
 - Required skips return to platform-user review. Coding agents cannot defer or waive scope.
 - Active notifications, setup-time exhaustive knowledge mapping, and automatic historical-knowledge reuse are outside this MVP.
-- A code agent session that you start by hand lasts one agent turn. Nothing restarts it after a reboot, a sleep, or a plan limit. An Always on session starts again by itself, except after a reboot of a Linux machine (run `start`).
+- A code agent session that you start by hand lasts one agent turn. Nothing restarts it after a reboot, a sleep, or a plan limit. An Always on session starts again by itself, except after a reboot: on a Mac it starts when you log in, and on Linux you run `start`.
 - The code agent Skill needs a Doable MCP server with `wait_for_code_agent_request` and
   `update_code_agent_request`, and a Doable server that takes the capability summary (the
   `capabilities` argument of `wait_for_code_agent_request`) and the logins of a result with their
