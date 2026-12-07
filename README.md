@@ -260,6 +260,11 @@ request with no person. When the session goes away after a request was sent, the
 to 30 minutes in total for a session to take it. Then it ends, and the chat's agent works as it
 does without a code agent.
 
+Doable's Settings > Code agent page has two prompts for [Always on](#always-on), to paste into
+Claude Code on the machine. "Set up the code agent" does the setup steps on a machine that never ran
+the code agent. "Start the code agent again" tells you why the session stopped and starts it again.
+The page also shows whether each machine is connected.
+
 ### The session's rules
 
 The rules come from the message that starts the session. The start prompt below holds eight rules:
@@ -322,6 +327,13 @@ run as root (with one exception for a sandbox: read
 [When the session does not start](#when-the-session-does-not-start)). The session runs with
 no permission check and with Claude in Chrome: read
 [With nobody at the terminal](#with-nobody-at-the-terminal) for what that lets it do.
+
+The Always on service runs on macOS and Linux, not on Windows. On a Mac, it starts again at each
+login. On Linux, nothing starts it again after a reboot: run `start`.
+
+Doable's Settings > Code agent page has a "Set up the code agent" prompt and a "Start the code
+agent again" prompt that do these steps for you: paste one into Claude Code on this machine. The
+page also shows whether each machine is connected.
 
 1. Install the plugin as above, and read its `installPath` in `claude plugin list --json`.
 2. Remove each other Doable MCP server from your Claude Code settings, as
@@ -691,10 +703,10 @@ and the alerts below.
 The helper sends a report to Doable MCP (`https://mcp.getdoable.ai/code-agent/services`) every
 minute, and at once after a change, with the machine's key and name: each service's id, label,
 description, kind, state, since when, last check and note. It never sends a command, the look words
-or the output of a check. Doable's Settings > Code agent shows the services of each machine. When a
-key service fails, Doable tells the Doable team, again each 24 hours while it stays failed, and when
-it works again. When a machine of an organization with key services sends no report for 15
-minutes, the Doable team is told too.
+or the output of a check. Doable's Settings > Code agent shows the organization's members the
+services of each machine. When a key service fails, Doable tells the Doable team, again each 24
+hours while it stays failed, and when it works again. When a machine of an organization with key
+services sends no report for 15 minutes, the Doable team is told too.
 
 When a request finds a service down, the session marks it failed at once, does the other parts of
 the request, and says in the result what it could not do. It never repairs a service: a person
@@ -798,10 +810,11 @@ Chrome, with Claude in Chrome. The Always on setup always starts the session wit
 - Choose this machine's Chrome in Claude Code one time, also when it is your only one. Close Chrome
   on your other computers first: the list names a Chrome "Browser 1" or "Browser 2" when it has no
   name of its own, and does not say which one is on this machine. Then, as the user that runs the
-  session, run `claude --chrome`, then `/chrome`, "Select browser", and choose it. Claude Code
-  keeps the choice for each later session of that user, yours too. Choose it again after you
-  install the extension again, use it in another Chrome profile, or choose another Chrome in a
-  session of your own. If the code agent's session runs, stop and start it.
+  session, run `claude --chrome`, then `/chrome`, "Choose browser" ("Select browser" in an older
+  Claude Code), and choose it. Claude Code keeps the choice for each later session of that user,
+  yours too. Choose it again after you install the extension again, use it in another Chrome
+  profile, or choose another Chrome in a session of your own. If the code agent's session runs,
+  stop and start it.
 - You do not need to allow sites in the extension. In the bypass permission mode, Claude Code tells
   the extension not to ask before it acts on a site. In another mode, Claude Code asks you at the
   terminal. Two checks stay in the bypass mode, and nobody answers them: Claude Code can review a
@@ -1018,7 +1031,7 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
 - Multiple workspaces are selected in Doable before publishing the round; the coding agent never guesses across workspaces.
 - Required skips return to platform-user review. Coding agents cannot defer or waive scope.
 - Active notifications, setup-time exhaustive knowledge mapping, and automatic historical-knowledge reuse are outside this MVP.
-- A code agent session that you start by hand lasts one agent turn. Nothing restarts it after a reboot, a sleep, or a plan limit. An Always on session starts again by itself.
+- A code agent session that you start by hand lasts one agent turn. Nothing restarts it after a reboot, a sleep, or a plan limit. An Always on session starts again by itself, except after a reboot of a Linux machine (run `start`).
 - The code agent Skill needs a Doable MCP server with `wait_for_code_agent_request` and
   `update_code_agent_request`, and a Doable server that takes the capability summary (the
   `capabilities` argument of `wait_for_code_agent_request`) and the logins of a result with their
