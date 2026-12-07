@@ -455,3 +455,27 @@ test('the release verifier refuses a skill whose question does not say whose ans
     assert.ok(oldAskStep.stderr.includes('missing machine rule: Call `update_code_agent_request` with the request id'), oldAskStep.stderr);
   });
 });
+
+test('the release verifier refuses a skill that, for a request about a run, does not read the revision that the run\'s environment ran then, or reads it also when the request names a revision', () => {
+  withReleaseCopy((directory) => {
+    const rule = "the revision that counts is the one that the run's environment";
+    const exception = 'unless the request names a branch, a tag, a commit or an open change';
+    const skillText = readFileSync(join(directory, skill), 'utf8');
+    // The run's rule of 0.6.9 whole: a skill of 0.6.8 has none of it.
+    const runRule = wrapped(
+      "When the request is about a run (its `run` has `facts`), the revision that counts is the one that the run's environment (`facts.environment`, else the request's `environment`) ran while the run ran (from `facts.browser_started_at` to `facts.browser_ended_at`, else at `facts.queued_at`), unless the request names a branch, a tag, a commit or an open change. It can be older than the one that the environment runs now: find it in the deploy history that you can read for that time, and match it by the host of each browser's `first_page` or by the native app's `app_file`. When `facts` gives no time, or the deploy history that you can read does not show which revision ran then, read what the environment runs now, as above. ");
+    assert.match(skillText, runRule);
+    const noRunRule = verifyWith(directory, skill, (text) => text.replace(runRule, ''));
+    assert.notEqual(noRunRule.status, 0, 'a skill without the run\'s revision rule must fail');
+    assert.ok(noRunRule.stderr.includes(`missing machine rule: ${rule}`), noRunRule.stderr);
+
+    // The rule with no exception: a request about a run that names a branch would get the run's revision read, not the
+    // branch.
+    const ruleException = wrapped(`, ${exception}.`);
+    assert.match(skillText, ruleException);
+    const noException = verifyWith(directory, skill, (text) => text.replace(ruleException, '.'));
+    assert.notEqual(noException.status, 0, 'a skill whose run rule has no exception for a revision that the request names must fail');
+    assert.ok(noException.stderr.includes(`missing machine rule: ${exception}`), noException.stderr);
+    assert.ok(!noException.stderr.includes(`missing machine rule: ${rule}`), noException.stderr);
+  });
+});
