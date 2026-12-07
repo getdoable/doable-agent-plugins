@@ -834,7 +834,7 @@ const NO_PERMISSION_CHECK_NOTE =
 const CHROME_NOTE =
   "It uses Claude in Chrome: keep Chrome open on this machine with the Claude in Chrome extension connected.";
 
-// The Chrome that the person chose in Claude Code (`/chrome`, "Select browser"), or null when the person chose none.
+// The Chrome that the person chose in Claude Code (`/chrome`, "Choose browser"), or null when the person chose none.
 // Claude Code keeps the choice in its config file, and each later session uses that Chrome when it is connected. When it
 // is not, a session uses the one Chrome that is connected to the Claude account, with no question, also when that one is
 // on another computer. So the Skill uses the browser only when it is this one, and it reads the choice from here: the
@@ -858,7 +858,7 @@ export function chosenBrowser(env) {
 // Claude Code names a Chrome with no name of its own "Browser 1", "Browser 2" by its place in the list, so a name alone
 // does not say which computer it is on: the list holds only this machine's Chrome while it is closed on the others.
 const CHOOSE_CHROME =
-  'close Chrome on your other computers, run `claude --chrome`, then /chrome, "Select browser", and choose this machine\'s Chrome. Then run stop and start.';
+  'close Chrome on your other computers, run `claude --chrome`, then /chrome, "Choose browser", and choose this machine\'s Chrome. Then run stop and start.';
 
 function chromeNote(chosen) {
   if (chosen === null) {
@@ -1188,7 +1188,7 @@ export function setup(options, env, print = console.log, mask = maskBasic) {
   checkMachine(machine);
   const key = env.DOABLE_API_KEY || "";
   if (!ORGANIZATION_KEY.test(key)) {
-    fail("Set DOABLE_API_KEY to an organization API key from Doable's Settings > MCP (it starts with sk-doable-, not sk-doable-personal-).");
+    fail("Set DOABLE_API_KEY to an organization API key from Doable's Settings > API Keys (it starts with sk-doable-, not sk-doable-personal-).");
   }
   if (!folder || !isAbsolute(folder) || !existsSync(folder) || !statSync(folder).isDirectory()) {
     fail("--folder must be the absolute path of the folder that holds the repositories.");

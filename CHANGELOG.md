@@ -9,6 +9,17 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.9] - 2026-12-07
+
+No Doable server or Doable MCP needs to go first: this release changes only texts.
+
+### Fixed
+
+- `setup` and the `doable-code-agent` skill send a person to Doable's Settings > API Keys for an organization API key.
+  Doable moved the keys there from Settings > MCP.
+- The line of a machine with no chosen Chrome names Claude Code's `/chrome` item "Choose browser", its name in Claude
+  Code today, not "Select browser". The README no longer says that the setup's output uses the old name.
+
 ## [0.6.8] - 2026-12-03
 
 Each question of the code agent says whose answer it needs. Release order: the Doable server, then the Doable MCP, that

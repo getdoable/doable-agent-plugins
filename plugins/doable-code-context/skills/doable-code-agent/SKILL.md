@@ -205,7 +205,7 @@ by the first item that fits:
   before that text, such as `Error executing tool wait_for_code_agent_request: `. Doable takes the
   caller of such a token for the person who owns it, so Doable MCP refuses it for the code agent
   tools before it calls Doable. Do not call again. Tell the person that a machine needs an
-  organization API key from Doable's Settings > MCP, and that they set it in `DOABLE_API_KEY` and
+  organization API key from Doable's Settings > API Keys, and that they set it in `DOABLE_API_KEY` and
   start the session again. Then stop.
 - An error from `wait_for_code_agent_request` that names `capabilities`. If it says that the text
   is too long (Doable MCP refuses more than 600 characters itself, with no status), write a

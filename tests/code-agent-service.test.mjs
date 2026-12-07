@@ -171,7 +171,7 @@ const KEEP_CHROME_OPEN =
   "It uses Claude in Chrome: keep Chrome open on this machine with the Claude in Chrome extension connected.";
 // The note of a machine on which the person chose no Chrome in Claude Code.
 const CHOOSE_CHROME =
-  "close Chrome on your other computers, run `claude --chrome`, then /chrome, \"Select browser\", and choose this machine's Chrome. Then run stop and start.";
+  "close Chrome on your other computers, run `claude --chrome`, then /chrome, \"Choose browser\", and choose this machine's Chrome. Then run stop and start.";
 const CHROME_NOTE = `${KEEP_CHROME_OPEN} No Chrome is chosen in Claude Code on this machine, so it does not use the browser. To choose one, ${CHOOSE_CHROME}`;
 
 // Nothing of an allow list or of plugin 0.6.0's permission mode is left in a start script of this release.
@@ -863,7 +863,7 @@ test(
       // Contrast: the same sandbox as on a machine without launchd lets root through to those checks.
       const withoutLaunchd = { ...env, DOABLE_CODE_AGENT_NO_LAUNCHD: "1" };
       assert.throws(() => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, uid: 0 }, withoutLaunchd, () => {}), {
-        message: "Set DOABLE_API_KEY to an organization API key from Doable's Settings > MCP (it starts with sk-doable-, not sk-doable-personal-).",
+        message: "Set DOABLE_API_KEY to an organization API key from Doable's Settings > API Keys (it starts with sk-doable-, not sk-doable-personal-).",
       });
       assert.throws(() => start("mac-mini-1", withoutLaunchd, () => {}, { uid: 0 }), {
         message: 'No code agent "mac-mini-1" is set up on this machine: run setup first.',

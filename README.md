@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.6.8` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.6.9` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.6.8`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.6.9`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -812,8 +812,8 @@ Chrome, with Claude in Chrome. The Always on setup always starts the session wit
 - Choose this machine's Chrome in Claude Code one time, also when it is your only one. Close Chrome
   on your other computers first: the list names a Chrome "Browser 1" or "Browser 2" when it has no
   name of its own, and does not say which one is on this machine. Then, as the user that runs the
-  session, run `claude --chrome`, then `/chrome`, "Choose browser" (the setup's own
-  output still says "Select browser"), and choose it. Claude Code keeps the choice for each later session of that user,
+  session, run `claude --chrome`, then `/chrome`, "Choose browser", and choose it. Claude Code keeps
+  the choice for each later session of that user,
   yours too. Choose it again after you install the extension again, use it in another Chrome
   profile, or choose another Chrome in a session of your own. If the code agent's session runs,
   stop and start it.
