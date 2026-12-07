@@ -344,7 +344,7 @@ machine that was set up before.
 4. Open Chrome on this machine, with the Claude in Chrome extension connected, and choose it in
    Claude Code, as [A browser for a mail's link](#a-browser-for-a-mails-link) says.
 5. In the folder that holds the repositories, export `DOABLE_API_KEY` (an organization API key
-   from Doable's Settings > MCP), and run the setup. Give the machine its own name in
+   from Doable's Settings > API Keys), and run the setup. Give the machine its own name in
    `--machine`, by the rule of `DOABLE_MACHINE_NAME`:
 
    ```bash
