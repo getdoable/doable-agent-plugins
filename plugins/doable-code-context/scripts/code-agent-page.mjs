@@ -3,6 +3,9 @@
 // person, the services that the session recorded, and each request that it served. The page reads only the files of
 // the machine's folder (session.1.jsonl, then session.jsonl, service.log, update-asked, services.json,
 // service-state.json, the stop file through serviceState, and config.json through selfUpdateState and pageSetting).
+// A machine with more than one session (README, "Sessions") keeps the logs and service.log of each session after the
+// first in its own folder (sessionDir): the page shows one session at a time, and each data route takes the session's
+// name (`name`).
 //
 // The process that the start script runs (`--pid-file`) is also the helper of code-agent-service-checks.mjs: it checks
 // the services and reports them to Doable MCP, the one call of this process on the network. With the page off, the
@@ -47,6 +50,9 @@ import {
   selfUpdateState,
   serviceDir,
   serviceState,
+  sessionDir,
+  sessionNames,
+  sessionsSetting,
   waitAnswerAsk,
 } from "./code-agent-service.mjs";
 
@@ -1124,7 +1130,7 @@ function sessionRefs(sessions) {
 // null.
 function pageModel(
   state,
-  { machine, serviceState: service, selfUpdate, askedUpdate: asked = null, page = null, services = null, serviceLog, currentLogTime, logFound, now = Date.now() },
+  { machine, name = machine, serviceState: service, selfUpdate, askedUpdate: asked = null, page = null, services = null, serviceLog, currentLogTime, logFound, now = Date.now() },
 ) {
   const mask = makeMasker(state.passwords);
   const sessions = state.sessions;
@@ -1146,16 +1152,23 @@ function pageModel(
   }
   // The text of each request, masked, for /search.json: made at the first search of this state.
   let searchable = null;
+  const servingNow = (output) => servingState({ service, logFound, state, ended, entries: serviceLog.entries, otherOutput: output, now });
   return {
     changesAt,
+    // What the session does now, without its lines: the switch between the machine's sessions shows it.
+    serving() {
+      const { state: words, requestId } = servingNow(otherOutput());
+      return { name, state: words, requestId };
+    },
     // /data.json: the service, the newest session, the request in progress, one line of each request (newest first).
     summary() {
       const requests = newestFirst();
       const output = otherOutput();
-      const serving = servingState({ service, logFound, state, ended, entries: serviceLog.entries, otherOutput: output, now });
+      const serving = servingNow(output);
       return maskAll(
         {
           machine,
+          name,
           service: { state: service, selfUpdate, askedUpdate: asked, page, lastActivity: currentLogTime, effort: serviceLog.effort },
           logFound,
           serving,
@@ -1242,16 +1255,19 @@ export function pageView(state, options) {
 // The data of one machine's page. Its model is built again when a log, service.log, update-asked, config.json's choices,
 // the service's state, services.json or service-state.json changed, or when the time reached its `changesAt`; each
 // answer's text is made once for each model. `now` gives the time (ms). `byService` says whether the service runs this
-// page (the page command's `--pid-file`).
+// page (the page command's `--pid-file`). `session` is the number of the machine's session whose logs it reads (its
+// folder: sessionDir); the service, its choices and services.json are the machine's.
 export class PageData {
-  constructor({ machine, env, now = Date.now, byService = false }) {
+  constructor({ machine, env, now = Date.now, byService = false, session = 1 }) {
     this.machine = machine;
+    this.name = sessionNames(machine, session)[session - 1];
     this.env = env;
     this.now = now;
     this.byService = byService;
     this.dir = serviceDir(env, machine);
-    this.logs = new SessionLogs(this.dir);
-    this.serviceLog = new ServiceLog(join(this.dir, SERVICE_LOG));
+    this.logDir = sessionDir(this.dir, session);
+    this.logs = new SessionLogs(this.logDir);
+    this.serviceLog = new ServiceLog(join(this.logDir, SERVICE_LOG));
     this.cached = { key: null, model: null, texts: new Map() };
   }
 
@@ -1262,14 +1278,14 @@ export class PageData {
     const asked = askedUpdate(this.dir);
     const state = this.logs.refresh();
     const serviceLog = this.serviceLog.read();
-    const current = statOrNull(join(this.dir, CURRENT_LOG));
+    const current = statOrNull(join(this.logDir, CURRENT_LOG));
     const currentLogTime = current === null ? null : current.mtime.toISOString();
     const servicesAt = servicesKey(this.dir);
     const key = [this.logs.generation, service, selfUpdate, page.on, page.address, asked?.version, asked?.at, serviceLog.key, currentLogTime, servicesAt].join("|");
     const now = this.now();
     if (key !== this.cached.key || now >= this.cached.model.changesAt) {
       const services = servicesView(this.dir);
-      const model = pageModel(state, { machine: this.machine, serviceState: service, selfUpdate, askedUpdate: asked, page, services, serviceLog, currentLogTime, logFound: this.logs.found, now });
+      const model = pageModel(state, { machine: this.machine, name: this.name, serviceState: service, selfUpdate, askedUpdate: asked, page, services, serviceLog, currentLogTime, logFound: this.logs.found, now });
       this.cached = { key, model, texts: new Map() };
     }
     return this.cached;
@@ -1310,6 +1326,39 @@ export class PageData {
   searchJson(words) {
     return JSON.stringify(this.refresh().model.search(words));
   }
+
+  serving() {
+    return this.refresh().model.serving();
+  }
+}
+
+// The data of each session of one machine (README, "Sessions"), made at the first read of that session. The sessions
+// are those of config.json at each read.
+export class MachineData {
+  constructor({ machine, env, now = Date.now, byService = false }) {
+    this.options = { machine, env, now, byService };
+    this.views = new Map();
+  }
+
+  names() {
+    return sessionsSetting(this.options.machine, this.options.env);
+  }
+
+  // The data of the session named `name` (the machine's name when null).
+  of(name, names = this.names()) {
+    const session = name === null ? 1 : names.indexOf(name) + 1;
+    if (session === 0) throw new Refusal(404, `This machine has no session named ${JSON.stringify(name.slice(0, 80))}. Its sessions: ${names.join(", ")}.`);
+    if (!this.views.has(session)) this.views.set(session, new PageData({ ...this.options, session }));
+    return this.views.get(session);
+  }
+
+  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch).
+  json(name) {
+    const names = this.names();
+    const own = this.of(name, names).json();
+    const sessions = names.map((each) => this.of(each, names).serving());
+    return `{"sessions":${JSON.stringify(sessions)},${own.slice(1)}`;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1317,25 +1366,27 @@ export class PageData {
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Each route and the parameters that it takes.
+// Each data route also takes name: the session of the machine whose logs it reads (MachineData).
 const ROUTES = new Map([
   ["/", []],
-  ["/data.json", []],
-  ["/request.json", ["id"]],
-  ["/sessions.json", ["page", "size", "open"]],
-  ["/session.json", ["id"]],
-  ["/log.json", ["page"]],
-  ["/search.json", ["q"]],
+  ["/data.json", ["name"]],
+  ["/request.json", ["id", "name"]],
+  ["/sessions.json", ["page", "size", "open", "name"]],
+  ["/session.json", ["id", "name"]],
+  ["/log.json", ["page", "name"]],
+  ["/search.json", ["q", "name"]],
 ]);
 const NOT_FOUND = "Not found. This page has only /, /data.json, /request.json, /sessions.json, /session.json, /log.json and /search.json.";
 const SESSION_ID_WORDS = "the id of a session: 1 to 100 letters, digits, '.', '_' or '-'";
+const NAME_WORDS = "name, the name in Doable of one of the machine's sessions (the machine's name when not given)";
 const TAKES = {
   "/": "/ takes no parameter.",
-  "/data.json": "/data.json takes no parameter.",
-  "/request.json": "/request.json takes id, the id of a request: CA- and 6 capital letters or digits.",
-  "/sessions.json": `/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, and open, ${SESSION_ID_WORDS}.`,
-  "/session.json": `/session.json takes id, ${SESSION_ID_WORDS}.`,
-  "/log.json": "/log.json takes page, a whole number from 1.",
-  "/search.json": `/search.json takes q, the words to search for: 1 to ${SEARCH_CHARS} characters.`,
+  "/data.json": `/data.json takes ${NAME_WORDS}.`,
+  "/request.json": `/request.json takes id, the id of a request: CA- and 6 capital letters or digits, and ${NAME_WORDS}.`,
+  "/sessions.json": `/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, open, ${SESSION_ID_WORDS}, and ${NAME_WORDS}.`,
+  "/session.json": `/session.json takes id, ${SESSION_ID_WORDS}, and ${NAME_WORDS}.`,
+  "/log.json": `/log.json takes page, a whole number from 1, and ${NAME_WORDS}.`,
+  "/search.json": `/search.json takes q, the words to search for: 1 to ${SEARCH_CHARS} characters, and ${NAME_WORDS}.`,
 };
 const WHOLE_NUMBER = /^[1-9]\d{0,8}$/;
 
@@ -1380,9 +1431,11 @@ function formParam(route, name, form, fallback) {
   return value;
 }
 
-// The JSON text of a data route.
-function dataText(route, data) {
-  if (route.path === "/data.json") return data.json();
+// The JSON text of a data route, from `machineData` (MachineData).
+function dataText(route, machineData) {
+  const name = formParam(route, "name", SESSION_REF, null);
+  if (route.path === "/data.json") return machineData.json(name);
+  const data = machineData.of(name);
   if (route.path === "/request.json") return data.requestJson(formParam(route, "id", REQUEST_ID));
   if (route.path === "/sessions.json") {
     const size = numberParam(route, "size", PAGE_SIZES[0]);
@@ -1456,7 +1509,7 @@ function answer(request, response, port, data) {
 // The page's server for `machine`, listening on 127.0.0.1 at `port` (0: a free port). `now` gives the time (ms), and
 // `byService` says whether the service runs this page (PageData).
 export function startPageServer({ machine, env, port, now = Date.now, byService = false }) {
-  const data = new PageData({ machine, env, now, byService });
+  const data = new MachineData({ machine, env, now, byService });
   const server = createServer((request, response) => answer(request, response, server.address().port, data));
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -1497,8 +1550,11 @@ export async function page(options, env, print = console.log) {
     renameSync(next, pidFile);
   }
   // Made before the page listens: a helper that cannot start (for example with no .mcp.json) ends the process, and
-  // check-page says why.
-  const helper = pidFile === undefined ? null : new ServiceHelper({ dir: serviceDir(env, machine), machine, env, mask: (text) => maskSecrets(text) });
+  // check-page says why. It reports the services under the name of each session of the machine (README, "Sessions").
+  const helper =
+    pidFile === undefined
+      ? null
+      : new ServiceHelper({ dir: serviceDir(env, machine), machine, others: sessionsSetting(machine, env).slice(1), env, mask: (text) => maskSecrets(text) });
   let server = null;
   if (port !== "off") {
     try {
@@ -1578,6 +1634,12 @@ h1 { margin: 0; font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
 .updated { color: var(--muted); font-size: 12.5px; }
 .status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; }
 .state-words { color: var(--muted); }
+nav.switch[hidden] { display: none; }
+nav.switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 10px; }
+.switch-label { color: var(--muted); font-size: 13px; }
+.switch-item { display: inline-flex; align-items: center; gap: 8px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--text); font: inherit; font-size: 13px; }
+.switch-item[aria-current="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.switch-name { font-weight: 600; }
 ul.facts-line { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; row-gap: 4px; color: var(--muted); font-size: 13px; }
 ul.facts-line li { white-space: nowrap; }
 /* A long fact (the effort and where it is set) wraps: on a phone it is wider than the window. */
@@ -1809,11 +1871,13 @@ const problem = document.getElementById("problem");
 const updated = document.getElementById("updated");
 const content = document.getElementById("content");
 const statusBox = document.getElementById("status");
+const switchBox = document.getElementById("switch");
 const title = document.getElementById("title");
 
 // Where the person is: the tab, and the place in each tab. The address keeps it (#requests&page=2), but not the search's
 // words (setSearch). The session is the id of the open session (SESSION_REF).
-const place = { tab: "requests", page: 1, size: 10, filter: "all", q: "", open: null, sessionsPage: 1, session: null, logPage: 1 };
+// name: the session of the machine that the page shows (null: the machine's own name, its first session).
+const place = { tab: "requests", page: 1, size: 10, filter: "all", q: "", open: null, sessionsPage: 1, session: null, logPage: 1, name: null };
 // The answers of the last reads. The search holds the words of the last search on the server and the ids that it found;
 // sessionsAsked says which page of the sessions the answer in sessions was asked for.
 const got = { data: null, requests: new Map(), sessions: null, sessionsAsked: null, sessionDetails: new Map(), log: null, search: null };
@@ -2115,6 +2179,7 @@ function readPlace() {
     if (at > 0) values[part.slice(0, at)] = decoded(part.slice(at + 1));
   }
   place.tab = TABS.some(([key]) => key === tab) ? tab : "requests";
+  place.name = SESSION_REF.test(values.name || "") ? values.name : null;
   // The size of a page changes only with an address that holds one.
   if (PAGE_SIZES.includes(Number(values.size))) place.size = Number(values.size);
   setSearch(storedSearch());
@@ -2145,6 +2210,7 @@ function writePlace() {
     put("page", place.logPage, 1);
     put("size", place.size, 10);
   }
+  put("name", place.name, null);
   window.history.replaceState(null, "", "#" + parts.join("&"));
 }
 // A change of place: the page renders at once from what it has, then reads the part that the person opened.
@@ -2187,9 +2253,37 @@ function pageFacts(page, machine) {
   if (!page.runsThisPage) list.push(["This page runs by hand", "A person started this page with the page command: it runs until Ctrl-C. While it uses the port of the service's page, the service's page cannot start."]);
   return list;
 }
+// The switch between the machine's sessions, with what each does now: only for a machine with more than one session
+// (README, "Sessions"). Each session has its own name in Doable, and serves one request at a time.
+function renderSwitch(data) {
+  const sessions = data.sessions || [];
+  switchBox.hidden = sessions.length < 2;
+  if (switchBox.hidden) return switchBox.replaceChildren();
+  const items = [el("span", "switch-label", sessions.length + " sessions at the same time:")];
+  for (const each of sessions) {
+    const [label, tone] = SERVING[each.state] || [each.state, "muted"];
+    const words = each.state === "working" || each.state === "waiting for an answer" ? label + " (" + each.requestId + ")" : label;
+    const choose = button("switch-item", null, () => chooseSession(each.name === data.machine ? null : each.name), "name:" + each.name);
+    attr(choose, "aria-current", each.name === data.name ? "true" : "false");
+    add(choose, el("span", "switch-name", each.name), pill(words, tone));
+    items.push(choose);
+  }
+  switchBox.replaceChildren(...items);
+}
+// Shows another session of the machine: the parts that the person opened belong to the session before.
+function chooseSession(name) {
+  if (name === place.name) return;
+  got.requests.clear();
+  got.sessionDetails.clear();
+  got.sessions = null;
+  got.sessionsAsked = null;
+  got.log = null;
+  got.search = null;
+  go({ name, page: 1, open: null, sessionsPage: 1, session: null, logPage: 1 }, "name:" + (name || got.data.machine));
+}
 function renderHeader(data) {
-  document.title = "Doable code agent “" + data.machine + "”";
-  title.textContent = data.machine;
+  document.title = "Doable code agent “" + data.name + "”";
+  title.textContent = data.name;
   const serving = data.serving;
   const [label, tone, words] = SERVING[serving.state] || [serving.state, "muted", ""];
   const state = serving.state === "working" ? "Working on " + serving.requestId : serving.state === "waiting for an answer" ? "Waiting for an answer on " + serving.requestId : label;
@@ -2225,6 +2319,7 @@ function renderHeader(data) {
     const item = fact(limit.status === "rejected" ? "Plan limit reached" : limit.status === "allowed_warning" ? "Near the plan limit" : "Plan limit: " + limit.status.replaceAll("_", " "), null, "Plan limit " + planWords(limit));
     if (limit.resetsAt) add(item, el("span", null, ", it resets "), liveTime(limit.resetsAt, ago));
   }
+  renderSwitch(data);
   statusBox.replaceChildren(head, line);
 }
 
@@ -2841,8 +2936,10 @@ function wanted() {
   if (place.tab === "log") list.push(["/log.json?page=" + place.logPage, (answer) => (got.log = answer)]);
   return list;
 }
+// Each read names the session that the page shows, when it is not the machine's first.
 async function read(path) {
-  const response = await fetch(path, { cache: "no-store" });
+  const named = place.name === null ? path : path + (path.includes("?") ? "&" : "?") + "name=" + encodeURIComponent(place.name);
+  const response = await fetch(named, { cache: "no-store" });
   return { path, ok: response.ok, status: response.status, text: await response.text() };
 }
 async function load() {
@@ -2911,6 +3008,7 @@ export function pageHtml(nonce) {
 <header class="top">
 <div class="wrap">
 <div class="bar"><div class="brand"><h1 id="title">Doable code agent</h1><span class="kind">Doable code agent on this computer</span></div><span class="updated" id="updated">Reading the logs…</span></div>
+<nav class="switch" id="switch" aria-label="Sessions of this machine" hidden></nav>
 <div id="status"></div>
 </div>
 </header>

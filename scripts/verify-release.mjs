@@ -11,7 +11,7 @@ const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:
 const plugins = [
   {
     name: "doable-code-context",
-    version: "0.6.9",
+    version: "0.7.0",
     skillNames: ["doable-connect", "doable-answer-questions", "doable-code-agent"],
     network: "bundled-doable-mcp-config",
   },
@@ -495,7 +495,7 @@ for (const plugin of plugins) {
           // token with no status: the skill stops on that text instead of retrying. The MCP library puts
           // "Error executing tool <name>: " before a tool's error text, so the text is in the error, not at its start.
           "An error that contains `This tool needs an organization API key`, with no status",
-          "Tell the person that a machine needs an organization API key from Doable's Settings > MCP",
+          "Tell the person that a machine needs an organization API key from Doable's Settings > API Keys",
         ],
       ],
     ]) {

@@ -9,6 +9,54 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.7.0] - 2026-12-08
+
+An Always on machine serves 2 requests at a time: it runs 2 serving sessions at the same time, each under a name of its
+own. No Doable server or Doable MCP needs to go first: Doable takes each session's name as a machine of its own. A
+machine gets this release at its next self-update (when Doable asks for 0.7.0) or when a person updates the plugin and
+runs `stop` and `start`.
+
+### Added
+
+- `setup` and `start` take `--sessions N` (1 to 4; 2 when not given, also for a machine that an older release set up).
+  Session K serves under the name `<machine>.session-K` (the first under `<machine>`), and keeps its output, its
+  `service.log` and its last new session at another effort in `sessions/K/` of the machine's folder. `setup`, `start`
+  and `status` say the sessions and their names, and `status` gives the last activity of each. A machine name that ends
+  with `.session-` and a number is refused, so that no machine gets another machine's session name (Doable gives a
+  request that a machine holds to any call under its name).
+- The start script's first loop runs the page and the helper, and before each of its sessions starts the loop of each
+  other session that does not run (`sessions/K/loop.pid`). Each loop runs its own effort restart and self-update step;
+  one self-update runs at a time (`update.lock`), and each loop goes on in the start script that a self-update wrote
+  after its session, or at its next pass when no session started.
+- The helper reports the services under each session's name too, with the tells (the alerts) only under the machine's
+  name, and runs the checks that either answer asks for. The `service` command finds the machine in
+  `DOABLE_CODE_AGENT_MACHINE`, which the start script exports to each session.
+- The page shows one session at a time, with a switch that says what each session does; each data route takes `name`.
+- The `doable-code-agent` skill tells a session that other sessions of the machine can work at the same time: never
+  change a main checkout, start a local server only on a free port, use only its own browser tabs, and try a git
+  command again when another process holds a lock. Only the first session does Doable's service work.
+
+### Known limits
+
+- Two sessions share one Chrome through Claude in Chrome, which was not made for two sessions at the same moment: a
+  session can see or act in another session's tab. Use `--sessions 1` on a machine whose requests use the browser
+  often.
+- Doable's Settings > Code agent lists each session as a machine, with the same services on each row.
+- When all sessions work, the machine uses the Claude plan about as fast as that many machines.
+- A session that a second session's self-update interrupts is not cut: the new start script runs after the session
+  ends. Until then, that loop's session runs the old release.
+
+## [0.6.10] - 2026-12-08
+
+No Doable server or Doable MCP needs to go first: this release changes only texts.
+
+### Fixed
+
+- `setup` and the `doable-code-agent` skill send a person to Doable's Settings > API Keys for an organization API key.
+  Doable moved the keys there from Settings > MCP.
+- The line of a machine with no chosen Chrome names Claude Code's `/chrome` item "Choose browser", its name in Claude
+  Code today, not "Select browser". The README no longer says that the setup's output uses the old name.
+
 ## [0.6.9] - 2026-12-08
 
 A request about a run says where and when the run ran, and the code agent reads, when it can find it, the code that the
