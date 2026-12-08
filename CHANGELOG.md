@@ -9,6 +9,33 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.6.9] - 2026-12-08
+
+A request about a run says where and when the run ran, and the code agent reads, when it can find it, the code that the
+run's environment ran then (unless the request names a revision). Release order: the Doable server and the Doable MCP
+that give `run.facts` go to production first; no 0.6.9 session may start before that Doable MCP, because a session keeps
+the tool schemas of its start. This release changes only a skill text and the docs: the helper and the page do not
+change.
+
+### Changed
+
+- The `doable-code-agent` skill reads, for a request about a run (its `run` has `facts`), the revision that the run's
+  environment ran while the run ran, unless the request names a branch, a tag, a commit or an open change. A deploy
+  after the run can make what the environment runs now newer than the code that the run saw, with other rules, messages
+  and line numbers. The session looks for that revision in the deploy history that it can read for that time, matches it
+  by the host of each browser's first page or by a native app run's app file, and names it under **Evidence**, as
+  before. Doable gives the facts in the request's `run.facts`: the queue time, the start and end of the run's browser
+  part, its environment's name, each browser's test account and first page (with no user info, query or fragment), a
+  native app run's app file, and whether the run started as a Replay. With no `run.facts` or no time in it, the session
+  reads what the environment runs now, as before. It does the same when it can read no deploy record of that time, and
+  says so under **Evidence**.
+- The skill's request sample shows `run.facts`, and says that it can be missing and that each value in it can be `null`.
+
+### Known limit
+
+- A Codex session sends no plugin version (the Codex manifest has no `X-Doable-Plugin-Version` header), so Doable MCP
+  never gives it `run.facts`: for a request about a run, a Codex machine reads what the environment runs now, as before.
+
 ## [0.6.8] - 2026-12-03
 
 Each question of the code agent says whose answer it needs. Release order: the Doable server, then the Doable MCP, that
