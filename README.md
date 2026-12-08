@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.6.9` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.6.10` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.6.9`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.6.10`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -519,6 +519,13 @@ later.
 Release 0.6.8 also needs, in step 1, the Doable server and then the Doable MCP that take
 `question_for` with a machine's question (see [What a session does](#what-a-session-does)): only
 they bring it to the chat's agent and to the request's card.
+
+Release 0.6.9 also needs, in step 1, the Doable server and the Doable MCP that give `run.facts`,
+where and when a request's run ran: only with them can the session read, for a request about a
+run, the code that the run's environment ran then. Doable MCP gives `run.facts` only to a session
+of 0.6.9 or later, and no 0.6.9 session may start before that Doable MCP, for the same reason as
+0.6.5. After a rollback of that Doable MCP and its roll forward, start again each 0.6.9 session
+that started during the rollback (for Always on, `stop` and `start`).
 
 #### Effort
 
@@ -1089,6 +1096,10 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
 - The code agent's page does not read `question_for`: it shows a question for you, the people who
   run the machine, as any other question, "Question to the asker". For a chat's request, the
   request's card in the chat shows whom the question is for.
+- Where and when a run ran (`run.facts`): a Codex session sends no plugin version (the Codex
+  manifest has no `X-Doable-Plugin-Version` header), so Doable MCP never gives it `run.facts`. For a
+  request about a run, a Codex machine reads the code that the environment runs now, which a deploy
+  after the run can make newer than the code that the run saw.
 
 ## Verify
 
