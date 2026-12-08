@@ -49,7 +49,8 @@ again.
   example `mac-mini-1`); Doable MCP and Doable refuse any other name (see "When a call fails").
   Give each machine its own name, and run one serving session per name. The Always on service runs
   a machine's sessions at the same time (2, unless a person chose another number), each under a name
-  of its own: the machine's name for the first session, then that name with `-2`, `-3` and so on.
+  of its own: the machine's name for the first session, then that name with `.session-2`,
+  `.session-3` and so on. Never give a machine a name that ends with `.session-` and a number.
 - **Code**: the text of a file of the repositories (source with its comments, tests, scripts,
   queries, schemas, configuration, migrations), wherever you read it (for example in a ticket, a
   stack trace or a log); a diff or a patch of it; and such text that you write yourself (for example

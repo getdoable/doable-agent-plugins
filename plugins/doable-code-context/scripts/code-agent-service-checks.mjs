@@ -97,9 +97,10 @@ function filled(text) {
   return typeof text === "string" && text.trim() !== "";
 }
 
-// Writes `value` as JSON to `file` by a rename, readable only by its owner: a reader never finds it half written.
+// Writes `value` as JSON to `file` by a rename, readable only by its owner: a reader never finds it half written. Each
+// process writes its own draft: two sessions of the machine can write the same file at the same time.
 function writeJson(file, value) {
-  const next = `${file}.next`;
+  const next = `${file}.${process.pid}.next`;
   writeFileSync(next, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   renameSync(next, file);
 }

@@ -2757,15 +2757,15 @@ test("on a machine with two sessions each data route reads the logs of the sessi
   const first = await data("/data.json");
   assert.deepEqual(first.sessions, [
     { name: "mac-mini-1", state: "working", requestId: "CA-AAAAA1" },
-    { name: "mac-mini-1-2", state: "working", requestId: "CA-BBBBB2" },
+    { name: "mac-mini-1.session-2", state: "working", requestId: "CA-BBBBB2" },
   ]);
   assert.deepEqual([first.machine, first.name, first.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1", ["CA-AAAAA1"]]);
-  const other = await data("/data.json?name=mac-mini-1-2");
-  assert.deepEqual([other.machine, other.name, other.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1-2", ["CA-BBBBB2"]]);
-  assert.equal((await get(port, "/request.json?id=CA-BBBBB2&name=mac-mini-1-2")).status, 200);
+  const other = await data("/data.json?name=mac-mini-1.session-2");
+  assert.deepEqual([other.machine, other.name, other.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1.session-2", ["CA-BBBBB2"]]);
+  assert.equal((await get(port, "/request.json?id=CA-BBBBB2&name=mac-mini-1.session-2")).status, 200);
   assert.equal((await get(port, "/request.json?id=CA-BBBBB2")).status, 404);
-  const unknown = await get(port, "/data.json?name=mac-mini-1-3");
-  assert.deepEqual([unknown.status, unknown.body], [404, 'This machine has no session named "mac-mini-1-3". Its sessions: mac-mini-1, mac-mini-1-2.\n']);
+  const unknown = await get(port, "/data.json?name=mac-mini-1.session-3");
+  assert.deepEqual([unknown.status, unknown.body], [404, 'This machine has no session named "mac-mini-1.session-3". Its sessions: mac-mini-1, mac-mini-1.session-2.\n']);
 
   // The page shows the switch with what each session does, and a click reads the other session's logs.
   const page = await scriptPage(t, m);
@@ -2775,19 +2775,19 @@ test("on a machine with two sessions each data route reads the logs of the sessi
     items().map((item) => [item.textContent, item.getAttribute("aria-current")]),
     [
       ["mac-mini-1Working (CA-AAAAA1)", "true"],
-      ["mac-mini-1-2Working (CA-BBBBB2)", "false"],
+      ["mac-mini-1.session-2Working (CA-BBBBB2)", "false"],
     ],
   );
   assert.deepEqual(rowIds(page), ["CA-AAAAA1"]);
   items()[1].click();
   await page.idle();
-  assert.equal(page.window.location.hash, "#requests&name=mac-mini-1-2");
-  assert.ok(page.paths.includes("/data.json?name=mac-mini-1-2"), page.paths.join("\n"));
-  assert.equal(page.parts.title.textContent, "mac-mini-1-2");
+  assert.equal(page.window.location.hash, "#requests&name=mac-mini-1.session-2");
+  assert.ok(page.paths.includes("/data.json?name=mac-mini-1.session-2"), page.paths.join("\n"));
+  assert.equal(page.parts.title.textContent, "mac-mini-1.session-2");
   assert.deepEqual(rowIds(page), ["CA-BBBBB2"]);
   assert.deepEqual(items().map((item) => item.getAttribute("aria-current")), ["false", "true"]);
   // An address that names the session keeps it at a reload.
-  const reloaded = await scriptPage(t, m, "#requests&name=mac-mini-1-2");
+  const reloaded = await scriptPage(t, m, "#requests&name=mac-mini-1.session-2");
   assert.deepEqual(rowIds(reloaded), ["CA-BBBBB2"]);
 
   // Contrast: a machine with one session shows no switch, and reads with no name.

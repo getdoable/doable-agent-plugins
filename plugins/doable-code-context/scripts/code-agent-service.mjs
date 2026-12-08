@@ -211,9 +211,14 @@ const RETIRED_POLICY_FILE = join(".doable", ["code-agent", "md"].join("."));
 // The serving sessions that run at the same time on a machine (README, "Sessions"): each serves one request at a time,
 // so the machine serves this many requests at once. A config.json with no `sessions` (a setup of plugin 0.6.10 or older,
 // or one with no --sessions) means DEFAULT_SESSIONS; setup and start take 1 to MAX_SESSIONS. Session 1 has the
-// machine's name in Doable, and session K the machine's name with -K (sessionNames).
+// machine's name in Doable, and session K the machine's name with .session-K (sessionNames).
 export const DEFAULT_SESSIONS = 2;
 const MAX_SESSIONS = 4;
+// What ends the name in Doable of a machine's session K (2 and up), before K. Doable gives a request that a machine
+// holds to any call under the machine's name, so no machine may have the name of another machine's session:
+// checkMachine refuses a machine name that ends with this and a number (SESSION_NAME).
+const SESSION_NAME_END = ".session-";
+const SESSION_NAME = /\.session-\d+$/;
 // The folder of the files of session K (2 and up) in the machine's folder: its logs, its service.log lines and its
 // EFFORT_RESTART. Session 1's are in the machine's folder, as before sessions.
 const SESSIONS_DIR = "sessions";
@@ -236,9 +241,10 @@ export function sessionDir(dir, session) {
   return session === 1 ? dir : join(dir, SESSIONS_DIR, String(session));
 }
 
-// The name in Doable of each of the machine's `count` sessions: the machine's name, then the name with -2, -3 ...
+// The name in Doable of each of the machine's `count` sessions: the machine's name, then the name with .session-2,
+// .session-3 ...
 export function sessionNames(machine, count) {
-  return Array.from({ length: count }, (_, i) => (i === 0 ? machine : `${machine}-${i + 1}`));
+  return Array.from({ length: count }, (_, i) => (i === 0 ? machine : `${machine}${SESSION_NAME_END}${i + 1}`));
 }
 
 // The sessions of config.json (README, "Sessions"): DEFAULT_SESSIONS when it holds none. Another value than a whole
@@ -253,7 +259,7 @@ export function sessionsOf(config) {
   return config.sessions;
 }
 
-// Each session's name must be a valid machine name for Doable: a long machine name leaves no room for -K.
+// Each session's name must be a valid machine name for Doable: a long machine name leaves no room for .session-K.
 function checkSessionNames(machine, count) {
   const names = sessionNames(machine, count);
   const at = names.findIndex((name) => !MACHINE_NAME.test(name));
@@ -293,6 +299,9 @@ function fail(message) {
 function checkMachine(machine) {
   if (!machine || !MACHINE_NAME.test(machine)) {
     fail("--machine must be 1 to 64 characters, each a letter, a digit, '.', '_' or '-', and not '.' or '..'.");
+  }
+  if (SESSION_NAME.test(machine)) {
+    fail(`--machine must not end with "${SESSION_NAME_END}" and a number: Doable names a machine's other sessions so (README, "Sessions").`);
   }
 }
 
@@ -339,7 +348,8 @@ function findNode(path) {
 // (by a rename, see writeRunScript) while this loop runs, and `exec` then leaves this script for the new one before
 // bash reads more of it: session 1's loop as the new script with no argument, and session K's as `--session K`, so that
 // each loop keeps its process. A session that ended after `stop` gets no step. Each session's loop has this step: Doable
-// asks each session of an older release, and the self-update's lock lets one update at a time (selfUpdate).
+// asks each session of an older release, and the self-update's lock lets one update at a time (selfUpdate). Before it,
+// follow_new_script (sessionsStart) moves the loop to the start script that another session's self-update wrote.
 function afterSessionStep(node, update) {
   const target = update === null ? "" : ` --plugin ${shellQuote(update.plugin)} --scope ${shellQuote(update.scope)}`;
   const comment =
@@ -350,12 +360,7 @@ function afterSessionStep(node, update) {
 `;
   const restart = `sleep "\${DOABLE_CODE_AGENT_RESTART_WAIT_S:-${RESTART_WAIT_S}}"`;
   return `  [ -e "$dir/stopped" ] && break
-  # Another session's self-update wrote a new start script while this session ran: this loop goes on in it at once (the
-  # commands of this script's release can be gone).
-  if [ "$(cksum < "$dir/run.sh")" != "$script_mark" ] && /bin/bash -n "$dir/run.sh"; then
-    [ "$session" = 1 ] && exec /bin/bash "$dir/run.sh"
-    exec /bin/bash "$dir/run.sh" --session "$session"
-  fi
+  follow_new_script
 ${comment}  # When Doable asked for a new session at another effort, update-request writes it to config.json, and the next
   # session starts with it when the step ends. The step first waits until 10 minutes after this loop's last such
   # session, when that one is more recent.
@@ -477,19 +482,28 @@ function effortStep(node) {
 // The start script's lines before its loop for the sessions (README, "Sessions"). The script runs as session 1's loop
 // with no argument (launchd, `start`, and the exec after a self-update), and as session K's loop (K from 2 to 9) with
 // `--session K`, which only session 1's loop starts (otherLoops). Session K has its own name in Doable
-// (DOABLE_MACHINE_NAME, which the plugin's .mcp.json sends as X-Doable-Machine: the machine's name with -K), its own
-// folder (sessionDir: its logs, its lines of service.log and EFFORT_RESTART, and LOOP_PID), and its own requests: for
-// Doable it is one more machine. DOABLE_CODE_AGENT_MACHINE keeps the machine's name for the session's `service`
+// (DOABLE_MACHINE_NAME, which the plugin's .mcp.json sends as X-Doable-Machine: the machine's name with .session-K), its
+// own folder (sessionDir: its logs, its lines of service.log and EFFORT_RESTART, and LOOP_PID), and its own requests:
+// for Doable it is one more machine. DOABLE_CODE_AGENT_MACHINE keeps the machine's name for the session's `service`
 // commands, and DOABLE_CODE_AGENT_SESSION says which session it is (the skill reads it). A loop whose session the script
-// no longer has ends.
+// no longer has ends. follow_new_script runs at the start of each pass of the loop and after each session: a loop whose
+// start script another session's self-update wrote again goes on in the new one at once (the commands of this script's
+// release can be gone), also when no session starts (a failed session-effort step).
 function sessionsStart(sessions) {
   return `# The sessions that serve at the same time, each in a loop of its own (README, "Sessions"). With no argument this
 # is session 1's loop, which starts each other session's loop as this script with --session K.
 sessions=${sessions}
 session=1
-# What this script holds now: after each session, a loop whose script another session's self-update wrote again goes on
-# in the new one.
+# What this script holds now, for follow_new_script.
 script_mark=$(cksum < "$dir/run.sh")
+# Another session's self-update wrote a new start script: this loop goes on in it at once, with its process (the
+# commands of this script's release can be gone).
+follow_new_script() {
+  if [ "$(cksum < "$dir/run.sh")" != "$script_mark" ] && /bin/bash -n "$dir/run.sh"; then
+    [ "$session" = 1 ] && exec /bin/bash "$dir/run.sh"
+    exec /bin/bash "$dir/run.sh" --session "$session"
+  fi
+}
 if [ $# -gt 0 ]; then
   case "$#:$1:\${2-}" in
     2:--session:[2-9]) session=$2 ;;
@@ -506,13 +520,14 @@ out=$dir
 if [ "$session" != 1 ]; then
   out="$dir/${SESSIONS_DIR}/$session"
   mkdir -p "$out"
-  export DOABLE_MACHINE_NAME="$DOABLE_MACHINE_NAME-$session"
+  export DOABLE_MACHINE_NAME="$DOABLE_MACHINE_NAME${SESSION_NAME_END}$session"
   echo $$ > "$out/${LOOP_PID}"
 fi
 `;
 }
 
-// Session 1's lines before its loop that start each other session's loop, unless it runs already: after a
+// Session 1's lines before each of its sessions that start each other session's loop, unless it runs already: at the
+// first pass, and again when a loop ended (a person or the system killed it, or its script ended). After a
 // self-update, session 1's loop goes on in the new script at once, while another session's loop of the older script
 // can still serve a request. That loop goes on in the new script when its session ends, with its process (its
 // LOOP_PID): a second loop of the same session would serve under the same name in Doable.
@@ -552,13 +567,15 @@ export function runScript({ dir, folder, claude, path, wake, pluginDir = null, s
 `;
   let end = "";
   let serves = "";
+  let top = "";
   if (service !== null) {
     serves = ` with ${service.sessions} session${service.sessions === 1 ? "" : "s"} at a time`;
     start = `${sessionsStart(service.sessions)}${EFFORT_START}if [ "$session" = 1 ]; then
-${pageStart(service.node, dir, service.page)}${otherLoops()}fi
+${pageStart(service.node, dir, service.page)}fi
 `;
+    top = "  follow_new_script\n";
     before = `  if [ "$session" = 1 ]; then
-${pageCheck(service.node)}  fi
+${pageCheck(service.node)}${otherLoops()}  fi
   # The size of the session's output before this session: update-request reads only what this session adds.
   from=0
   [ -f "$out/session.jsonl" ] && from=$(wc -c < "$out/session.jsonl" | tr -d ' ')
@@ -588,7 +605,7 @@ export PATH=${shellQuote(path)}
 export MCP_CONNECTION_NONBLOCKING=false
 cd ${shellQuote(folder)} || exit 1
 ${start}while [ ! -e "$dir/stopped" ]; do
-  if [ -f "$out/session.jsonl" ] && [ "$(wc -c < "$out/session.jsonl")" -gt ${LOG_MAX_BYTES} ]; then
+${top}  if [ -f "$out/session.jsonl" ] && [ "$(wc -c < "$out/session.jsonl")" -gt ${LOG_MAX_BYTES} ]; then
     mv -f "$out/session.jsonl" "$out/session.1.jsonl"
   fi
 ${before}  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the serving session starts" >> "$out/service.log"

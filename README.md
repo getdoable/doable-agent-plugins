@@ -588,20 +588,23 @@ node <installPath>/scripts/code-agent-service.mjs stop --machine <machine>
 node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --sessions 3
 ```
 
-- Each session has its own name in Doable: the machine's name for the first session, then `<machine>-2`,
-  `<machine>-3` and `<machine>-4`. Each name takes requests from the queue, so 2 sessions serve up to 2 requests at a
-  time. Doable's Settings > Code agent shows each name as a machine. The setup refuses a number of sessions whose last
-  name would be over 64 characters.
+- Each session has its own name in Doable: the machine's name for the first session, then `<machine>.session-2`,
+  `<machine>.session-3` and `<machine>.session-4`. Each name takes requests from the queue, so 2 sessions serve up to 2
+  requests at a time. Doable's Settings > Code agent shows each name as a machine. The setup refuses a number of
+  sessions whose last name would be over 64 characters. Doable gives a request that a machine holds to any call under
+  that machine's name, so the setup also refuses a machine name that ends with `.session-` and a number: give a second
+  computer a name such as `<machine>-2`, never the name of a session. Do not use such a name for
+  `DOABLE_MACHINE_NAME` in a session that you start by hand either.
 - The first session keeps its files in `~/.doable/code-agent/<machine>/`. Session K keeps its output
   (`session.jsonl`), its `service.log` and its last new session at another effort in
   `~/.doable/code-agent/<machine>/sessions/K/`. `status` gives the last activity of each session, and the page shows
   one session at a time, with a switch between them.
-- The start script's first loop runs the page and the helper, and starts the loop of each other session (again too,
-  when that loop stopped). `stop` stops all of them. Each loop starts its session again 5 minutes after it ends, as
-  for one session.
+- The start script's first loop runs the page and the helper, and starts the loop of each other session. Before each
+  of its sessions it starts again a loop that stopped (for example, a loop that a person killed). `stop` stops all of
+  them. Each loop starts its session again 5 minutes after it ends, as for one session.
 - Each session asks Doable for its own effort restart and self-update. One self-update runs at a time (a lock in the
-  machine's folder): a second session waits for it. After its session ends, each loop goes on in the start script of
-  the new release.
+  machine's folder): a second session waits for it. After its session ends, or before its next session when none
+  started, each loop goes on in the start script of the new release.
 - The helper reports the services under each name, and sends the alerts of a failed service only under the machine's
   name, so that Doable tells the team once. Only the first session does the service work that Doable asks for: the
   set-up and the checks of key services.

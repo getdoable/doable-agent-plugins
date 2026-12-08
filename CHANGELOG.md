@@ -19,12 +19,15 @@ runs `stop` and `start`.
 ### Added
 
 - `setup` and `start` take `--sessions N` (1 to 4; 2 when not given, also for a machine that an older release set up).
-  Session K serves under the name `<machine>-K` (the first under `<machine>`), and keeps its output, its `service.log`
-  and its last new session at another effort in `sessions/K/` of the machine's folder. `setup`, `start` and `status`
-  say the sessions and their names, and `status` gives the last activity of each.
-- The start script's first loop runs the page and the helper, and starts the loop of each other session, unless that
-  loop runs (`sessions/K/loop.pid`). Each loop runs its own effort restart and self-update step; one self-update runs
-  at a time (`update.lock`), and after its session each loop goes on in the start script that a self-update wrote.
+  Session K serves under the name `<machine>.session-K` (the first under `<machine>`), and keeps its output, its
+  `service.log` and its last new session at another effort in `sessions/K/` of the machine's folder. `setup`, `start`
+  and `status` say the sessions and their names, and `status` gives the last activity of each. A machine name that ends
+  with `.session-` and a number is refused, so that no machine gets another machine's session name (Doable gives a
+  request that a machine holds to any call under its name).
+- The start script's first loop runs the page and the helper, and before each of its sessions starts the loop of each
+  other session that does not run (`sessions/K/loop.pid`). Each loop runs its own effort restart and self-update step;
+  one self-update runs at a time (`update.lock`), and each loop goes on in the start script that a self-update wrote
+  after its session, or at its next pass when no session started.
 - The helper reports the services under each session's name too, with the tells (the alerts) only under the machine's
   name, and runs the checks that either answer asks for. The `service` command finds the machine in
   `DOABLE_CODE_AGENT_MACHINE`, which the start script exports to each session.
