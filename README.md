@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.6.10` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.7.0` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.6.10`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.7.0`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -362,6 +362,8 @@ it at each login. Next to the session, it runs the session's page at `http://127
 which any account on this computer can open (see [The code agent's page](#the-code-agents-page)).
 The page's process is also the helper: it checks the services that the session uses and sends
 their states to Doable every minute, also with the page off (see [Services](#services)).
+It runs 2 serving sessions at the same time, each under a name of its own, so that the machine
+serves up to 2 requests at a time (see [Sessions](#sessions)).
 It runs each session at the effort that Doable's feature admins chose in Doable's Settings > Code
 agent, and starts a new session when they choose another one (see [Effort](#effort)).
 When Doable asks for a newer release of the plugin, it updates the plugin after
@@ -387,9 +389,10 @@ the path that `claude plugin list --json` names at that time.
 
 `status` shows whether it is on, whether self-update is on, whether the page is on, its address and
 whether it runs now, whether the helper runs, its last report to Doable and the services with their
-states, the effort of its sessions, the version that Doable asked for (while
-the machine runs a lower one), its last activity, and the end of its log; the serving session's
-output is in `~/.doable/code-agent/<machine>/session.jsonl`. That output
+states, the effort of its sessions, its sessions and their names, the version that Doable asked for (while
+the machine runs a lower one), the last activity of each session, and the end of its log; the first serving
+session's output is in `~/.doable/code-agent/<machine>/session.jsonl` (the other sessions' output: see
+[Sessions](#sessions)). That output
 holds the password of each new test login that the session sends to Doable, and only you can read
 it. `start` writes the start script again with the command line of the installed plugin, starts the
 session, and, as the setup does, tells you whether it is connected. `remove` stops it and deletes
@@ -573,6 +576,50 @@ The effort that Doable and the page show is the effort that Doable asks for. A C
 file on this machine, a `CLAUDE_CODE_EFFORT_LEVEL` that an admin's managed settings set, or a limit
 of your Claude organization can still change the effort at which a session really runs, and nothing
 records it.
+
+#### Sessions
+
+A serving session serves one request at a time. So that a machine serves more than one request at a time, the
+Always on service runs several sessions at the same time: 2, unless you choose another number from 1 to 4 with
+`--sessions` of `setup` or `start`. To change it, run:
+
+```bash
+node <installPath>/scripts/code-agent-service.mjs stop --machine <machine>
+node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --sessions 3
+```
+
+- Each session has its own name in Doable: the machine's name for the first session, then `<machine>-2`,
+  `<machine>-3` and `<machine>-4`. Each name takes requests from the queue, so 2 sessions serve up to 2 requests at a
+  time. Doable's Settings > Code agent shows each name as a machine. The setup refuses a number of sessions whose last
+  name would be over 64 characters.
+- The first session keeps its files in `~/.doable/code-agent/<machine>/`. Session K keeps its output
+  (`session.jsonl`), its `service.log` and its last new session at another effort in
+  `~/.doable/code-agent/<machine>/sessions/K/`. `status` gives the last activity of each session, and the page shows
+  one session at a time, with a switch between them.
+- The start script's first loop runs the page and the helper, and starts the loop of each other session (again too,
+  when that loop stopped). `stop` stops all of them. Each loop starts its session again 5 minutes after it ends, as
+  for one session.
+- Each session asks Doable for its own effort restart and self-update. One self-update runs at a time (a lock in the
+  machine's folder): a second session waits for it. After its session ends, each loop goes on in the start script of
+  the new release.
+- The helper reports the services under each name, and sends the alerts of a failed service only under the machine's
+  name, so that Doable tells the team once. Only the first session does the service work that Doable asks for: the
+  set-up and the checks of key services.
+- All sessions share this machine: the checkouts, the local ports, the Chrome that you chose in Claude Code, and your
+  Claude plan. The skill tells each session to work in a worktree of its own, to start a local server only on a free
+  port, and to use only the browser tabs that it opened. When all sessions work, they use the Claude plan about as
+  fast as that many machines.
+- A machine that an older release set up runs 2 sessions after its next self-update or `start`. To keep one session,
+  run `stop`, then `start --machine <machine> --sessions 1`.
+
+Known limits:
+
+- Claude in Chrome was not made for two sessions that use one Chrome at the same moment. A session can see or act in
+  another session's tab. If the requests of a machine use the browser often, use `--sessions 1` on it.
+- Doable's Settings > Code agent lists each session as a machine of its own, with the same services, so a service
+  that stops working shows on each row.
+- A session started by hand (not Always on) is one session; run another one under another `DOABLE_MACHINE_NAME` to
+  serve two requests at a time.
 
 #### The code agent's page
 
@@ -982,8 +1029,8 @@ update start it again with the new start prompt (and the command of
 The watch lasts one agent turn and writes nothing while no request comes. Nothing restarts a
 session that you started by hand after a reboot, a sleep, or a plan limit; the Always on script
 starts its session again (after a reboot: on a Mac when you log in, and on Linux when you run
-`start`). A session serves one request at a time; requests that wait behind a busy
-session do not expire. The session never asks a person. When the work cannot go on without an
+`start`). A session serves one request at a time, and an Always on machine runs 2 sessions at the same time
+(see [Sessions](#sessions)); requests that wait behind busy sessions do not expire. The session never asks a person. When the work cannot go on without an
 answer that the request and the sources it can read do not give, it asks the request's asker with
 the Doable MCP tool `update_code_agent_request`. A chat's agent answers from what the chat holds,
 or asks a person in the chat first; a person's Claude Code can ask its person. The logins that the
