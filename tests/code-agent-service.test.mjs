@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -27,6 +27,7 @@ import {
   serviceDir,
   sessionEffort,
   setup,
+  takeUpdateLock,
   start,
   status,
   stop,
@@ -156,7 +157,7 @@ const CHOSEN_CHROME = { pairedDeviceId: "0b6c2a4e-1111-4222-8333-944445555666", 
 const sessionFlags = (effort) =>
   `--permission-mode bypassPermissions --chrome ${effort ? '\\$\\{effort_level:\\+--effort "\\$effort_level"\\} ' : ""}` +
   "--disallowedTools 'mcp__plugin_doable-code-context_doable__ask_code_agent' 'mcp__doable__ask_code_agent' " +
-  "--output-format stream-json --verbose < \"\\$dir\\/prompt\\.md\" >> \"\\$dir\\/session\\.jsonl\" 2>&1$";
+  "--output-format stream-json --verbose < \"\\$dir\\/prompt\\.md\" >> \"\\$out\\/session\\.jsonl\" 2>&1$";
 const SESSION_FLAGS = sessionFlags(true);
 const NO_STEP_SESSION_FLAGS = sessionFlags(false);
 
@@ -167,6 +168,9 @@ function sessionLine(claudeQuoted) {
 }
 
 const NOT_STARTED = 'The code agent "mac-mini-1": not started (DOABLE_CODE_AGENT_NO_LAUNCH is set).';
+// What setup, start and status say of the sessions of "mac-mini-1" with no --sessions (README, "Sessions").
+const SESSIONS_LINE =
+  'Sessions: 2 at the same time, "mac-mini-1" and "mac-mini-1.session-2" in Doable: each serves one request at a time. To change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").';
 const KEEP_CHROME_OPEN =
   "It uses Claude in Chrome: keep Chrome open on this machine with the Claude in Chrome extension connected.";
 // The note of a machine on which the person chose no Chrome in Claude Code.
@@ -423,7 +427,7 @@ test("start writes the start script again with this release's command line, and 
   const run = readFileSync(join(dir, "run.sh"), "utf8");
   assert.match(run, sessionLine(quotedPattern(m.claude)));
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
-  assert.deepEqual(printed, [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printed, [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
 });
 
 test("the update from plugin 0.6.0 (stop, plugin update, start) gives the session this release's command line, and does not use the allow list of 0.6.0's config.json", () => {
@@ -455,7 +459,7 @@ test("the update from plugin 0.6.0 (stop, plugin update, start) gives the sessio
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
   // The prompt does not change, and config.json of 0.6.0 holds the claude command: no reminder of the password sentence.
   assert.equal(readFileSync(join(dir, "prompt.md"), "utf8"), promptBefore);
-  assert.deepEqual(printed, [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printed, [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
 });
 
 test("start on a machine that plugin 0.5.0 set up takes the PATH, the claude command and the plugin folder from its start script, and reminds of the prompt's password sentence", () => {
@@ -484,15 +488,15 @@ test("start on a machine that plugin 0.5.0 set up takes the PATH, the claude com
   assert.equal(config.claude, "/srv/setup terminal's/bin/claude");
   assert.equal(config.path, SETUP_TERMINAL_PATH);
   assert.equal(config.pluginDir, "/srv/dev/doable-agent-plugins/plugins/doable-code-context");
-  assert.equal(printed.length, 3, printed.join("\n"));
-  assert.deepEqual(printed.slice(0, 2), [NOT_STARTED, CHROME_NOTE]);
-  assert.ok(printed[2].startsWith(`If the secret rule in ${join(dir, "prompt.md")} `), printed[2]);
-  assert.match(printed[2], REMINDER);
+  assert.equal(printed.length, 4, printed.join("\n"));
+  assert.deepEqual(printed.slice(0, 3), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
+  assert.ok(printed[3].startsWith(`If the secret rule in ${join(dir, "prompt.md")} `), printed[3]);
+  assert.match(printed[3], REMINDER);
 
   // config.json now holds what the start script needs: the next start is not a 0.5.0 setup, and has no reminder.
   const again = [];
   start("mac-mini-1", sshShell, (line) => again.push(line));
-  assert.deepEqual(again, [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(again, [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
 });
 
 test("start with a config.json that holds no claude command reads it and the plugin folder from a start script of 0.6.0 and of this release", () => {
@@ -557,7 +561,7 @@ test("start on a machine that plugin 0.5.0 set up takes from its environment wha
   assert.match(run, sessionLine(quotedPattern(m.otherClaude)));
   assertNoAllowRules(run);
   assert.equal(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).claude, m.otherClaude);
-  assert.match(printed[2], REMINDER);
+  assert.match(printed[3], REMINDER);
 });
 
 test("the launchd job starts the start script at login, with no KeepAlive, so that a stop stays stopped", () => {
@@ -631,7 +635,7 @@ test("start says connected when the plugin's wait for a request returned, and re
   // The session's stderr goes to the same output.
   const m = servedMachine(`Warning: a line of stderr\n${WAITED}`);
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
 });
 
 test("start does not count a wait of the session before the launch", () => {
@@ -639,7 +643,7 @@ test("start does not count a wait of the session before the launch", () => {
   const m = servedMachine(initLine());
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   writeFileSync(join(m.dir, "session.jsonl"), WAITED);
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 0)]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 0), SESSIONS_LINE]);
 });
 
 test("start does not count a wait call that Claude Code refused or that Doable refused, nor the result of another call", () => {
@@ -653,7 +657,7 @@ test("start does not count a wait call that Claude Code refused or that Doable r
       resultLine("toolu_3", { isError: true, text: "doable_auth_error: The API key was revoked." }),
   );
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 0)]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 0), SESSIONS_LINE]);
 });
 
 test("setup says when the session runs in another permission mode than the bypass mode, and then not that it runs in the bypass mode", () => {
@@ -685,6 +689,7 @@ test("start says when the session waits through another Doable MCP server than t
     STARTED,
     CHROME_NOTE,
     'It waits for Doable\'s requests through another Doable MCP server of your Claude Code settings (its tool mcp__doable__wait_for_code_agent_request), not through the plugin\'s server, so it does not use this setup\'s key and machine name. Remove that server (README, "With nobody at the terminal"), then run stop and start.',
+    SESSIONS_LINE,
   ]);
 });
 
@@ -693,7 +698,7 @@ test("start reads all of the new output when the start script moved a large earl
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   // Larger than the 20 MB at which the start script moves the output to session.1.jsonl.
   writeFileSync(join(m.dir, "session.jsonl"), `${"x".repeat(20 * 1024 * 1024)}\n`);
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
   assert.ok(existsSync(join(m.dir, "session.1.jsonl")));
 });
 
@@ -717,7 +722,7 @@ test("setup and start say at once that the session ended before its first wait, 
   const atSetup = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, launching, print, maskSecrets));
   assert.ok(atSetup.includes(ended), atSetup.join("\n"));
   assert.ok(!atSetup.includes(CONNECTED), atSetup.join("\n"));
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, ended]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, ended, SESSIONS_LINE]);
 
   // A turn that ended with no error and no wait (for example the model found no Skill): its last message.
   const message = "I cannot find the doable-code-agent skill, so I cannot serve requests.";
@@ -728,6 +733,7 @@ test("setup and start say at once that the session ended before its first wait, 
     STARTED,
     CHROME_NOTE,
     endedBeforeWait(m.dir, 0, `Its last message: "${message}".`),
+    SESSIONS_LINE,
   ]);
   assert.ok(Date.now() - begun < 30000, `${Date.now() - begun} ms`);
 });
@@ -744,7 +750,7 @@ test("when the session's output has no result, setup and start give its last thr
   const why = `The last lines of its output: "Fetching https://qa-bot:****@proxy.example.com/plugins | Error: the key sk-doable-**** was not accepted | ${ROOT_REFUSAL}".`;
   let m = servedMachine(`${stderr}\n`, { code: 1 });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 1, why)]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 1, why), SESSIONS_LINE]);
 
   // The session runs, has written the same lines, and no wait returned in the wait (2 seconds here).
   m = servedMachine(`${initLine()}${stderr}\n`, { keepRunning: true });
@@ -752,7 +758,7 @@ test("when the session's output has no result, setup and start give its last thr
   const pidFile = join(m.dir, "pid");
   t.after(() => existsSync(pidFile) && endGroup(readFileSync(pidFile, "utf8").trim()));
   const printed = printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets));
-  assert.deepEqual(printed, [STARTED, CHROME_NOTE, `It did not start to wait in 2 minutes. ${why} ${readLogs(m.dir)}`]);
+  assert.deepEqual(printed, [STARTED, CHROME_NOTE, `It did not start to wait in 2 minutes. ${why} ${readLogs(m.dir)}`, SESSIONS_LINE]);
   assert.ok(!printed.join("\n").includes("hunter2") && !printed.join("\n").includes(KEY), printed.join("\n"));
 });
 
@@ -760,7 +766,7 @@ test("a session whose first wait returned stays connected, with no reason, also 
   // Contrast to the two tests above: the same error result and stderr line after the session's first wait.
   const m = servedMachine(`${WAITED}${ROOT_REFUSAL}\n${jsonLine({ type: "result", subtype: "success", is_error: true, result: NOT_SIGNED_IN })}`, { code: 1 });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
 });
 
 test("when Claude Code's error result has no text in `result`, setup and start give the texts of its `errors` as Claude Code's error", () => {
@@ -772,12 +778,13 @@ test("when Claude Code's error result has no text in `result`, setup and start g
     STARTED,
     CHROME_NOTE,
     endedBeforeWait(m.dir, 1, `Claude Code's error: "queryParams builder failed: no value for wait_seconds | The turn ended before its first tool call.".`),
+    SESSIONS_LINE,
   ]);
 
   // Contrast: an error result with no text in `result` and none in `errors` says no reason.
   m = servedMachine(`${initLine()}${jsonLine({ type: "result", subtype: "error_during_execution", is_error: true, errors: [] })}`, { code: 1 });
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 1)]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print, {}, maskSecrets)), [STARTED, CHROME_NOTE, endedBeforeWait(m.dir, 1), SESSIONS_LINE]);
 });
 
 test("setup and start mask the secrets in the text of the session's result, and cut a text over 500 characters", () => {
@@ -790,6 +797,7 @@ test("setup and start mask the secrets in the text of the session's result, and 
     STARTED,
     CHROME_NOTE,
     endedBeforeWait(m.dir, 1, `Claude Code's error: "API Error: no connection through https://qa-bot:****@proxy.example.com/v1 with the key sk-doable-****".`),
+    SESSIONS_LINE,
   ]);
 
   // A last message of 507 characters: its first 500, then the ellipsis.
@@ -800,6 +808,7 @@ test("setup and start mask the secrets in the text of the session's result, and 
     STARTED,
     CHROME_NOTE,
     endedBeforeWait(m.dir, 0, `Its last message: "${first}…".`),
+    SESSIONS_LINE,
   ]);
 });
 
@@ -824,7 +833,7 @@ test("setup and start refuse at once to run as root, say why, and change nothing
   assert.equal(readFileSync(join(dir, "run.sh"), "utf8"), before);
   assert.ok(existsSync(join(dir, "stopped")));
   // Contrast: start as another user writes the start script again.
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { uid: 501 })), [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { uid: 501 })), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
   assert.match(readFileSync(join(dir, "run.sh"), "utf8"), sessionLine(quotedPattern(m.claude)));
 });
 
@@ -836,7 +845,7 @@ test("on a machine without launchd, setup and start let root through in Claude C
     const dir = serviceDir(env, "mac-mini-1");
     setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, uid: 0 }, env, () => {});
     assert.match(readFileSync(join(dir, "run.sh"), "utf8"), sessionLine(quotedPattern(m.claude)));
-    assert.deepEqual(printedBy((print) => start("mac-mini-1", env, print, { uid: 0 })), [NOT_STARTED, CHROME_NOTE]);
+    assert.deepEqual(printedBy((print) => start("mac-mini-1", env, print, { uid: 0 })), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
   }
   // Contrast: values that Claude Code does not take as a sandbox.
   for (const other of [{ IS_SANDBOX: "true" }, { CLAUDE_CODE_BUBBLEWRAP: "" }]) {
@@ -884,7 +893,7 @@ test("on a machine without launchd, setup and start refuse while the session run
     return printed;
   };
   try {
-    assert.deepEqual(startAndKeepPid(), [STARTED, CHROME_NOTE, CONNECTED]);
+    assert.deepEqual(startAndKeepPid(), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
     const refusal = new RegExp(`^Error: The code agent "mac-mini-1" runs \\(process ${pids[0]}\\)\\. Run stop first: stop --machine mac-mini-1$`);
     const run = readFileSync(join(m.dir, "run.sh"), "utf8");
     assert.throws(() => start("mac-mini-1", m.launching, () => {}), refusal);
@@ -894,7 +903,7 @@ test("on a machine without launchd, setup and start refuse while the session run
     assert.equal(readFileSync(join(m.dir, "run.sh"), "utf8"), run);
     // After `stop` (its stop file), the session ends by itself, and start goes on while it ends.
     writeFileSync(join(m.dir, "stopped"), "now\n");
-    assert.deepEqual(startAndKeepPid(), [STARTED, CHROME_NOTE, CONNECTED]);
+    assert.deepEqual(startAndKeepPid(), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
     assert.notEqual(pids[1], pids[0]);
   } finally {
     // Also the script of a launch that a refusal did not stop.
@@ -907,7 +916,7 @@ test("on a machine without launchd, start goes on when another process has the p
   const m = servedMachine(WAITED);
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   writeFileSync(join(m.dir, "pid"), `${process.pid}\n`);
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
 });
 
 test("setup and start say which Chrome the person chose in Claude Code, and when none is chosen", () => {
@@ -917,13 +926,13 @@ test("setup and start say which Chrome the person chose in Claude Code, and when
   const atSetup = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, print));
   assert.ok(atSetup.includes(chosenNote), atSetup.join("\n"));
   stop("mac-mini-1", m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, chosenNote]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, chosenNote, SESSIONS_LINE]);
   assert.ok(!atSetup.join("\n").includes(CONFIG_SECRET), atSetup.join("\n"));
 
   // Contrast: the same config file with no choice, also after the person started Claude Code many times.
   writeClaudeConfig(m, undefined);
   stop("mac-mini-1", m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
 });
 
 test("the browser command prints the deviceId of the Chrome that the person chose in Claude Code, and nothing else of its config file", () => {
@@ -1033,8 +1042,8 @@ const SELF_UPDATE_DEV =
 // The start script's step after each session, with the node of its PATH: with self-update on, for the plugin that
 // Claude Code installed in the user scope from the marketplace doable; and with self-update off.
 const NODE = join(NODE_DIR, "node");
-const UPDATE_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --from "$from" --ran-at "$effort" --plugin 'doable-code-context@doable' --scope 'user' >> "$dir/service.log" 2>&1`;
-const REQUEST_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --from "$from" --ran-at "$effort" >> "$dir/service.log" 2>&1`;
+const UPDATE_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --session "$session" --from "$from" --ran-at "$effort" --plugin 'doable-code-context@doable' --scope 'user' >> "$out/service.log" 2>&1`;
+const REQUEST_STEP = `${q(NODE)} ${q(script)} update-request --dir "$dir" --session "$session" --from "$from" --ran-at "$effort" >> "$out/service.log" 2>&1`;
 // service.log's lines of a session that ended with code 0, at the effort of a config.json with none (xhigh) or `effort`.
 const sessionLines = (effort = "xhigh") => ["the serving session starts", `the session runs at the effort ${effort}`, "the serving session ended with code 0"];
 // service.log's lines with no time. With the page off, the start script still runs the helper, and writes when it
@@ -1064,13 +1073,13 @@ test("setup turns self-update on and says how to turn it off, start keeps or cha
   assert.equal(printedBy((print) => status("mac-mini-1", m.env, print))[1], SELF_UPDATE_ON);
 
   // start --auto-update off: kept in config.json, and the start script's step names no plugin to update.
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { autoUpdate: false })), [NOT_STARTED, CHROME_NOTE, SELF_UPDATE_OFF]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { autoUpdate: false })), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE, SELF_UPDATE_OFF]);
   assert.equal(saved(), false);
   assert.ok(run().includes(REQUEST_STEP) && !run().includes("--scope"), run());
   assert.ok(run().indexOf(REQUEST_STEP) > run().indexOf("the serving session ended"), run());
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
   // start without the option keeps the choice, and says nothing of it.
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
   assert.equal(saved(), false);
   assert.ok(run().includes(REQUEST_STEP), run());
   assert.equal(printedBy((print) => status("mac-mini-1", m.env, print))[1], SELF_UPDATE_OFF);
@@ -1193,9 +1202,11 @@ test("after a session whose wait got Doable's ask, the start script updates the 
     session: `if [ -e ${q(join(m.base, "sessions"))} ] && [ "$(/bin/cat ${q(join(m.base, "sessions"))})" = 2 ]; then /usr/bin/touch ${q(published)}; fi\n${sessionsInTurn(m.base, dir, 4)}`,
     calls,
   });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  // Each update gave back the lock of one self-update at a time (README, "Sessions").
+  assert.equal(existsSync(join(dir, "update.lock")), false);
 
   const update = ["plugin marketplace update doable", "plugin update doable-code-context@doable --scope user", "plugin list --json"];
   assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), [
@@ -1335,7 +1346,7 @@ test("with self-update off, service.log says that Doable asked for a newer plugi
     `${why}: a person must update the plugin to 9.9.9, then run stop and start (README, "Self-update"). Until then, each session ends at its first wait for a request, and the next session starts in 30 minutes.`;
   const m = machine();
   const calls = join(m.base, "calls");
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, autoUpdate: false, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, autoUpdate: false, page: false }, withFakeSleep(m, calls), () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
   // The first session gets Doable's ask, and the second one ends the loop. No plugin command runs.
   writeFileSync(join(m.base, "output-1.jsonl"), waitedWith("toolu_1", askAnswer("9.9.9")));
@@ -1393,7 +1404,7 @@ test("with self-update off, service.log says that Doable asked for a newer plugi
 
   // A development plugin folder says so.
   const dev = machine();
-  setup({ folder: dev.folder, machine: "mac-mini-1", promptFile: dev.prompt }, { ...dev.env, DOABLE_CODE_AGENT_PLUGIN_DIR: "/srv/dev/plugin" }, () => {});
+  setup({ sessions: 1, folder: dev.folder, machine: "mac-mini-1", promptFile: dev.prompt }, { ...dev.env, DOABLE_CODE_AGENT_PLUGIN_DIR: "/srv/dev/plugin" }, () => {});
   const devDir = serviceDir(dev.env, "mac-mini-1");
   writeFileSync(join(devDir, "session.jsonl"), waitedWith("toolu_1", askAnswer("9.9.9")));
   const printed = [];
@@ -1405,7 +1416,7 @@ test("service.log holds the exit code of each serving session, not the code of t
   // In the line that the session ended, $? after $(date ...) is the code of date: 0 for each session.
   const m = machine();
   const calls = join(m.base, "calls");
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
   // The first session ends with code 3; the second one with code 0, and it ends the loop.
   const count = q(join(m.base, "sessions"));
@@ -1434,7 +1445,7 @@ test("setup and start say that Doable needs a newer plugin, not that the session
   // Self-update on: start says that the start script updates now.
   let m = servedMachine(waitedWith("toolu_1", askAnswer("9.9.9")));
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, updatesNow]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, updatesNow, SESSIONS_LINE]);
   // Self-update off: setup says that a person updates. The answer is the words alone (a client that passes only the
   // answer's text).
   m = servedMachine(waitedWith("toolu_1", askText("9.9.9")));
@@ -1452,7 +1463,7 @@ test("setup and start say that Doable needs a newer plugin, not that the session
   // waits for requests.
   m = servedMachine(waitedWith("toolu_1", REQUEST_WITH_UPDATE));
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
 });
 
 test("setup and start find node on the start script's PATH as that PATH names it, and refuse, with no change, when it holds none", () => {
@@ -1656,7 +1667,7 @@ test("the start script runs a session at a level with --effort, without CLAUDE_C
   const outputs = [restartAnswer("claude_code"), noRequest, restartAnswer("high"), restartAnswer("ultra"), noRequest];
   outputs.forEach((text, i) => writeFileSync(join(m.base, `output-${i + 1}.jsonl`), waitedWith(`toolu_${i + 1}`, text)));
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsThatLook(m.base, dir, 5, seen), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   // The start script's environment names an effort of its own.
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
@@ -1702,7 +1713,7 @@ test("a session with a Claude Code that has no --effort gets back the start scri
   const count = q(join(m.base, "sessions"));
   const help = `if [ -e ${count} ]; then printf '%s\\n' ${q(HELP_WITHOUT_EFFORT)}; else printf '%s\\n' ${q(HELP_WITH_EFFORT)}; fi`;
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, help, session: sessionsThatLook(m.base, dir, 2, seen), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" }, stdio: "pipe", timeout: 60000 });
 
@@ -1724,7 +1735,7 @@ test("with a Claude Code that has no --effort, the session gets no --effort and 
   const dir = serviceDir(m.env, "mac-mini-1");
   writeFileSync(join(m.base, "output-1.jsonl"), waitedWith("toolu_1", '{"request":null,"capabilities_missing":false}'));
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, help: `printf '%s\\n' ${q(HELP_WITHOUT_EFFORT)}`, session: sessionsThatLook(m.base, dir, 1, seen), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   writeEffort(dir, "high");
   writeFileSync(calls, "");
   const env = { ...RUN_ENV, CLAUDE_CODE_EFFORT_LEVEL: "medium" };
@@ -1745,7 +1756,7 @@ test("with a Claude Code that has no --effort, the session gets no --effort and 
   const bin = join(other.base, "stopping-bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "sleep"), `#!/bin/bash\nprintf 'sleep %s\\n' "$1" >> ${q(otherCalls)}\n/usr/bin/touch ${q(join(otherDir, "stopped"))}\n`, { mode: 0o700 });
-  setup({ folder: other.folder, machine: "mac-mini-1", promptFile: other.prompt, page: false }, { ...other.env, PATH: `${bin}:${other.env.PATH}` }, () => {});
+  setup({ sessions: 1, folder: other.folder, machine: "mac-mini-1", promptFile: other.prompt, page: false }, { ...other.env, PATH: `${bin}:${other.env.PATH}` }, () => {});
   writeEffort(otherDir, "ultra");
   writeFileSync(otherCalls, "");
   execFileSync("/bin/bash", [join(otherDir, "run.sh")], { env, stdio: "pipe", timeout: 60000 });
@@ -1938,7 +1949,7 @@ test("setup and start say that Doable asked for a new session, not that the sess
   let m = servedMachine(waitedWith("toolu_1", restartAnswer("high")));
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   const asks = "Doable asked for a new session at the effort high: the start script starts it now.";
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, asks]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, asks, SESSIONS_LINE]);
   // The words alone, at setup.
   m = servedMachine(waitedWith("toolu_1", restartText("claude_code")));
   const printed = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.launching, print));
@@ -1948,7 +1959,7 @@ test("setup and start say that Doable asked for a new session, not that the sess
   const quoting = { request: { id: "CA-ABC123", request: `Why "${restartText("high")}"?` }, capabilities_missing: false, restart: restartText("high") };
   m = servedMachine(waitedWith("toolu_1", JSON.stringify(quoting)));
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2124,10 +2135,11 @@ test("setup turns the page on at port 47615 and says its address, who can open i
   assert.ok(run().includes(homeExport(dir)), run());
   // The page's process id goes in place of page.pid by a rename: check-page and stop never read an emptied file.
   assert.ok(run().includes(`${pageStartLine(dir, 47615)}  echo $! > "$dir/page.pid.start"\n  mv -f "$dir/page.pid.start" "$dir/page.pid"\n`), run());
-  assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\nwhile [ ! -e "$dir/stopped" ]; do\n`), run());
+  assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\n`), run());
+  assert.ok(run().indexOf("|| start_page\n") < run().indexOf('while [ ! -e "$dir/stopped" ]; do\n'), run());
   assert.ok(run().includes(CHECK_PAGE), run());
   assert.ok(run().indexOf(CHECK_PAGE) < run().indexOf("the serving session starts"), run());
-  assert.ok(run().endsWith(`done\n${STOP_PAGE}`), run());
+  assert.ok(run().endsWith(`done\nif [ "$session" = 1 ]; then\n  ${STOP_PAGE}fi\n`), run());
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
   const pageLine = () => printedBy((print) => status("mac-mini-1", m.env, print)).find((line) => line.startsWith("The page"));
   // Nothing was launched: the code agent does not run.
@@ -2135,19 +2147,19 @@ test("setup turns the page on at port 47615 and says its address, who can open i
 
   // start --page off: kept in config.json and said. The start script runs the helper with no page (--port off), checks
   // it before each session as it checks the page, and first stops a page that an earlier start script started.
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { page: false })), [NOT_STARTED, CHROME_NOTE, PAGE_OFF]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { page: false })), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE, PAGE_OFF]);
   assert.deepEqual(saved(), [false, 47615]);
   assert.ok(run().includes(pageStartLine(dir, "off")) && !run().includes("--port 47615"), run());
   assert.ok(run().includes('echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) the helper starts, with the page off" >> "$dir/service.log"\n'), run());
   assert.ok(run().includes(CHECK_PAGE) && run().indexOf(CHECK_PAGE) < run().indexOf("the serving session starts"), run());
   assert.ok(run().includes(homeExport(dir)), run());
-  assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\nwhile [ ! -e "$dir/stopped" ]; do\n`) && run().endsWith(`done\n${STOP_PAGE}`), run());
+  assert.ok(run().includes(`${STOP_PAGE}[ -e "$dir/stopped" ] || start_page\n`) && run().endsWith(`done\nif [ "$session" = 1 ]; then\n  ${STOP_PAGE}fi\n`), run());
   execFileSync("bash", ["-n", join(dir, "run.sh")]);
   assert.equal(pageLine(), "The page: off. To turn it on, run stop, then start --machine mac-mini-1 --page on.");
   // start without the options keeps the choice, and says nothing of it.
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print)), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE]);
   assert.deepEqual(saved(), [false, 47615]);
-  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { page: true, pagePort: 48001 })), [NOT_STARTED, CHROME_NOTE, pageOn(48001)]);
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { page: true, pagePort: 48001 })), [NOT_STARTED, CHROME_NOTE, SESSIONS_LINE, pageOn(48001)]);
   assert.deepEqual(saved(), [true, 48001]);
   assert.ok(run().includes(pageStartLine(dir, 48001)), run());
   start("mac-mini-1", m.env, () => {});
@@ -2184,7 +2196,7 @@ test("the start script runs the page of its release next to the session, starts 
   writeFileSync(join(m.base, "session-1.sh"), `${lookAtPage(dir, port, seen)}kill -9 "$pid"\n`);
   writeFileSync(join(m.base, "session-2.sh"), `${waitForPage(port)}${lookAtPage(dir, port, seen)}`);
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 2), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
@@ -2249,7 +2261,7 @@ while [ ! -f ${q(reported)} ] && [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1))
 `,
   );
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 1), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, withFakeSleep(m, calls), () => {});
   await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, m.env, () => {});
   writeFileSync(join(dir, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), pluginDir }));
   writeFileSync(calls, "");
@@ -2294,6 +2306,7 @@ test("status says whether the helper runs and lists the services with their stat
     "  vpn: Office VPN (script check); not checked yet, no check yet",
     "  crm: CRM (not on this machine); not here",
     effortStatus("xhigh"),
+    SESSIONS_LINE,
   ]);
   // After the helper's round, its states.
   const helper = new ServiceHelper({ dir, machine: "mac-mini-1", env: m.env, mask: (text) => maskSecrets(text) });
@@ -2330,7 +2343,7 @@ test("a page whose port is in use never keeps the session from its start: servic
   // end finds no page to stop.
   writeFileSync(join(m.base, "session-2.sh"), waitForPageEnd(dir));
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 2), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
   writeFileSync(calls, "");
   execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
 
@@ -2354,7 +2367,7 @@ test("a new start script, as after a self-update's exec, stops the page that an 
   t.after(() => endPagesOf(dir, seen));
   writeFileSync(join(m.base, "session-1.sh"), lookAtPage(dir, port, seen));
   fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: sessionsWithLines(m.base, dir, 1), calls });
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, withFakeSleep(m, calls), () => {});
   // The page that the start script of an older release started: from that release's folder, on the same port, with its
   // process id in page.pid.
   const older = join(m.base, "plugins", "cache", "doable", "doable-code-context", "0.6.3");
@@ -2496,11 +2509,11 @@ test("setup and start refuse the page command's --port and name --page-port, and
   // The words of a page whose port is in use named --port: start took it with no error and kept the page's port.
   assert.deepEqual(refused(["start", "--machine", "mac-mini-1", "--port", "47700"]), {
     status: 1,
-    stderr: "start does not take --port: it takes --machine, --auto-update, --page, --page-port. The page's port is --page-port <number>.\n",
+    stderr: "start does not take --port: it takes --machine, --auto-update, --page, --page-port, --sessions. The page's port is --page-port <number>.\n",
   });
   assert.deepEqual(refused(["setup", "--folder", m.folder, "--machine", "mac-mini-1", "--prompt-file", m.prompt, "--port", "47700"]), {
     status: 1,
-    stderr: "setup does not take --port: it takes --folder, --machine, --prompt-file, --auto-update, --page, --page-port. The page's port is --page-port <number>.\n",
+    stderr: "setup does not take --port: it takes --folder, --machine, --prompt-file, --auto-update, --page, --page-port, --sessions. The page's port is --page-port <number>.\n",
   });
   assert.deepEqual(files(), before);
   assert.throws(() => parseArgs(["page", "--machine", "m", "--page-port", "47700"]), /^Error: page does not take --page-port: it takes --machine, --port, --pid-file\.$/);
@@ -2543,13 +2556,13 @@ test("setup and start look at the page after the launch, and say why it does not
   stop("mac-mini-1", launching, () => {});
   assert.deepEqual(
     launched((print) => start("mac-mini-1", launching, print)),
-    [STARTED, CHROME_NOTE, CONNECTED, inUse],
+    [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE, inUse],
   );
 
   // Contrast: with the port free, start says nothing of the page, and status says that it runs.
   stop("mac-mini-1", launching, () => {});
   await new Promise((done) => taken.close(done));
-  assert.deepEqual(launched((print) => start("mac-mini-1", launching, print)), [STARTED, CHROME_NOTE, CONNECTED]);
+  assert.deepEqual(launched((print) => start("mac-mini-1", launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
   const pageLine = printedBy((print) => status("mac-mini-1", launching, print)).find((line) => line.startsWith("The page"));
   assert.equal(pageLine, `The page: on, at ${pageAddress(port)}; it runs now.`);
   stop("mac-mini-1", launching, () => {});
@@ -2560,7 +2573,7 @@ test("a start script that starts after stop, as launchd runs it at each login, s
   const port = await freePort();
   const dir = serviceDir(m.env, "mac-mini-1");
   t.after(() => endPages(pageProcesses(port).map((row) => row.pid)));
-  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, m.env, () => {});
+  setup({ sessions: 1, folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, pagePort: port }, m.env, () => {});
   stop("mac-mini-1", m.env, () => {});
   // The reason why the page of the last run ended, which check-page had not read yet.
   writeFileSync(join(dir, "page.log"), "Error: the reason of the last run\n");
@@ -2761,4 +2774,265 @@ test("the stop-page step of this release ends a page whose command line is the o
   assert.match(printed, new RegExp(`^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ the page \\(process ${older.pid}\\) stopped\\.\\n$`));
   assert.equal(commandOf(older.pid), null);
   assert.equal(existsSync(join(dir, "page.pid")), false);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sessions (README, "Sessions")
+// ---------------------------------------------------------------------------------------------------------------------
+
+const sessionsLine = (words) => `Sessions: ${words}. To change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").`;
+
+test("with no --sessions a machine runs 2 sessions at the same time, each under a name of its own; setup and start take 1 to 4, and status names each", () => {
+  const m = machine();
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const atSetup = printedBy((print) => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, print));
+  assert.ok(atSetup.includes(SESSIONS_LINE), atSetup.join("\n"));
+  // config.json holds no value: the default of each later release applies.
+  assert.equal(Object.hasOwn(configOf(dir), "sessions"), false);
+  const run = () => readFileSync(join(dir, "run.sh"), "utf8");
+  assert.match(run(), /^sessions=2$/m);
+  const three = sessionsLine('3 at the same time, "mac-mini-1", "mac-mini-1.session-2" and "mac-mini-1.session-3" in Doable: each serves one request at a time');
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { sessions: 3 })), [NOT_STARTED, CHROME_NOTE, three]);
+  assert.equal(configOf(dir).sessions, 3);
+  assert.match(run(), /^sessions=3$/m);
+  execFileSync("bash", ["-n", join(dir, "run.sh")]);
+  // start with no option keeps the choice; status says it, and the last activity of each session that wrote output.
+  start("mac-mini-1", m.env, () => {});
+  assert.match(run(), /^sessions=3$/m);
+  mkdirSync(join(dir, "sessions", "2"), { recursive: true });
+  writeFileSync(join(dir, "sessions", "2", "session.jsonl"), "{}\n");
+  writeFileSync(join(dir, "session.jsonl"), "{}\n");
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  assert.ok(lines.includes(three), lines.join("\n"));
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("Last activity")).map((line) => line.replace(/: \S+ \(/, ": TIME (")),
+    [`Last activity of "mac-mini-1": TIME (${join(dir, "session.jsonl")}).`, `Last activity of "mac-mini-1.session-2": TIME (${join(dir, "sessions", "2", "session.jsonl")}).`],
+  );
+  // One session: the machine's name only, and status names no session in its last activity.
+  assert.deepEqual(printedBy((print) => start("mac-mini-1", m.env, print, { sessions: 1 })), [
+    NOT_STARTED,
+    CHROME_NOTE,
+    sessionsLine('1, "mac-mini-1" in Doable: it serves one request at a time'),
+  ]);
+  assert.ok(printedBy((print) => status("mac-mini-1", m.env, print)).some((line) => line.startsWith("Last activity: ")));
+  // The command line takes a whole number from 1 to 4.
+  assert.equal(parseArgs(["start", "--machine", "m", "--sessions", "4"]).options.sessions, 4);
+  for (const value of ["0", "5", "x", "2.0", "-1"]) {
+    assert.throws(() => parseArgs(["start", "--machine", "m", "--sessions", value]), /^Error: --sessions must be a whole number from 1 to 4\.$/, value);
+  }
+  // A value in config.json that a person wrote by hand: start refuses it, and writes no start script.
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...configOf(dir), sessions: 9 }));
+  const before = run();
+  assert.throws(() => start("mac-mini-1", m.env, () => {}), /config\.json holds the sessions 9, which is not a whole number from 1 to 4/);
+  assert.equal(run(), before);
+});
+
+test("a machine whose name with .session-2 would pass 64 characters is refused with more than one session, and set up with --sessions 1", () => {
+  const m = machine();
+  const long = "m".repeat(55);
+  assert.throws(
+    () => setup({ folder: m.folder, machine: long, promptFile: m.prompt }, m.env, () => {}),
+    new RegExp(`^Error: The name of session 2 would be "${long}\\.session-2", over the 64 characters that Doable takes: give the machine a shorter name, or use --sessions 1\\.$`),
+  );
+  setup({ folder: m.folder, machine: long, promptFile: m.prompt, sessions: 1 }, m.env, () => {});
+  assert.match(readFileSync(join(serviceDir(m.env, long), "run.sh"), "utf8"), /^sessions=1$/m);
+  // Contrast: one character less gives the second session a name of 64 characters.
+  setup({ folder: m.folder, machine: "m".repeat(54), promptFile: m.prompt }, m.env, () => {});
+  assert.match(readFileSync(join(serviceDir(m.env, "m".repeat(54)), "run.sh"), "utf8"), /^sessions=2$/m);
+});
+
+test("a machine name that ends with .session- and a number, the end of another machine's session name, is refused, so that no machine serves the requests of another machine's session", () => {
+  const m = machine();
+  for (const name of ["build.session-2", "build.session-12"]) {
+    assert.throws(
+      () => setup({ folder: m.folder, machine: name, promptFile: m.prompt }, m.env, () => {}),
+      /^Error: --machine must not end with "\.session-" and a number: Doable names a machine's other sessions so \(README, "Sessions"\)\.$/,
+      name,
+    );
+    assert.equal(existsSync(serviceDir(m.env, name)), false, name);
+  }
+  // Contrast: the names that a person gives a second computer, and .session- with no number.
+  for (const name of ["build-2", "build.session", "build.session-x"]) {
+    setup({ folder: m.folder, machine: name, promptFile: m.prompt }, m.env, () => {});
+    assert.ok(existsSync(join(serviceDir(m.env, name), "run.sh")), name);
+  }
+});
+
+// A fake `claude` for the start script's sessions: each session writes the names that it got, waits until `count`
+// sessions wrote theirs (so that each loop runs one session), and ends the loops.
+function namesClaude(m, dir, count) {
+  const names = join(m.base, "names");
+  fakeClaude(m.claude, {
+    list: `/bin/cat ${q(m.listFile)}`,
+    session: `printf '%s %s %s\\n' "$DOABLE_MACHINE_NAME" "$DOABLE_CODE_AGENT_MACHINE" "$DOABLE_CODE_AGENT_SESSION" >> ${q(names)}
+i=0
+while [ "$(/usr/bin/wc -l < ${q(names)})" -lt ${count} ] && [ $i -lt 300 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+/usr/bin/touch ${q(join(dir, "stopped"))}`,
+  });
+  return () => readFileSync(names, "utf8").trim().split("\n").sort();
+}
+
+const serviceLogLines = (file) => readFileSync(file, "utf8").trim().split("\n").map(noTime);
+
+test("the start script's first loop starts the loop of each other session, which serves under its own name and keeps its files in its own folder", () => {
+  const m = machine();
+  const dir = serviceDir(m.env, "mac-mini-1");
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
+  const names = namesClaude(m, dir, 2);
+  // A loop.pid whose process is not the loop (another program got its process id after a restart): the loop starts.
+  mkdirSync(join(dir, "sessions", "2"), { recursive: true });
+  writeFileSync(join(dir, "sessions", "2", "loop.pid"), `${process.pid}\n`);
+  // The run ends when both loops ended: the second loop holds the run's output too.
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  // Each session's MCP server sends its own name (DOABLE_MACHINE_NAME) to Doable; the service command and the helper
+  // use the machine's (DOABLE_CODE_AGENT_MACHINE).
+  assert.deepEqual(names(), ["mac-mini-1 mac-mini-1 1", "mac-mini-1.session-2 mac-mini-1 2"]);
+  const second = join(dir, "sessions", "2");
+  assert.deepEqual(serviceLogLines(join(second, "service.log")), sessionLines());
+  assert.ok(serviceLogLines(join(dir, "service.log")).includes("the serving session ended with code 0"));
+  assert.ok(existsSync(join(second, "session.jsonl")));
+  assert.match(readFileSync(join(second, "loop.pid"), "utf8"), /^\d+\n$/);
+  assert.notEqual(readFileSync(join(second, "loop.pid"), "utf8").trim(), String(process.pid));
+});
+
+test("the first loop does not start a second copy of a session's loop that still runs, and a loop past the machine's sessions ends at once", (t) => {
+  const m = machine();
+  const dir = serviceDir(m.env, "mac-mini-1");
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
+  const names = namesClaude(m, dir, 1);
+  // A process whose command line is the second session's loop, as ps shows it.
+  const loop = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", join(dir, "run.sh"), "--session", "2"], { stdio: "ignore" });
+  t.after(() => loop.kill("SIGKILL"));
+  mkdirSync(join(dir, "sessions", "2"), { recursive: true });
+  writeFileSync(join(dir, "sessions", "2", "loop.pid"), `${loop.pid}\n`);
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  assert.deepEqual(names(), ["mac-mini-1 mac-mini-1 1"]);
+  assert.equal(existsSync(join(dir, "sessions", "2", "service.log")), false);
+  // A loop of a session that the machine no longer has (start --sessions changed it) ends at once, with no session.
+  rmSync(join(dir, "stopped"));
+  execFileSync("/bin/bash", [join(dir, "run.sh"), "--session", "3"], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  assert.deepEqual(names(), ["mac-mini-1 mac-mini-1 1"]);
+  assert.equal(existsSync(join(dir, "sessions", "3")), false);
+  // Another argument: service.log says what the script takes, and it ends with code 2.
+  const other = spawnSync("/bin/bash", [join(dir, "run.sh"), "--sessions", "2"], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  assert.equal(other.status, 2);
+  assert.equal(serviceLogLines(join(dir, "service.log")).at(-1), "the start script takes no argument but --session K (2 to 9)");
+});
+
+test("the first loop starts again, before its next session, the loop of a session that ended", (t) => {
+  const m = machine();
+  const dir = serviceDir(m.env, "mac-mini-1");
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
+  // At the first pass the second session's loop runs (a process with its command line, as ps shows it): none starts.
+  const loop = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", join(dir, "run.sh"), "--session", "2"], { stdio: "ignore" });
+  t.after(() => loop.kill("SIGKILL"));
+  mkdirSync(join(dir, "sessions", "2"), { recursive: true });
+  writeFileSync(join(dir, "sessions", "2", "loop.pid"), `${loop.pid}\n`);
+  // The first session ends that loop (a person or the system killed it) and ends. Each later session waits until three
+  // sessions started, and ends the loops.
+  const names = join(m.base, "names");
+  fakeClaude(m.claude, {
+    list: `/bin/cat ${q(m.listFile)}`,
+    session: `printf '%s\\n' "$DOABLE_MACHINE_NAME" >> ${q(names)}
+if [ "$(/usr/bin/wc -l < ${q(names)})" -eq 1 ]; then kill ${loop.pid}; exit 0; fi
+i=0
+while [ "$(/usr/bin/wc -l < ${q(names)})" -lt 3 ] && [ $i -lt 300 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+/usr/bin/touch ${q(join(dir, "stopped"))}`,
+  });
+  execFileSync("/bin/bash", [join(dir, "run.sh")], { env: { ...RUN_ENV, DOABLE_CODE_AGENT_RESTART_WAIT_S: "0" }, stdio: "pipe", timeout: 60000 });
+  assert.deepEqual(readFileSync(names, "utf8").trim().split("\n").sort(), ["mac-mini-1", "mac-mini-1", "mac-mini-1.session-2"]);
+  assert.match(readFileSync(join(dir, "sessions", "2", "loop.pid"), "utf8"), /^\d+\n$/);
+  assert.notEqual(readFileSync(join(dir, "sessions", "2", "loop.pid"), "utf8").trim(), String(loop.pid));
+});
+
+test("a session's loop whose effort step failed goes on at once in the start script that another session's self-update wrote, with no session", () => {
+  const m = machine();
+  const calls = join(m.base, "calls");
+  const dir = serviceDir(m.env, "mac-mini-1");
+  fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, calls });
+  // The wait of 30 minutes after the failed step: meanwhile another session's self-update writes a new start script (by
+  // a rename, as writeRunScript does). A second wait ends the loop.
+  const bin = join(m.base, "updating-bin");
+  mkdirSync(bin);
+  const rewritten = join(m.base, "rewritten");
+  const newScript = `#!/bin/bash\nprintf 'new start script %s\\n' "$*" >> ${q(calls)}\n`;
+  writeFileSync(
+    join(bin, "sleep"),
+    `#!/bin/bash
+printf 'sleep %s\\n' "$1" >> ${q(calls)}
+if [ -e ${q(rewritten)} ]; then /usr/bin/touch ${q(join(dir, "stopped"))}; exit 0; fi
+/usr/bin/touch ${q(rewritten)}
+printf '%s' ${q(newScript)} > ${q(join(dir, "run.sh.new"))}
+/bin/mv -f ${q(join(dir, "run.sh.new"))} ${q(join(dir, "run.sh"))}
+`,
+    { mode: 0o700 },
+  );
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, { ...m.env, PATH: `${bin}:${m.env.PATH}` }, () => {});
+  writeEffort(dir, "ultra");
+  writeFileSync(calls, "");
+  execFileSync("/bin/bash", [join(dir, "run.sh"), "--session", "2"], { env: RUN_ENV, stdio: "pipe", timeout: 60000 });
+  assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), ["sleep 1800", "new start script --session 2"]);
+  assert.equal(
+    serviceLogLines(join(dir, "sessions", "2", "service.log")).at(-1),
+    "session-effort: the step failed with code 1: no session starts, and the next try is in 30 minutes",
+  );
+});
+
+test("one self-update at a time: a step waits while another session's step holds the lock, and takes over the lock of a step that ended", () => {
+  const dir = mkdtempSync(join(tmpdir(), "code-agent-lock-"));
+  const lock = join(dir, "update.lock");
+  const said = [];
+  const take = () => takeUpdateLock(dir, (line) => said.push(line), { waitS: 0.3, pauseMs: 100 });
+  assert.equal(take(), true);
+  assert.equal(readFileSync(join(lock, "pid"), "utf8"), `${process.pid}\n`);
+  // Held by a process that runs (this one): the step says once that it waits, then does not update.
+  assert.equal(take(), false);
+  assert.deepEqual(said, [
+    `the step of another session (process ${process.pid}) updates the plugin: this step waits for it.`,
+    `the step of another session (process ${process.pid}) still updates the plugin after 0.3 s: this step does not update.`,
+  ]);
+  // Held by a process that ended (a stop ended its step): taken at once.
+  const ended = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
+  writeFileSync(join(lock, "pid"), `${ended}\n`);
+  said.length = 0;
+  assert.equal(take(), true);
+  assert.deepEqual(said, []);
+  // No process id yet: a step waits for a lock of the last minute, and takes over an older one.
+  rmSync(join(lock, "pid"));
+  assert.equal(take(), false);
+  assert.match(said[0], /\(process not known yet\) updates the plugin/);
+  const old = new Date(Date.now() - 2 * 60000);
+  utimesSync(lock, old, old);
+  assert.equal(take(), true);
+});
+
+test("update-request --session reads the output of that session's folder, and keeps that session's last new session at another effort there", () => {
+  const m = machine();
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, autoUpdate: false }, m.env, () => {});
+  const dir = serviceDir(m.env, "mac-mini-1");
+  const second = join(dir, "sessions", "2");
+  mkdirSync(second, { recursive: true });
+  // The first session's output asks for nothing; the second's asks for a new session at max.
+  writeFileSync(join(dir, "session.jsonl"), waitedWith("toolu_1", '{"request":null,"capabilities_missing":false}'));
+  writeFileSync(join(second, "session.jsonl"), waitedWith("toolu_1", restartAnswer("max")));
+  assert.equal(updateRequest({ dir, session: 2, from: 0, ranAt: "xhigh" }, { PATH: m.env.PATH }, () => {}, maskSecrets), NEW_SESSION_AT_EFFORT);
+  assert.equal(configOf(dir).effort, "max");
+  assert.equal(existsSync(join(second, "effort-restart")), true);
+  assert.equal(existsSync(join(dir, "effort-restart")), false);
+  // Contrast: the first session's step reads only its own output.
+  assert.equal(updateRequest({ dir, from: 0, ranAt: "max" }, { PATH: m.env.PATH }, () => {}, maskSecrets), 0);
+  assert.equal(parseArgs(["update-request", "--dir", dir, "--session", "2", "--from", "0", "--ran-at", "high"]).options.session, 2);
+  assert.throws(() => parseArgs(["update-request", "--dir", dir, "--session", "10", "--from", "0", "--ran-at", "high"]), /^Error: --session must be a whole number from 1 to 9\.$/);
+});
+
+test("the service command of a session after the first finds the machine in DOABLE_CODE_AGENT_MACHINE, not in its own name", async () => {
+  const m = machine();
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
+  await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "none" }, m.env, () => {});
+  const second = { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-1.session-2", DOABLE_CODE_AGENT_MACHINE: "mac-mini-1" };
+  const listed = [];
+  await service("list", {}, second, (line) => listed.push(line));
+  assert.ok(listed.some((line) => line.includes("vpn")), listed.join("\n"));
+  // Contrast: with its own name only, the command refuses it, as a session's name is no machine's.
+  await assert.rejects(service("list", {}, { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-1.session-2" }, () => {}), /must not end with "\.session-" and a number/);
 });

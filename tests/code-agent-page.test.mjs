@@ -57,9 +57,13 @@ const CHAT_URL = "https://app.getdoable.ai/org/acme/suites/ts-kfpwqzra/chat/0199
 // The routes of the page's data, and a path of each that the server answers.
 const DATA_PATHS = ["/data.json", "/request.json?id=CA-AAAAA1", "/sessions.json?page=1&size=10&open=s-1", "/session.json?id=s-1", "/log.json?page=1", "/search.json?q=login"];
 const NOT_FOUND = "Not found. This page has only /, /data.json, /request.json, /sessions.json, /session.json, /log.json and /search.json.\n";
-const SESSIONS_TAKES = "/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, and open, the id of a session: 1 to 100 letters, digits, '.', '_' or '-'.";
-const SESSION_TAKES = "/session.json takes id, the id of a session: 1 to 100 letters, digits, '.', '_' or '-'.";
-const SEARCH_TAKES = "/search.json takes q, the words to search for: 1 to 200 characters.";
+// Each data route also takes the name of one of the machine's sessions (README, "Sessions").
+const NAME_TAKES = "name, the name in Doable of one of the machine's sessions (the machine's name when not given)";
+const SESSIONS_TAKES = `/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, open, the id of a session: 1 to 100 letters, digits, '.', '_' or '-', and ${NAME_TAKES}.`;
+const SESSION_TAKES = `/session.json takes id, the id of a session: 1 to 100 letters, digits, '.', '_' or '-', and ${NAME_TAKES}.`;
+const SEARCH_TAKES = `/search.json takes q, the words to search for: 1 to 200 characters, and ${NAME_TAKES}.`;
+const LOG_TAKES = `/log.json takes page, a whole number from 1, and ${NAME_TAKES}.`;
+const REQUEST_TAKES = `/request.json takes id, the id of a request: CA- and 6 capital letters or digits, and ${NAME_TAKES}.`;
 // The time of the page's server in the tests: three hours after the logs' first times, so that no question that waits
 // is 24 hours old. A test of that age gives its own clock.
 const CLOCK = () => Date.parse("2026-11-25T12:00:00.000Z");
@@ -1008,7 +1012,8 @@ test("the server takes only GET of its routes, and refuses a path that is no rou
   }
   const refused = {
     "/?x=1": "/ takes no parameter.\n",
-    "/data.json?x=1": "/data.json takes no parameter.\n",
+    "/data.json?x=1": `/data.json takes ${NAME_TAKES}.\n`,
+    "/data.json?name=a%20b": `/data.json takes ${NAME_TAKES}.\n`,
     "/sessions.json?page=0": `${SESSIONS_TAKES}\n`,
     "/sessions.json?size=7": `${SESSIONS_TAKES}\n`,
     "/sessions.json?page=1&page=2": `${SESSIONS_TAKES}\n`,
@@ -1018,8 +1023,8 @@ test("the server takes only GET of its routes, and refuses a path that is no rou
     "/session.json?id=": `${SESSION_TAKES}\n`,
     "/session.json?id=s%201": `${SESSION_TAKES}\n`,
     [`/session.json?id=${"s".repeat(101)}`]: `${SESSION_TAKES}\n`,
-    "/log.json?page=x": "/log.json takes page, a whole number from 1.\n",
-    "/log.json?page=%E0%A4%A": "/log.json takes page, a whole number from 1.\n",
+    "/log.json?page=x": `${LOG_TAKES}\n`,
+    "/log.json?page=%E0%A4%A": `${LOG_TAKES}\n`,
     "/search.json": `${SEARCH_TAKES}\n`,
     "/search.json?q=%20%20": `${SEARCH_TAKES}\n`,
     [`/search.json?q=${"a".repeat(201)}`]: `${SEARCH_TAKES}\n`,
@@ -1048,7 +1053,7 @@ test("/request.json gives one request, refuses an id that is not a request's id,
   for (const path of ["/request.json", "/request.json?id=", "/request.json?id=ca-bbbbb2", "/request.json?id=CA-BBBBB", "/request.json?id=CA-BBBBB22", "/request.json?id=../x", "/request.json?id=CA-BBBBB2&x=1"]) {
     const refused = await get(port, path);
     assert.equal(refused.status, 400, path);
-    assert.equal(refused.body, "/request.json takes id, the id of a request: CA- and 6 capital letters or digits.\n", path);
+    assert.equal(refused.body, `${REQUEST_TAKES}\n`, path);
   }
   const unknown = await get(port, "/request.json?id=CA-ZZZZZ9");
   assert.equal(unknown.status, 404);
@@ -1873,7 +1878,7 @@ async function scriptPage(t, m, hash = "", { now = CLOCK, storage = null, byServ
   const page = { fail: null, reading: 0, scrolledTo: null };
   const element = (tag) => new FakeElement(tag, page);
   const body = element("body");
-  const parts = { title: element("h1"), updated: element("span"), status: element("div"), problem: element("p"), content: element("main") };
+  const parts = { title: element("h1"), updated: element("span"), switch: element("nav"), status: element("div"), problem: element("p"), content: element("main") };
   parts.problem.hidden = true;
   body.append(...Object.values(parts));
   page.window = {
@@ -2734,4 +2739,63 @@ test("a services.json that a person broke shows why in the Services part, and th
   const part = find(page.parts.content, (node) => node.getAttribute?.("aria-label") === "Services");
   assert.ok(find(part, (node) => node.className === "callout" && node.textContent === why));
   assert.equal(find(part, (node) => node.tagName === "TABLE"), undefined);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sessions (README, "Sessions")
+// ---------------------------------------------------------------------------------------------------------------------
+
+test("on a machine with two sessions each data route reads the logs of the session that name gives, /data.json says what each session does, and the page switches between them", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(task("CA-AAAAA1")).text());
+  const second = join(m.dir, "sessions", "2");
+  mkdirSync(second, { recursive: true });
+  writeFileSync(join(second, "session.jsonl"), new Log().init("s-2").wait(task("CA-BBBBB2")).text());
+  const port = await serve(t, m);
+  const data = async (path) => JSON.parse((await get(port, path)).body);
+  const first = await data("/data.json");
+  assert.deepEqual(first.sessions, [
+    { name: "mac-mini-1", state: "working", requestId: "CA-AAAAA1" },
+    { name: "mac-mini-1.session-2", state: "working", requestId: "CA-BBBBB2" },
+  ]);
+  assert.deepEqual([first.machine, first.name, first.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1", ["CA-AAAAA1"]]);
+  const other = await data("/data.json?name=mac-mini-1.session-2");
+  assert.deepEqual([other.machine, other.name, other.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1.session-2", ["CA-BBBBB2"]]);
+  assert.equal((await get(port, "/request.json?id=CA-BBBBB2&name=mac-mini-1.session-2")).status, 200);
+  assert.equal((await get(port, "/request.json?id=CA-BBBBB2")).status, 404);
+  const unknown = await get(port, "/data.json?name=mac-mini-1.session-3");
+  assert.deepEqual([unknown.status, unknown.body], [404, 'This machine has no session named "mac-mini-1.session-3". Its sessions: mac-mini-1, mac-mini-1.session-2.\n']);
+
+  // The page shows the switch with what each session does, and a click reads the other session's logs.
+  const page = await scriptPage(t, m);
+  const items = () => descendants(page.parts.switch).filter((node) => node.className === "switch-item");
+  assert.equal(page.parts.switch.hidden, false);
+  assert.deepEqual(
+    items().map((item) => [item.textContent, item.getAttribute("aria-current")]),
+    [
+      ["mac-mini-1Working (CA-AAAAA1)", "true"],
+      ["mac-mini-1.session-2Working (CA-BBBBB2)", "false"],
+    ],
+  );
+  assert.deepEqual(rowIds(page), ["CA-AAAAA1"]);
+  items()[1].click();
+  await page.idle();
+  assert.equal(page.window.location.hash, "#requests&name=mac-mini-1.session-2");
+  assert.ok(page.paths.includes("/data.json?name=mac-mini-1.session-2"), page.paths.join("\n"));
+  assert.equal(page.parts.title.textContent, "mac-mini-1.session-2");
+  assert.deepEqual(rowIds(page), ["CA-BBBBB2"]);
+  assert.deepEqual(items().map((item) => item.getAttribute("aria-current")), ["false", "true"]);
+  // An address that names the session keeps it at a reload.
+  const reloaded = await scriptPage(t, m, "#requests&name=mac-mini-1.session-2");
+  assert.deepEqual(rowIds(reloaded), ["CA-BBBBB2"]);
+
+  // Contrast: a machine with one session shows no switch, and reads with no name.
+  const single = machine(t, "mac-mini-9");
+  turnOn(t, single);
+  writeFileSync(join(single.dir, "config.json"), `${JSON.stringify({ machine: "mac-mini-9", autoUpdate: true, pluginDir: null, sessions: 1 })}\n`);
+  const alone = await scriptPage(t, single);
+  assert.equal(alone.parts.switch.hidden, true);
+  assert.deepEqual(alone.parts.switch.childNodes, []);
+  assert.deepEqual([...new Set(alone.paths)], ["/data.json"]);
 });
