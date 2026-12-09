@@ -598,7 +598,7 @@ test("a session that ended while it held a request leaves the request, and an ea
   const [first] = earlier;
   assert.equal(first.startedAt, "2026-11-25T09:00:00.000Z");
   assert.equal(first.endedAt, "2026-11-25T09:03:00.000Z");
-  assert.equal(first.ending, "The start script saw it end with code 1.");
+  assert.equal(first.ending, "The service saw it end with code 1.");
   assert.equal(first.endedHow, "ended with code 1");
   assert.equal(first.requests, 1);
   assert.equal(first.running, false);
@@ -1691,6 +1691,125 @@ test("a request held when its session ended says what Doable does with it: a que
   assert.equal(requests["CA-AAAAA1"].question, "Which role?");
 });
 
+// The line that the dispatcher writes into the slot's log before it starts a session (code-agent-dispatcher.mjs), at the
+// log's time.
+function marker(log, sessionId, fields) {
+  return log.event({ type: "doable_dispatch", session: 1, session_id: sessionId, ...fields, at: new Date(log.clock).toISOString() });
+}
+
+test("a session that the dispatcher started for a request holds the request from its start with no wait, its line says why, and a marker is no session of its own", (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  const request = task("CA-AAAAA1");
+  const log = new Log();
+  // A marker whose session wrote no init line (its process could not start) gives way to the next one.
+  marker(log, "d-0", { work: "request", request_id: "CA-ZZZZZ9", why: "new", start: 1 });
+  marker(log, "d-1", { work: "request", request_id: "CA-AAAAA1", why: "new", start: 1 });
+  log.init("d-1");
+  log.call("Skill", { skill: "doable-code-context:doable-code-agent" }, "Launching skill: doable-code-context:doable-code-agent");
+  log.update({ request_id: "CA-AAAAA1" }, request);
+  log.read("/srv/repos/acme-timeoff/config/holidays.json");
+  log.update({ request_id: "CA-AAAAA1", progress: "Reading the holidays" }, request);
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  writeFileSync(join(m.dir, "service.log"), "2026-11-25T09:00:01Z the serving session starts\n2026-11-25T09:00:01Z the session runs at the effort xhigh\n");
+
+  let { summary, requests, current } = routes(m);
+  assert.equal(summary.sessionCount, 1);
+  assert.deepEqual(summary.requests.map((row) => [row.id, row.status]), [["CA-AAAAA1", "working"]]);
+  assert.deepEqual(summary.serving, { state: "working", requestId: "CA-AAAAA1", lines: [] });
+  const served = byId(requests)["CA-AAAAA1"];
+  assert.deepEqual(
+    served.events.map((event) => [event.kind, event.text]),
+    [
+      ["taken", "The dispatcher started a session for it."],
+      ["progress", "Reading the holidays"],
+    ],
+  );
+  assert.deepEqual(served.steps.map((step) => step.target), ["doable-code-context:doable-code-agent", "/srv/repos/acme-timeoff/config/holidays.json"]);
+  assert.equal(current.work, "The dispatcher started it for CA-AAAAA1 (its first session).");
+
+  // The session ends with no result, and the dispatcher that saw its end had started again while it ran: the slot is
+  // between sessions, not "cannot start", and the request's note says what the dispatcher does with it.
+  appendFileSync(join(m.dir, "service.log"), "2026-11-25T09:20:00Z the serving session ended, exit code not known\n");
+  ({ summary, requests, current } = routes(m));
+  assert.deepEqual(summary.serving, { state: "between sessions", requestId: null, lines: [] });
+  assert.equal(current.ending, "The service saw it end, but not its exit code: the dispatcher had started again while the session ran.");
+  assert.equal(current.endedHow, "ended, exit code not known");
+  assert.deepEqual(
+    [byId(requests)["CA-AAAAA1"].status, byId(requests)["CA-AAAAA1"].note],
+    [
+      "left when its session ended",
+      "Its session ended with no result. While the service runs, the dispatcher holds it at Doable and starts a new session for it, which reads the notes file: 3 sessions at most, then it ends the request as failed. The header and the Service log tab say what the dispatcher does.",
+    ],
+  );
+
+  // The request's next session in the same slot.
+  log.at("2026-11-25T09:21:00.000Z");
+  marker(log, "d-2", { work: "request", request_id: "CA-AAAAA1", why: "again", start: 2 });
+  log.init("d-2").update({ request_id: "CA-AAAAA1" }, request);
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  appendFileSync(join(m.dir, "service.log"), "2026-11-25T09:21:00Z the serving session starts\n");
+  ({ summary, requests, current } = routes(m));
+  assert.equal(summary.sessionCount, 2);
+  const again = byId(requests)["CA-AAAAA1"];
+  assert.equal(again.status, "working");
+  assert.deepEqual(again.events.at(-1).kind, "taken again");
+  assert.equal(again.events.at(-1).text, "The dispatcher started a session for it again (start 2): the session before ended with no result.");
+  assert.equal(again.servedAt, again.events.at(-1).at);
+  assert.equal(current.work, "The dispatcher started it for CA-AAAAA1 (start 2, after a session that ended with no result).");
+
+  // Contrast: a marker that names another session than the init line's: that session waits for requests itself.
+  const watch = machine(t, "mac-mini-2");
+  turnOn(t, watch);
+  const other = new Log();
+  marker(other, "d-9", { work: "request", request_id: "CA-BBBBB2", why: "new", start: 1 });
+  other.init("w-1").wait(null);
+  writeFileSync(join(watch.dir, "session.jsonl"), other.text());
+  const plain = routes(watch);
+  assert.deepEqual([plain.summary.requests, plain.summary.serving.state, plain.current.work], [[], "serving", null]);
+});
+
+test("a session that the dispatcher started for service work or for the capability summary shows that work and holds no request", (t) => {
+  const seen = (work) => {
+    const m = machine(t);
+    turnOn(t, m);
+    const log = new Log();
+    marker(log, "d-1", { work });
+    log.init("d-1").bash("List the services", "node scripts/code-agent-service.mjs service list");
+    writeFileSync(join(m.dir, "session.jsonl"), log.text());
+    const { summary, current } = routes(m);
+    return [summary.serving.state, summary.requests.length, current.work];
+  };
+  assert.deepEqual(seen("service_work"), ["service work", 0, "The dispatcher started it for service work that Doable asked for."]);
+  assert.deepEqual(seen("capability_summary"), ["capability summary", 0, "The dispatcher started it to write the machine's capability summary."]);
+});
+
+test("a request back in the queue says that the next report of this machine takes it back, and a question of a session that the dispatcher started waits with the dispatcher", (t) => {
+  const m = machine(t);
+  const log = new Log().init("s-1").wait(task("CA-EEEEE4"));
+  log.update({ request_id: "CA-EEEEE4", wait_seconds: 0 }, task("CA-EEEEE4", { status: "queued", machine: null }));
+  const asking = task("CA-FFFFF5");
+  marker(log, "d-1", { work: "request", request_id: "CA-FFFFF5", why: "new", start: 1 });
+  log.init("d-1").update({ request_id: "CA-FFFFF5" }, asking);
+  log.update({ request_id: "CA-FFFFF5", question: "Which role?", wait_seconds: 50 }, { ...asking, status: "needs_answer", question: "Which role?" });
+  log.end("success", "Asked the asker.", false);
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  const requests = byId(routes(m).requests);
+  assert.deepEqual(
+    ["CA-EEEEE4", "CA-FFFFF5"].map((id) => [requests[id].status, requests[id].note]),
+    [
+      [
+        "given back to the queue",
+        "Doable heard nothing about it from this machine for 10 minutes and put it back in the queue. The next report of this machine on it takes it back, unless another machine took it or it ended.",
+      ],
+      [
+        "waiting for an answer; no session serves it",
+        "Its session asked the question and ended. It waits up to 24 hours for the asker's answer. While the service runs, the dispatcher holds it at Doable, and starts a new session for it when the answer comes.",
+      ],
+    ],
+  );
+});
+
 test("an answer longer than the kept length shows whole, and another long text shows a mark where it was cut", (t) => {
   const m = machine(t);
   turnOn(t, m);
@@ -2295,10 +2414,10 @@ test("the page's words: one step, a request whose asking time is not known, a lo
 test("the page says whether self-update is on, and what happens when it is off, and reads the choice again when it changes", async (t) => {
   const m = machine(t);
   const words = {
-    on: "Self-update is on: when Doable asks for a newer plugin, the session ends, and the start script updates the plugin with Claude Code and starts the new release. It updates at no other time. The service's log below shows each ask, each update and each failure.",
-    off: "Self-update is off: when Doable asks for a newer plugin, each session ends at its first wait for a request, and the next one starts 30 minutes later, until a person updates the plugin on this computer.",
+    on: "Self-update is on: when Doable asks for a newer plugin, the dispatcher takes no new request, and when no session runs it updates the plugin with Claude Code and the start script starts the new release. It updates at no other time. The service's log below shows each ask, each update and each failure.",
+    off: "Self-update is off: when Doable asks for a newer plugin, the dispatcher takes no new request until a person updates the plugin on this computer.",
     "development folder":
-      "Self-update is off: the session loads the plugin from a development folder. When Doable asks for a newer plugin, each session ends at its first wait for a request, and the next one starts 30 minutes later, until a person updates that folder.",
+      "Self-update is off: the sessions load the plugin from a development folder. When Doable asks for a newer plugin, the dispatcher takes no new request until a person updates that folder.",
   };
   const short = { on: "Self-update on", off: "Self-update off", "development folder": "Self-update off (development folder)" };
   // One page's data, as the page command keeps it: it reads config.json again at each read.
@@ -2783,13 +2902,14 @@ test("on a machine with two sessions each data route reads the logs of the sessi
   const port = await serve(t, m);
   const data = async (path) => JSON.parse((await get(port, path)).body);
   const first = await data("/data.json");
+  // The key of each session in the routes stays plugin 0.7.0's name of its folder; the page shows "Session K".
   assert.deepEqual(first.sessions, [
-    { name: "mac-mini-1", state: "working", requestId: "CA-AAAAA1" },
-    { name: "mac-mini-1.session-2", state: "working", requestId: "CA-BBBBB2" },
+    { name: "mac-mini-1", label: "Session 1", state: "working", requestId: "CA-AAAAA1" },
+    { name: "mac-mini-1.session-2", label: "Session 2", state: "working", requestId: "CA-BBBBB2" },
   ]);
-  assert.deepEqual([first.machine, first.name, first.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1", ["CA-AAAAA1"]]);
+  assert.deepEqual([first.machine, first.name, first.label, first.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1", "Session 1", ["CA-AAAAA1"]]);
   const other = await data("/data.json?name=mac-mini-1.session-2");
-  assert.deepEqual([other.machine, other.name, other.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1.session-2", ["CA-BBBBB2"]]);
+  assert.deepEqual([other.machine, other.name, other.label, other.requests.map((row) => row.id)], ["mac-mini-1", "mac-mini-1.session-2", "Session 2", ["CA-BBBBB2"]]);
   assert.equal((await get(port, "/request.json?id=CA-BBBBB2&name=mac-mini-1.session-2")).status, 200);
   assert.equal((await get(port, "/request.json?id=CA-BBBBB2")).status, 404);
   const unknown = await get(port, "/data.json?name=mac-mini-1.session-3");
@@ -2802,16 +2922,17 @@ test("on a machine with two sessions each data route reads the logs of the sessi
   assert.deepEqual(
     items().map((item) => [item.textContent, item.getAttribute("aria-current")]),
     [
-      ["mac-mini-1Working (CA-AAAAA1)", "true"],
-      ["mac-mini-1.session-2Working (CA-BBBBB2)", "false"],
+      ["Session 1Working (CA-AAAAA1)", "true"],
+      ["Session 2Working (CA-BBBBB2)", "false"],
     ],
   );
+  assert.equal(page.parts.title.textContent, "mac-mini-1 · Session 1");
   assert.deepEqual(rowIds(page), ["CA-AAAAA1"]);
   items()[1].click();
   await page.idle();
   assert.equal(page.window.location.hash, "#requests&name=mac-mini-1.session-2");
   assert.ok(page.paths.includes("/data.json?name=mac-mini-1.session-2"), page.paths.join("\n"));
-  assert.equal(page.parts.title.textContent, "mac-mini-1.session-2");
+  assert.equal(page.parts.title.textContent, "mac-mini-1 · Session 2");
   assert.deepEqual(rowIds(page), ["CA-BBBBB2"]);
   assert.deepEqual(items().map((item) => item.getAttribute("aria-current")), ["false", "true"]);
   // An address that names the session keeps it at a reload.
@@ -2826,4 +2947,84 @@ test("on a machine with two sessions each data route reads the logs of the sessi
   assert.equal(alone.parts.switch.hidden, true);
   assert.deepEqual(alone.parts.switch.childNodes, []);
   assert.deepEqual([...new Set(alone.paths)], ["/data.json"]);
+  // Its title is the machine's name alone.
+  assert.equal(alone.parts.title.textContent, "mac-mini-9");
+});
+
+test("/data.json gives what dispatcher.json says, and the header shows the dispatcher's state and why while the service runs", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(null).text());
+  const port = await serve(t, m);
+  const data = async () => JSON.parse((await get(port, "/data.json")).body);
+  const rowOf = (page) => page.parts.status.childNodes.find((node) => node.textContent.startsWith("Dispatcher:")) ?? null;
+
+  // No dispatcher.json yet: no dispatcher in the data, and no row in the header.
+  assert.equal((await data()).dispatcher, null);
+  assert.equal(rowOf(await scriptPage(t, m)), null);
+
+  // A process whose command line is the dispatcher's of this machine.
+  const fake = spawn("/bin/bash", ["-c", "sleep 120; true", "bash", "dispatch", "--dir", m.dir], { detached: true, stdio: "ignore" });
+  fake.unref();
+  t.after(() => {
+    try {
+      process.kill(-fake.pid, "SIGTERM");
+    } catch {
+      // It ended already.
+    }
+  });
+  const saved = {
+    format: 1,
+    plugin: "0.8.0",
+    pid: fake.pid,
+    started_at: "2026-11-25T08:59:00.000Z",
+    state: "doable_calls_fail",
+    state_since: "2026-11-25T09:10:00.000Z",
+    state_detail: "503 with no code word",
+    last_wait: { at: "2026-11-25T09:10:00.000Z", status: 503, code_word: null },
+    requests: [
+      {
+        request_id: "CA-AAAAA1",
+        state: "waits_for_answer",
+        session: null,
+        session_id: null,
+        pid: null,
+        starts: 1,
+        why: "new",
+        claimed_at: "2026-11-25T09:01:00.000Z",
+        session_started_at: null,
+        last_hold_at: "2026-11-25T09:09:30.000Z",
+      },
+    ],
+    other_work: { work: "service_work", session: 2, session_id: "d-7", pid: 4242 },
+  };
+  writeFileSync(join(m.dir, "dispatcher.json"), `${JSON.stringify(saved, null, 2)}\n`);
+  assert.deepEqual((await data()).dispatcher, {
+    plugin: "0.8.0",
+    pid: fake.pid,
+    runs: true,
+    startedAt: "2026-11-25T08:59:00.000Z",
+    state: "doable_calls_fail",
+    since: "2026-11-25T09:10:00.000Z",
+    detail: "503 with no code word",
+    lastWait: { at: "2026-11-25T09:10:00.000Z", status: 503, code_word: null },
+    requests: [{ id: "CA-AAAAA1", state: "waits_for_answer", session: null, starts: 1, why: "new" }],
+    otherWork: { work: "service_work", session: 2 },
+  });
+  let row = rowOf(await scriptPage(t, m));
+  assert.ok(
+    row.textContent.startsWith("Dispatcher:Calls to Doable failIts calls to Doable MCP fail: it tries again, and the sessions go on. (503 with no code word)Since "),
+    row.textContent,
+  );
+
+  // A pid that is not this machine's dispatcher (the file stays after the dispatcher ends): it does not run.
+  writeFileSync(join(m.dir, "dispatcher.json"), `${JSON.stringify({ ...saved, pid: process.pid }, null, 2)}\n`);
+  assert.equal((await data()).dispatcher.runs, false);
+  row = rowOf(await scriptPage(t, m));
+  assert.ok(row.textContent.startsWith("Dispatcher:Not runningThe start script starts it again"), row.textContent);
+
+  // Contrast: with the service stopped, the header shows no dispatcher row; the data still has the file's words.
+  writeFileSync(join(m.dir, "stopped"), "now\n");
+  assert.equal((await data()).dispatcher.state, "doable_calls_fail");
+  assert.equal(rowOf(await scriptPage(t, m)), null);
 });

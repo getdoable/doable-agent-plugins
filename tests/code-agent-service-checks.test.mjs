@@ -654,39 +654,20 @@ test("a round that keeps failing writes its traceback to page.log, masked, only 
   assert.ok(lines.every((line) => line.includes("a round of the service checks failed: Unexpected token") && !line.includes("hunter2-x")));
 });
 
-test("on a machine with more sessions the helper reports the services under each session's name too, with the tells only under the machine's, and runs the checks that either answer asks for", async (t) => {
-  // The answers in turn: round 0 under the two names, then round 1 under the two names, whose second asks for the vpn.
-  const doable = await fakeDoable(t, (body, n) => ({ status: 200, json: { told: [], check_now: n === 4 ? ["vpn"] : [] } }));
+test("on a machine with more sessions the helper reports under the machine's name only, also when the page passes plugin 0.7.0's names of the other sessions", async (t) => {
+  // All the sessions serve under the machine's one name: a report under a `.session-K` name would make Doable count one
+  // more machine. The page of this release still passes those names (`others`).
+  const doable = await fakeDoable(t);
   const m = machine(t, doable.url);
   const vpn = countedScript(m);
   vpn.exitWith(7);
   const helper = new ServiceHelper({ dir: m.dir, machine: "mac-mini-1", others: ["mac-mini-1.session-2"], env: m.env, mask: (text) => maskSecrets(text), now: () => m.clock.now });
   await roundAt(m, helper, 0);
   await roundAt(m, helper, 5 * MINUTE);
-  // The vpn failed two times in a row at 5 minutes: a tell, sent only under the machine's name, so that Doable tells once.
-  const machines = doable.requests.map((request) => request.headers["x-doable-machine"]);
-  assert.deepEqual(machines.slice(0, 4), ["mac-mini-1", "mac-mini-1.session-2", "mac-mini-1", "mac-mini-1.session-2"]);
-  assert.deepEqual(doable.requests[2].body.tell.map((tell) => tell.event), ["failed"]);
-  assert.deepEqual(doable.requests[3].body.tell, []);
-  assert.deepEqual(doable.requests[3].body.services, doable.requests[2].body.services);
-  // The second name's answer asked for the vpn: it ran at once, and the helper reported again under both names.
-  assert.equal(vpn.runs(), 3);
-  assert.deepEqual(machines.slice(4), ["mac-mini-1", "mac-mini-1.session-2"]);
-});
-
-test("a report under another session's name that fails writes its line to service.log and sends again at the next round, and the machine's report counts as sent", async (t) => {
-  const doable = await fakeDoable(t, (body, n) => (n === 2 ? { status: 503, json: { detail: "down" } } : { status: 200, json: { told: [], check_now: [] } }));
-  const m = machine(t, doable.url);
-  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0);
-  const helper = new ServiceHelper({ dir: m.dir, machine: "mac-mini-1", others: ["mac-mini-1.session-2"], env: m.env, mask: (text) => maskSecrets(text), now: () => m.clock.now });
-  const state = await roundAt(m, helper, 0);
-  assert.equal(state.report_problem, null);
-  assert.deepEqual(readFileSync(join(m.dir, "service.log"), "utf8").trim().split("\n"), [
-    '2026-12-01T10:00:00Z the service report to Doable under mac-mini-1.session-2 failed: Doable answered 503: down. The helper sends it again at its next round, in 30 seconds (README, "Sessions").',
-  ]);
-  await roundAt(m, helper, 30 * 1000);
   assert.deepEqual(
     doable.requests.map((request) => request.headers["x-doable-machine"]),
-    ["mac-mini-1", "mac-mini-1.session-2", "mac-mini-1", "mac-mini-1.session-2"],
+    ["mac-mini-1", "mac-mini-1"],
   );
+  // The vpn failed two times in a row at 5 minutes: its tell goes under the machine's name.
+  assert.deepEqual(doable.requests[1].body.tell.map((tell) => tell.event), ["failed"]);
 });

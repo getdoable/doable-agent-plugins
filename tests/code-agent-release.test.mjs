@@ -479,3 +479,39 @@ test('the release verifier refuses a skill that, for a request about a run, does
     assert.ok(!noException.stderr.includes(`missing machine rule: ${rule}`), noException.stderr);
   });
 });
+
+test('the release verifier refuses a skill without the rules of a session that the dispatcher started or of a request taken back from the queue, and a dispatcher whose prompts do not start with the words that the skill names', () => {
+  withReleaseCopy((directory) => {
+    for (const rule of [
+      "one that the machine's dispatcher starts does one piece of work",
+      'The first message starts with "The dispatcher of the code agent".',
+      'This session cannot call `wait_for_code_agent_request`.',
+      'Where another section says to go back to the loop or to call the wait again, end the session',
+      'Call `update_code_agent_request` with only the request id: the answer is the full request.',
+      'So when the file exists, read it first',
+      '(a login by its username, never a password)',
+      'When there is still no answer, write the notes and end the session',
+      "The rule of that step on the session's number is for a watch",
+      'Never start a watch by hand under the name of a machine whose Always on service runs.',
+      'Report progress on it now: that takes it back, and it still carries the answer.',
+      'Report progress on it now: that takes it back, and you continue it as for `working`.',
+    ]) {
+      const pattern = wrapped(rule);
+      assert.match(readFileSync(join(directory, skill), 'utf8'), pattern);
+      const noRule = verifyWith(directory, skill, (text) => text.replace(pattern, ''));
+      assert.notEqual(noRule.status, 0, `a skill without this rule must fail: ${rule}`);
+      assert.ok(noRule.stderr.includes(`missing machine rule: ${rule}`), noRule.stderr);
+    }
+
+    // The queued rule of 0.7.0, which dropped the request: with this release the machine's next call takes it back.
+    const dropsQueued = verifyWith(directory, skill, (text) =>
+      text.replace(wrapped('Report progress on it now: that takes it back, and it still carries the answer.'), 'Drop it: it is not yours now.'));
+    assert.notEqual(dropsQueued.status, 0, 'a skill that drops a queued request that waited for its answer must fail');
+
+    const dispatcher = 'plugins/doable-code-context/scripts/code-agent-dispatcher.mjs';
+    const renamed = verifyWith(directory, dispatcher, (text) =>
+      text.replace('`The dispatcher of the code agent "${this.machine}" started this session for one Doable request.`', '`The code agent "${this.machine}" started this session for one Doable request.`'));
+    assert.notEqual(renamed.status, 0, 'a dispatcher whose request prompt starts with other words must fail');
+    assert.ok(renamed.stderr.includes('the words by which the Skill knows such a session; found 2'), renamed.stderr);
+  });
+});

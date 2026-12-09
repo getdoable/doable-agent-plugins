@@ -516,15 +516,12 @@ function reportAnswer(text) {
 // script checks that are due, adds the tells, and reports when 60 seconds passed or something changed (README,
 // "Services"). `env` is its environment (the start script's, with the machine's env file: DOABLE_API_KEY); `mask` the
 // page's mask, for checks.log and service.log; `now` the clock (ms); `checkLimitMs` the time limit of a script check.
-// `others` are the names in Doable of the machine's other serving sessions (README, "Sessions"): for Doable each is one
-// more machine, which would read as one with no helper. So the helper sends the same services under each of these names
-// too, with no tell: Doable tells the Doable team of a change once, under the machine's name.
-// For tests, DOABLE_CODE_AGENT_NO_REPORT in `env` keeps it from sending a report.
+// It reports under the machine's name only: all the machine's sessions serve under that one name in Doable (README,
+// "Sessions"). For tests, DOABLE_CODE_AGENT_NO_REPORT in `env` keeps it from sending a report.
 export class ServiceHelper {
-  constructor({ dir, machine, others = [], env, mask, now = Date.now, checkLimitMs = CHECK_LIMIT_MS }) {
+  constructor({ dir, machine, env, mask, now = Date.now, checkLimitMs = CHECK_LIMIT_MS }) {
     this.dir = dir;
     this.machine = machine;
-    this.others = others;
     this.env = env;
     this.mask = mask;
     this.now = now;
@@ -607,10 +604,9 @@ export class ServiceHelper {
     appendFileSync(file, `${logTime(at)} ${service.id}: ${result.ok ? "OK" : result.note}. Its output: ${output}\n`, { mode: 0o600 });
   }
 
-  // Sends the report, under the machine's name and then under each other session's name (`others`). On Doable's answer
-  // to the first: drops the tells that it took. When `withCheckNow`, runs the script checks that any answer names in
-  // `check_now` (a person's "Check again" on any session's row) at once and reports again. A report that fails is tried
-  // again at the next round, and service.log says why, at most once in 10 minutes.
+  // Sends the report under the machine's name. On Doable's answer: drops the tells that it took. When `withCheckNow`,
+  // runs the script checks that the answer names in `check_now` (a person's "Check again") at once and reports again. A
+  // report that fails is tried again at the next round, and service.log says why, at most once in 10 minutes.
   async report(services, state, withCheckNow) {
     this.lastReportAt = this.now();
     if (this.env.DOABLE_CODE_AGENT_NO_REPORT) return;
@@ -632,15 +628,6 @@ export class ServiceHelper {
     state.report_problem = null;
     writeServiceState(this.dir, state);
     const checkNow = new Set(answer.check_now);
-    for (const name of this.others) {
-      try {
-        for (const id of (await this.send(reportBody(services, { ...state, tells: [] }), name)).check_now) checkNow.add(id);
-      } catch (error) {
-        if (!(error instanceof ReportFailed)) throw error;
-        this.reportPending = true;
-        this.problemLine(`the service report to Doable under ${name} failed: ${error.message}. The helper sends it again at its next round, in 30 seconds (README, "Sessions").`);
-      }
-    }
     if (!withCheckNow) return;
     const asked = services.filter((service) => service.kind === "script" && checkNow.has(service.id));
     if (await this.runChecks(asked, state)) {
