@@ -92,6 +92,22 @@ fix comes as 0.8.1).
 - Two computers can both change the test app in a take-back window.
 - The 60 minutes and the dispatcher's times are choices, not measurements.
 
+## [0.7.1] - 2026-12-09
+
+A code agent session gets a short answer after each progress, question and result: Doable MCP leaves out the request's
+text, its accounts and its tests, which the session has from the wait. On 2026-12-06 to 12-08 each such answer to one
+machine was about 9,500 characters (a suite of 58 test accounts), about 5 times per request; it is about 850 now. The
+Doable MCP that gives this answer goes first: it gives it only to a session of 0.7.1 or later.
+
+### Changed
+
+- The plugin's version is 0.7.1, so that Doable MCP gives the short answer to its sessions. No script or skill text
+  changes: the page keeps a request's text when an answer has none, and reads no account and no test from an answer.
+
+### Known limits
+
+- A Codex session sends no plugin version, so it gets the longer answer, as before.
+
 ## [0.7.0] - 2026-12-08
 
 An Always on machine serves 2 requests at a time: it runs 2 serving sessions at the same time, each under a name of its

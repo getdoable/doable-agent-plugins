@@ -559,6 +559,14 @@ of 0.6.9 or later, and no 0.6.9 session may start before that Doable MCP, for th
 0.6.5. After a rollback of that Doable MCP and its roll forward, start again each 0.6.9 session
 that started during the rollback (for Always on, `stop` and `start`).
 
+Release 0.7.1 also needs, in step 1, the Doable MCP that gives the state answer of
+`update_code_agent_request`: the answer after progress, a question or a result leaves out the
+request's text, its accounts and its tests, which the session has from the wait, so that its context
+does not get them again at each call. Doable MCP gives it only to a session of 0.7.1 or later, and no
+0.7.1 session may start before that Doable MCP, for the same reason as 0.6.5. After a rollback of that
+Doable MCP and its roll forward, start again each 0.7.1 session that started during the rollback (for
+Always on, `stop` and `start`).
+
 Release 0.8.0 also needs, in step 1, the Doable server that takes the dispatcher's holds and keeps a
 request for a computer that went silent, and then the Doable MCP that gives the dispatcher's three
 routes (`/code-agent/wait`, `/code-agent/requests/<id>/hold` and `/code-agent/requests/<id>/failed`).
