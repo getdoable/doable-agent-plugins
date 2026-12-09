@@ -458,6 +458,34 @@ test("the page shows each request, newest first, with its asker, progress, quest
   assert.deepEqual(earlier, []);
 });
 
+test("a state answer (Doable MCP gives it to 0.7.1 and later) has no request, accounts or tests, and the request keeps its text, its names and the answer from the wait and the later answers", (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  // The answer of update_code_agent_request after progress, a question or a result: the request's state and names.
+  const state = (fields) => {
+    const { request, accounts, tests, ...kept } = task("CA-SSSSS1", fields);
+    return kept;
+  };
+  const log = new Log().init("s-1").wait(task("CA-SSSSS1"));
+  log.update({ request_id: "CA-SSSSS1", progress: "Reading the seed script" }, state());
+  log.update(
+    { request_id: "CA-SSSSS1", question: "Which tenant?", question_for: "asker", wait_seconds: 50 },
+    state({ question: "Which tenant?", answer: "acme-staging" }),
+  );
+  log.update({ request_id: "CA-SSSSS1", result: { outcome: "done", summary: "Answered." } }, state({ question: "Which tenant?", answer: "acme-staging", status: "done" }));
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+
+  const request = byId(routes(m).requests)["CA-SSSSS1"];
+
+  assert.equal(request.text, "The request CA-SSSSS1, in the asker's words.");
+  assert.deepEqual([request.suite, request.environment, request.chatUrl], ["Time off", "Staging", CHAT_URL]);
+  assert.equal(request.status, "done");
+  assert.deepEqual(
+    request.events.filter((event) => event.kind === "answer").map((event) => event.text),
+    ["acme-staging"],
+  );
+});
+
 test("/data.json gives one short line of each request, the request in progress with its newest steps, and no other steps, so its size does not grow with the steps", (t) => {
   const m = machine(t);
   turnOn(t, m);

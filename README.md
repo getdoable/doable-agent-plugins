@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.7.0` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.7.1` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.7.0`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.7.1`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -529,6 +529,14 @@ run, the code that the run's environment ran then. Doable MCP gives `run.facts` 
 of 0.6.9 or later, and no 0.6.9 session may start before that Doable MCP, for the same reason as
 0.6.5. After a rollback of that Doable MCP and its roll forward, start again each 0.6.9 session
 that started during the rollback (for Always on, `stop` and `start`).
+
+Release 0.7.1 also needs, in step 1, the Doable MCP that gives the state answer of
+`update_code_agent_request`: the answer after progress, a question or a result leaves out the
+request's text, its accounts and its tests, which the session has from the wait, so that its context
+does not get them again at each call. Doable MCP gives it only to a session of 0.7.1 or later, and no
+0.7.1 session may start before that Doable MCP, for the same reason as 0.6.5. After a rollback of that
+Doable MCP and its roll forward, start again each 0.7.1 session that started during the rollback (for
+Always on, `stop` and `start`).
 
 #### Effort
 
