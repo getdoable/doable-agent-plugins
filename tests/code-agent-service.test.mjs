@@ -760,11 +760,23 @@ test("setup and start say that the code agent is connected once the dispatcher's
 test("start counts only the wait of the dispatcher that it launched, and says how that first wait failed: Doable's status and code word, or no answer", async (t) => {
   const refused = await servedMachine(t, { wait: { status: 401, body: { detail: "doable_auth_error: The API key was revoked." } } });
   setup({ folder: refused.folder, machine: "mac-mini-1", promptFile: refused.prompt, page: false }, refused.env, () => {});
-  // The file of an earlier dispatcher, whose last wait Doable answered.
+  // The file of an earlier dispatcher, whose last wait Doable answered and which then waited for a person: counted, it
+  // would end start's wait at once.
   const earlier = { at: "2026-12-01T10:00:05.000Z", status: 200, code_word: null };
   writeFileSync(
     join(refused.dir, "dispatcher.json"),
-    JSON.stringify({ format: 1, plugin: RELEASE, pid: 1, started_at: "2026-12-01T10:00:00.000Z", state: "waits_for_request", state_since: earlier.at, state_detail: null, last_wait: earlier, requests: [], other_work: null }),
+    JSON.stringify({
+      format: 1,
+      plugin: RELEASE,
+      pid: 1,
+      started_at: "2026-12-01T10:00:00.000Z",
+      state: "waits_for_person",
+      state_since: earlier.at,
+      state_detail: "session-effort failed",
+      last_wait: earlier,
+      requests: [],
+      other_work: null,
+    }),
   );
   assert.deepEqual(refused.launched((print) => start("mac-mini-1", refused.launching, print)), [
     STARTED,

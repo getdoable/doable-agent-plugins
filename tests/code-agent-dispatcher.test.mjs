@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -360,6 +360,8 @@ test("a failed session-effort: no wait and no session for 30 minutes, then a new
   assert.equal(saved(m).state, "waits_for_person");
   assert.equal(saved(m).state_detail, "session-effort failed");
   assert.match(logLines(m.dir)[1], /^session-effort: the step failed \(`claude --help` .*\): no session starts, and the next try is in 30 minutes\.$/);
+  // No try before the 30 minutes: a try would fail again and write the line again.
+  assert.equal(logLines(m.dir).filter((line) => line.startsWith("session-effort: the step failed")).length, 1);
   writeClaude(m.claude);
   await d.to(30 * MINUTE);
   assert.equal(d.doable.waits().length, 1);
@@ -1081,10 +1083,17 @@ test("the dispatch command starts a real session through the real startSession; 
     return found && readFileSync(join(m.dir, "session.jsonl"), "utf8").includes('{"type":"tick"}') ? found : null;
   });
   t.after(() => {
-    try {
-      process.kill(entry.pid, "SIGKILL");
-    } catch {
-      // The session ended already.
+    // Each session of this test, found by its claude command (the machine's folder is gone by now): also a second one,
+    // which a take-over that failed would start.
+    const table = execFileSync("ps", ["-A", "-ww", "-o", "pid=", "-o", "command="], { encoding: "utf8" });
+    for (const line of table.split("\n")) {
+      const row = /^\s*(\d+)\s(.*)$/.exec(line);
+      if (row === null || !row[2].includes(m.claude)) continue;
+      try {
+        process.kill(Number(row[1]), "SIGKILL");
+      } catch {
+        // The session ended already.
+      }
     }
   });
   const wait = doable.calls[0];
