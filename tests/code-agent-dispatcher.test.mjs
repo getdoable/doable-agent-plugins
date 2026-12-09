@@ -456,11 +456,12 @@ test("a session that asked a question ends: the request waits for its answer wit
 
 test("a 409 while a session runs: the session stops, SIGTERM after 600 s, SIGKILL 30 s later, and the entry goes when it ends", async (t) => {
   const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
-  d.doable.answerHolds("CA-7K2M9Q", refused(409, "held_by_other: mac-studio holds it now"));
+  // Doable MCP's 409 as it gives qa-backend's refusal: the code word, then qa-backend's sentence with its full stop.
+  d.doable.answerHolds("CA-7K2M9Q", refused(409, "doable_error: CA-7K2M9Q is claimed by another machine."));
   // The hold after 240 s says 409.
   await d.to(245 * SECOND);
   assert.equal(entryOf(m, "CA-7K2M9Q").state, "stopping");
-  assert.equal(logLines(m.dir).at(-1), "CA-7K2M9Q: Doable says: held_by_other: mac-studio holds it now. Its session stops.");
+  assert.equal(logLines(m.dir).at(-1), "CA-7K2M9Q: Doable says: doable_error: CA-7K2M9Q is claimed by another machine. Its session stops.");
   await d.to(245 * SECOND + 595 * SECOND);
   assert.deepEqual(session.signals, []);
   await d.to(245 * SECOND + 600 * SECOND);

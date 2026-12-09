@@ -734,9 +734,11 @@ class Dispatcher {
   }
 
   // The request is not this machine's any more: its running session stops (it learns it at its next call to Doable, and
-  // gets 10 minutes), else the request leaves dispatcher.json.
+  // gets 10 minutes), else the request leaves dispatcher.json. A reason that ends with its own full stop (Doable's
+  // sentence, for example "CA-7K2M9Q is claimed by another machine.") gets no second one.
   async notHeld(entry, reason) {
-    this.line(`${entry.request_id}: ${reason}.${entry.handle !== null ? " Its session stops." : ""}`);
+    const sentence = reason.endsWith(".") ? reason : `${reason}.`;
+    this.line(`${entry.request_id}: ${sentence}${entry.handle !== null ? " Its session stops." : ""}`);
     if (entry.handle !== null) {
       entry.state = "stopping";
       entry.stoppingSince = this.now();
