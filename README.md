@@ -565,8 +565,7 @@ routes (`/code-agent/wait`, `/code-agent/requests/<id>/hold` and `/code-agent/re
 With an older Doable MCP or Doable server, each call of the dispatcher fails: its state is "Calls to
 Doable fail", or "Needs a person" for a refusal, and it takes no request. So after 0.8.0 is out,
 never roll the Doable server or the Doable MCP back below those builds: the plugin has no roll
-back, and a fix comes as a new release. Raise `CODE_AGENT_PLUGIN_VERSION_NEEDED` to 0.8.0 only
-after the Doable team's own machines served on 0.8.0 for a working day or more.
+back, and a fix comes as a new release.
 
 #### Effort
 
@@ -995,8 +994,8 @@ mail or a page with restricted access.
 of its release (see [Self-update](#self-update)): with older ones, the dispatcher's calls fail and
 the machine takes no request.
 
-- With self-update on, you do nothing: Doable asks for 0.8.0 when the Doable team raises the
-  version that it needs. The loop of the first session goes into the new start script after its
+- With self-update on, you do nothing: Doable asks for 0.8.0 when it starts to need that version.
+  The loop of the first session goes into the new start script after its
   session ends, and the new dispatcher starts. A loop of another session ends when its own session
   ends at Doable's ask. When another session updates first, the first session serves alone until
   its session ends. Until a 0.7.0 loop ends, the dispatcher counts its slot as busy.
@@ -1009,8 +1008,7 @@ the machine takes no request.
   tell a session to wait for requests, to serve until it is stopped, or to send a capability
   summary.
 - After the move, the names `<machine>.session-2` to `<machine>.session-4` of 0.7.0 call Doable no
-  more. In an organization with key services, the Doable team can get one alert that such a name
-  went silent.
+  more. In an organization with key services, one alert can say that such a name went silent.
 - A question that a 0.7.0 session under a `.session-` name asked before the update costs one loss
   of its request, and the request can wait up to 30 minutes after its answer.
 - A request that Doable keeps for a silent `.session-` name (see

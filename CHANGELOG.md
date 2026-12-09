@@ -13,12 +13,11 @@ All notable changes to Doable Agent Plugins are documented here.
 
 An Always on machine runs one dispatcher: a process of the plugin with no model that waits for Doable's requests under
 the machine's one name and starts one `claude -p` session for each request. A request is no longer lost, or done two
-times, because the computer sleeps, a session ends, or a second session of the same computer takes it. Release order:
-the Doable server that takes the dispatcher's holds and keeps a request for a silent computer, then the Doable MCP with
-the dispatcher's three routes, then this release in the marketplace, and only after the Doable team's own machines
-served on it for a working day or more, `CODE_AGENT_PLUGIN_VERSION_NEEDED` = 0.8.0 in the Doable server. With an older
-Doable MCP or Doable server, each call of the dispatcher fails and the machine takes no request; never roll them back
-below those builds while a 0.8.0 machine runs (this release has no roll back: a fix comes as 0.8.1).
+times, because the computer sleeps, a session ends, or a second session of the same computer takes it. It needs the
+Doable server that takes the dispatcher's holds and keeps a request for a silent computer, and the Doable MCP with the
+dispatcher's three routes. With an older Doable MCP or Doable server, each call of the dispatcher fails and the machine
+takes no request; never roll them back below those builds while a 0.8.0 machine runs (this release has no roll back: a
+fix comes as 0.8.1).
 
 ### Added
 
