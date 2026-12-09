@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.8.0` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.8.1` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.8.0`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.8.1`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -720,10 +720,11 @@ seconds. Its process, the helper, also sends the service report to Doable (see
 
 - a header: the machine (with "· Session K" when the machine has 2 or more slots), what the slot's
   session does now (Serving, Working on CA-…, Waiting for an answer, Cannot reach Doable, Starting,
-  Service work, Capability summary, Cannot start, Plan limit reached, Between sessions, Stopped or
-  Not running), the dispatcher's state and why (Waits for requests, All sessions busy, Paused after
-  a sleep, Paused after a failed start, Calls to Doable fail, Waits to update, Needs a person, or Not
-  running; only while the service is on, from `dispatcher.json`), when the page read the logs last,
+  Service work, Capability summary, Cannot start, Plan limit reached, Free (no session runs in the
+  slot now: the normal state of a slot with no work), Stopped or Not running), the dispatcher's
+  state and why (Waits for requests, All sessions busy, Paused after a sleep, Paused after a failed
+  start, Calls to Doable fail, Waits to update, Needs a person, or Not running; only while the
+  service is on, from `dispatcher.json`), when the page read the logs last,
   when the session started, its last activity, the
   effort at which the service started the newest session (from `service.log`; it is set in Doable's
   Settings > Code agent, and the page only shows it), whether

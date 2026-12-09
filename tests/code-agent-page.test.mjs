@@ -789,7 +789,7 @@ test("the page shows that no log and no request is there yet", (t) => {
 // The session's state in the header, Doable's ask, and the files that a result names
 // ---------------------------------------------------------------------------------------------------------------------
 
-test("the header's state says what the session does now: working on a request, waiting for an answer, serving, cannot reach Doable, starting, cannot start, at the plan limit, between sessions, stopped or not running", (t) => {
+test("the header's state says what the session does now: working on a request, waiting for an answer, serving, cannot reach Doable, starting, cannot start, at the plan limit, free, stopped or not running", (t) => {
   const stateOf = (text, { on = true, serviceLog = null, stopped = false } = {}) => {
     const m = machine(t);
     if (on) turnOn(t, m);
@@ -835,7 +835,7 @@ test("the header's state says what the session does now: working on a request, w
     stateOf(`${ended.text()}error: unknown option '--chrome'\n`, {
       serviceLog: ["2026-11-25T09:00:00Z the serving session starts", "2026-11-25T09:00:30Z the serving session ended with code 0"],
     }),
-    { state: "between sessions", requestId: null },
+    { state: "free", requestId: null },
   );
   // Each wait for a request fails: the session cannot reach Doable, also when no wait ever worked. One wait that works
   // makes it serve again.
@@ -1729,10 +1729,10 @@ test("a session that the dispatcher started for a request holds the request from
   assert.equal(current.work, "The dispatcher started it for CA-AAAAA1 (its first session).");
 
   // The session ends with no result, and the dispatcher that saw its end had started again while it ran: the slot is
-  // between sessions, not "cannot start", and the request's note says what the dispatcher does with it.
+  // free, not "cannot start", and the request's note says what the dispatcher does with it.
   appendFileSync(join(m.dir, "service.log"), "2026-11-25T09:20:00Z the serving session ended, exit code not known\n");
   ({ summary, requests, current } = routes(m));
-  assert.deepEqual(summary.serving, { state: "between sessions", requestId: null, lines: [] });
+  assert.deepEqual(summary.serving, { state: "free", requestId: null, lines: [] });
   assert.equal(current.ending, "The service saw it end, but not its exit code: the dispatcher had started again while the session ran.");
   assert.equal(current.endedHow, "ended, exit code not known");
   assert.deepEqual(
