@@ -9,6 +9,90 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.0] - 2026-12-09
+
+An Always on machine runs one dispatcher: a process of the plugin with no model that waits for Doable's requests under
+the machine's one name and starts one `claude -p` session for each request. A request is no longer lost, or done two
+times, because the computer sleeps, a session ends, or a second session of the same computer takes it. Release order:
+the Doable server that takes the dispatcher's holds and keeps a request for a silent computer, then the Doable MCP with
+the dispatcher's three routes, then this release in the marketplace, and only after the Doable team's own machines
+served on it for a working day or more, `CODE_AGENT_PLUGIN_VERSION_NEEDED` = 0.8.0 in the Doable server. With an older
+Doable MCP or Doable server, each call of the dispatcher fails and the machine takes no request; never roll them back
+below those builds while a 0.8.0 machine runs (this release has no roll back: a fix comes as 0.8.1).
+
+### Added
+
+- `scripts/code-agent-dispatcher.mjs` and the `dispatch` command, which the start script runs (and starts again 5
+  seconds after it ends, or 5 minutes after a run of less than a minute; exit code 3 after a self-update runs the new
+  start script). It calls Doable MCP's `/code-agent/wait`, `/code-agent/requests/<id>/hold` and
+  `/code-agent/requests/<id>/failed` with the machine's key, name, plugin version and effort, and gets only each
+  request's id, status, machine and cancel mark, never its text.
+- Up to `--sessions` slots (1 to 4, 2 by default) under one name. Each session gets a prompt that names its one piece of
+  work (a request and why it starts now, service work, or the capability summary), then the owner's standing message
+  (`prompt.md`), and runs without a tool to wait for requests.
+- The dispatcher holds each request in work every 4 minutes, and every 30 seconds a request whose question waits for
+  its answer; it starts a new session when the answer comes. A session that ends with no result gets a new session that
+  reads the request's notes file (`requests/<id>/notes.md`): 3 sessions at most, then the dispatcher ends the request as
+  failed with a fixed summary. A session with no output for 60 minutes is stopped.
+- After a late tick (the computer slept), the dispatcher holds each request at once, which takes it back at Doable, and
+  takes no new request for 45 seconds; the time asleep does not count toward its time limits.
+- After a failed start (a session that ran less than a minute and left its request in work), the dispatcher starts no
+  session and takes no new request for 5 minutes, or for 30 after a request failed so three times. Failed calls are tried again after 5, 10, 20, 40, then each 60
+  seconds; a 401, 403 or 422 makes the dispatcher wait for a person and try again after 30 minutes.
+- Doable's asks reach the dispatcher in a wait's answer: a newer release (no new request; the self-update runs when no
+  session runs), another effort (written to `config.json`; no session ends, the next sessions use it), and service work
+  (one service session in a free slot).
+- `dispatcher.json` (format 1, mode 600, no request text and no key) with the dispatcher's state, its last wait and the
+  requests that it holds; a `doable_dispatch` line in the slot's `session.jsonl` before each session; the line "the
+  serving session ended, exit code not known" for a session that ran while the dispatcher started again.
+- `setup` and `start` wait for the dispatcher's first wait and print whether the machine is connected, that it writes
+  its capability summary first (one slot), or why not; `status` prints the dispatcher's state, its last wait, each
+  slot's work and the requests that it holds with no session.
+- The page shows the dispatcher's state and why in its header, labels each slot "Session K", shows the work of a
+  session that the dispatcher started (and the states "Service work" and "Capability summary"), and says, for a request
+  that the dispatcher holds, what it does next. `/data.json` has a `dispatcher` key.
+- The `doable-code-agent` skill has the section "A session that the dispatcher started": no wait and no loop, read the
+  request by its id, keep the notes file, end the session after a question with no answer, and do the service work or
+  the capability summary that the first message names. A request that Doable put back in the queue is taken back with a
+  progress report.
+
+### Changed
+
+- The start script runs the page, the helper and the dispatcher; the session loops of 0.7.0 are gone. A 0.7.0 loop that
+  calls the new start script with `--session K` ends.
+- The names `<machine>.session-K` are gone: all slots serve under `<machine>`, and the helper reports only under it.
+  A machine name that ends with `.session-` and a number is still refused.
+- The README's "Always on", "Sessions", "Self-update", "Effort", "Services" and the page's part describe the dispatcher;
+  new parts "What a sleep does" and "Update from 0.7.0"; "By hand" says never to start a session by hand under the name
+  of a machine whose Always on service runs.
+
+### Known limits
+
+- No `claude --resume`: a new session of a request has the request and the notes file only, and each request has a
+  cold session start.
+- A silence of more than 60 minutes, with no other machine that may take the request connected, ends the request
+  expired, and the reason names the computer. A short wake starts the 60 minutes again, so a laptop that sleeps with
+  short wakes can keep a request until Doable's limit of 4 hours.
+- The dispatcher's holds hide a hung session for up to 60 minutes. A wake in the dark of more than 45 seconds can still
+  take a new request.
+- Each session start counts toward the 3, also after `stop` and `start`.
+- The wait for an update has no time limit of its own, and the machine reads as connected during it while new requests
+  wait. Doable's asks reach the dispatcher only while a slot is free.
+- The capability summary is written only at `setup` and `start`; when that session writes no usable file, Doable holds
+  no summary until the next dispatcher start, and after a restart of the Doable server a dispatcher whose slots are all
+  busy sends none until a slot is free.
+- The page and the helper start again only with the dispatcher.
+- On 0.7.0 machines (the Doable server's rules apply to them at once): a lease that ends in the first minutes of a sleep
+  counts a loss and keeps nothing, so another session of the computer can take the request in a wake (the first
+  session's late call still takes it back while the other sent nothing); a question that a `.session-K` session asked
+  before the update costs one loss and up to 30 minutes after its answer; a request kept for a `.session-K` name whose
+  loop no longer runs waits 60 minutes and ends expired while its computer is connected; and the 0.7.0 skill still
+  drops a `queued` request until the machine updates.
+- A machine whose Claude Code updated the plugin by itself keeps the 0.7.0 start script until a person runs `stop` and
+  `start`.
+- Two computers can both change the test app in a take-back window.
+- The 60 minutes and the dispatcher's times are choices, not measurements.
+
 ## [0.7.0] - 2026-12-08
 
 An Always on machine serves 2 requests at a time: it runs 2 serving sessions at the same time, each under a name of its
