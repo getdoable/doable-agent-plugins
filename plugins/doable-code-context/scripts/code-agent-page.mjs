@@ -1146,8 +1146,8 @@ function requestView(request, status, mask, steps, dispatched) {
 
 // What the session does now, for the page's header: "working" (on `requestId`), "waiting for an answer", "serving" (it
 // waits for Doable's requests), "cannot reach Doable" (its waits for a request fail), "starting", "cannot start" (with
-// the lines of its output that say why), "plan limit", "between sessions", "no log", or the service's "stopped" or
-// "not running".
+// the lines of its output that say why), "plan limit", "free" (no session runs in the slot now), "no log", or the
+// service's "stopped" or "not running".
 function servingState({ service, logFound, state, ended, entries, otherOutput, now }) {
   const none = (name, lines = []) => ({ state: name, requestId: null, lines });
   if (service !== "on") return none(service);
@@ -1184,7 +1184,8 @@ function servingState({ service, logFound, state, ended, entries, otherOutput, n
   if (newest.planLimit?.status === "rejected") return none("plan limit");
   // A session that the dispatcher started never waits for a request: its slot waits for the next session.
   if (!newest.waited && newest.dispatch === null) return none("cannot start", after());
-  return none("between sessions");
+  // Free also while the dispatcher holds a request whose session ended: that request's note says what comes next.
+  return none("free");
 }
 
 // A request, a session or a page that the page cannot give: its status (400 or 404) and the words that say why.
@@ -1938,7 +1939,7 @@ const SERVING = {
   "no log": ["No log yet", "muted", "The serving session has not written anything on this computer. When it runs, its steps show here."],
   "cannot start": ["Cannot start", "bad", "The session ended before it waited for a request, or wrote only errors."],
   "plan limit": ["Plan limit reached", "warn", "The session stopped at the plan limit."],
-  "between sessions": ["Between sessions", "muted", "No session runs here now. The dispatcher starts one when it has work for it: a request, the answer to a question, service work or the capability summary."],
+  free: ["Free", "muted", "No session runs in this slot now. The dispatcher starts one here when it has work: a request, the answer to a question, service work or the capability summary."],
   stopped: ["Stopped", "muted", "Someone ran stop. It serves no request until someone runs start."],
   "not running": ["Not running", "bad", "It is set up, but it does not run. Run start to turn it on."],
 };

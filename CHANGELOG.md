@@ -9,6 +9,19 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.1] - 2026-12-09
+
+The page calls a slot with no session "Free". In 0.8.0 such a slot showed "Between sessions", which read as a fault,
+while it is the normal state: the dispatcher waits for requests itself and starts a session only when it has work.
+
+### Changed
+
+- The page's slot state "Between sessions" is now "Free" (`free` in `/data.json`): no session runs in the slot now.
+  When the dispatcher holds a request whose session ended, that request's note (open its line) says what comes next.
+- No server change: 0.8.1 needs the same Doable server and Doable MCP as 0.8.0. A 0.8.0 machine gets it by an update
+  by hand (then `stop` and `start`), or by self-update when Doable asks for 0.8.1 or a later release. When Claude
+  Code's own auto-update installs 0.8.1, the page shows "Free" only after `stop` and `start`.
+
 ## [0.8.0] - 2026-12-09
 
 An Always on machine runs one dispatcher: a process of the plugin with no model that waits for Doable's requests under
