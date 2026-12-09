@@ -438,6 +438,10 @@ class Dispatcher {
         }
       } else if (["starting", "running", "stopping"].includes(entry.state)) {
         this.sessionEnded(entry, { failedStart: false });
+      } else if (entry.state === "waits_for_slot" && entry.starts >= MAX_STARTS) {
+        // Its last session ended, and the dispatcher before this one ended before Doable took the failed call (for
+        // example while calls to Doable failed): the next hold that says working ends it as failed, with no new start.
+        entry.ended = { failedStart: false };
       }
     }
     const other = saved?.other_work ?? null;

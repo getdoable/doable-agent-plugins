@@ -1674,11 +1674,8 @@ export async function page(options, env, print = console.log) {
     renameSync(next, pidFile);
   }
   // Made before the page listens: a helper that cannot start (for example with no .mcp.json) ends the process, and
-  // check-page says why. It reports the services under the name of each session of the machine (README, "Sessions").
-  const helper =
-    pidFile === undefined
-      ? null
-      : new ServiceHelper({ dir: serviceDir(env, machine), machine, others: sessionsSetting(machine, env).slice(1), env, mask: (text) => maskSecrets(text) });
+  // check-page says why. It reports the services under the machine's one name (README, "Sessions").
+  const helper = pidFile === undefined ? null : new ServiceHelper({ dir: serviceDir(env, machine), machine, env, mask: (text) => maskSecrets(text) });
   let server = null;
   if (port !== "off") {
     try {

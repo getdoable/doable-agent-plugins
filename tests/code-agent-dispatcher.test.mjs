@@ -40,6 +40,8 @@ const WHY_NEW = "The dispatcher took it now. No session worked on it before.";
 const WHY_ANSWERED = "An earlier session of this machine asked the asker a question and ended. The answer is there now.";
 const whyAgain = (start) =>
   `An earlier session of this machine worked on it and ended with no result. Read the notes file and the request: the request can hold the answer to a question that the earlier session asked. This is start ${start} of 3; after start 3 the dispatcher ends the request as failed.`;
+const failedSummaryOf = (starts) =>
+  `The code agent on mac-mini-1 started a session for this request ${starts} times. Each session ended with no result, so the code agent's service on mac-mini-1 ended the request. Some of the work can be done, also in the app's data. The sessions' output is on mac-mini-1, in the code agent's folder.`;
 // The tools that a session cannot load: ask_code_agent and the wait for a request, each under the plugin's server name
 // and under `doable`.
 const DISALLOWED = [
@@ -940,6 +942,55 @@ test("a dispatcher's start takes over the sessions that still run, by pid or by 
   assert.equal(logLines(m.dir).at(-3), "the serving session ended, exit code not known");
   assert.equal(d.sessions.started.length, 2);
   assert.equal(d.sessions.started[1].prompt, requestPrompt(m, "CA-AAAAA1", whyAgain(2)));
+  await d.stop();
+});
+
+test("a dispatcher's start ends as failed a request that waits for a slot after its third start, and starts no fourth session", async (t) => {
+  // The dispatcher before this one ended (a stop, a reboot) after the request's third session ended and before Doable
+  // took the failed call, for example while calls to Doable failed. A request whose third session ended before a start
+  // that is still in its first start is the contrast: it gets its second session.
+  const m = machine(t, { sessions: 2 });
+  const earlier = new Date(T0 - 10 * MINUTE).toISOString();
+  const entry = (request_id, starts) => ({
+    request_id,
+    state: "waits_for_slot",
+    session: null,
+    session_id: null,
+    pid: null,
+    starts,
+    why: "again",
+    claimed_at: earlier,
+    session_started_at: earlier,
+    last_hold_at: earlier,
+  });
+  writeFileSync(
+    join(m.dir, "dispatcher.json"),
+    JSON.stringify({
+      format: 1,
+      plugin: RELEASE,
+      pid: 1,
+      started_at: earlier,
+      state: "doable_calls_fail",
+      state_since: earlier,
+      state_detail: "no answer (ECONNREFUSED)",
+      last_wait: null,
+      requests: [entry("CA-AAAAA1", 3), entry("CA-BBBBB2", 1)],
+      other_work: null,
+    }),
+  );
+  mkdirSync(join(m.dir, "requests", "CA-AAAAA1"), { recursive: true });
+  const d = dispatcherOf(m);
+  await d.to(5 * SECOND);
+  assert.deepEqual(
+    d.doable.calls.filter((call) => call.route === "failed").map((call) => [call.id, call.summary]),
+    [["CA-AAAAA1", failedSummaryOf(3)]],
+  );
+  assert.deepEqual(
+    d.sessions.started.map((session) => session.prompt),
+    [requestPrompt(m, "CA-BBBBB2", whyAgain(2))],
+  );
+  assert.equal(entryOf(m, "CA-AAAAA1"), undefined);
+  assert.equal(existsSync(join(m.dir, "requests", "CA-AAAAA1")), false);
   await d.stop();
 });
 
