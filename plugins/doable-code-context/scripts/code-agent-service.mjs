@@ -1433,7 +1433,7 @@ function helperState(dir, machine, state) {
 }
 
 // Whether the process `pid` is the dispatcher of the machine whose folder is `dir`: a pid can be reused.
-function runsDispatcher(pid, dir) {
+export function runsDispatcher(pid, dir) {
   if (!Number.isInteger(pid)) return false;
   let command;
   try {
