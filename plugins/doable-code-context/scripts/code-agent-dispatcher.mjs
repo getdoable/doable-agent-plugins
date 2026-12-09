@@ -207,8 +207,13 @@ function parseJson(text) {
 // The real boundaries
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The real clock: the time, and the wait between two ticks.
-export const realClock = { now: () => Date.now(), sleep: (ms) => new Promise((done) => setTimeout(done, ms)) };
+// The real clock: the time, the time awake (a monotonic clock, which stops while macOS or Linux sleeps), and the wait
+// between two ticks.
+export const realClock = {
+  now: () => Date.now(),
+  awake: () => performance.now(),
+  sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+};
 
 // The real calls to Doable MCP for the machine of `dir`, with the organization API key of `env` (the start script reads
 // it from the env file). Each call returns { status, json, why }: the HTTP status and the answer's JSON (null when it is
@@ -347,6 +352,9 @@ class Dispatcher {
   async run() {
     this.startUp();
     for (;;) {
+      // A sleep shows two ways: the wait between two ticks ends late (also when the process was stopped), or the time
+      // grew more than the time awake (also when the computer slept while the tick waited for a call to Doable).
+      const asleepBefore = this.timeAsleep();
       await this.tick();
       if (this.exitCode !== null) break;
       const asleepAt = this.now();
@@ -355,11 +363,16 @@ class Dispatcher {
         this.exitCode = 0;
         break;
       }
-      const late = this.now() - asleepAt - TICK_MS;
+      const late = Math.max(this.now() - asleepAt - TICK_MS, this.timeAsleep() - asleepBefore);
       if (late > LATE_TICK_MS) this.woke(late);
     }
     this.writeFile();
     return this.exitCode;
+  }
+
+  // The time minus the time awake: it grows only while the computer sleeps.
+  timeAsleep() {
+    return this.now() - this.clock.awake();
   }
 
   // Waits one tick, or until the stop signal; returns whether the signal came.
@@ -1200,14 +1213,17 @@ class Dispatcher {
   // ---- Sleep ----
 
   // A tick came late: the computer slept. Each request is held at once (which takes it back at Doable), no new wait
-  // opens for 45 seconds, and the time limits of the sessions count time awake only.
+  // opens for 45 seconds, and the time limits of the sessions and the 5 minutes of 404s start again from the wake.
   woke(lateMs) {
     const now = this.now();
     this.line(`the computer slept (the dispatcher's tick came ${Math.round(lateMs / 1000)} seconds late): the dispatcher holds each request now, and waits 45 seconds before it waits for requests.`);
     this.sleepPauseUntil = now + AWAKE_BEFORE_WAIT_MS;
     const sessions = [...this.entries.values()].filter((entry) => entry.handle !== null);
     if (this.other !== null) sessions.push(this.other);
-    for (const entry of this.entries.values()) entry.nextHoldAt = now;
+    for (const entry of this.entries.values()) {
+      entry.nextHoldAt = now;
+      if (entry.notFoundSince !== null) entry.notFoundSince = now;
+    }
     for (const session of sessions) {
       session.lastOutputAt = now;
       session.limitFrom = now;

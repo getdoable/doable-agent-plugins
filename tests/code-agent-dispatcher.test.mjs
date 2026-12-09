@@ -153,24 +153,34 @@ function fakeDoable(clock) {
   };
 }
 
-// A fake clock: the dispatcher's wait between two ticks ends only when the test moves the time.
+// A fake clock: the dispatcher's wait between two ticks ends only when the test moves the time. The time awake is the
+// time less the time that the computer slept.
 function fakeClock() {
   let now = T0;
+  let asleep = 0;
   let sleeper = null;
   return {
     now: () => now,
+    awake: () => now - asleep,
     sleep: (ms) =>
       new Promise((done) => {
         sleeper = { at: now + ms, done };
       }),
     sleeping: () => sleeper !== null,
     nextTickAt: () => sleeper.at,
-    // Ends the wait for the next tick, `lateMs` after its time (a computer that slept).
-    wake(lateMs = 0) {
+    // Ends the wait for the next tick, `lateMs` after its time: the computer slept, or with `stopped` the process was
+    // stopped while the computer stayed awake.
+    wake(lateMs = 0, { stopped = false } = {}) {
       const { at, done } = sleeper;
       sleeper = null;
       now = at + lateMs;
+      if (!stopped) asleep += lateMs;
       done();
+    },
+    // The computer sleeps `ms` now, for example while a call to Doable waits for its answer.
+    sleepNow(ms) {
+      now += ms;
+      asleep += ms;
     },
   };
 }
@@ -233,9 +243,9 @@ function dispatcherOf(m, { update = null } = {}) {
         await settle();
       }
     },
-    async late(lateMs) {
+    async late(lateMs, options = {}) {
       await settle();
-      clock.wake(lateMs);
+      clock.wake(lateMs, options);
       await settle();
     },
     async stop() {
@@ -627,10 +637,10 @@ test("a 401, 403 or 422 waits for a person for 30 minutes with no call; a 422 to
 
 test("a tick that comes more than 30 s late: each request is held at once, and no wait opens for 45 s", async (t) => {
   const { m, d } = await withFirstSession(t, "CA-7K2M9Q");
-  // The open wait gives nothing while the computer sleeps.
+  // The open wait gives nothing while the process is stopped. Its time awake grows too, so only the late tick shows it.
   assert.equal(d.doable.waits().length, 2);
   d.doable.give(waitAnswer());
-  await d.late(31 * SECOND);
+  await d.late(31 * SECOND, { stopped: true });
   const wokeAt = d.clock.now();
   assert.equal(wokeAt, T0 + 41 * SECOND);
   assert.deepEqual(
@@ -655,6 +665,46 @@ test("a tick that comes 61 minutes late stops no session: the no-output clock co
   assert.deepEqual(session.signals, []);
   await d.to(wokeAt - T0 + 60 * MINUTE);
   assert.deepEqual(session.signals, ["SIGTERM"]);
+  await d.stop();
+});
+
+test("a sleep while a hold waits for Doable's answer is seen at the next tick: no session is stopped, and each request is held at once", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q");
+  // The hold 240 s after the first one is in flight when the computer sleeps for 61 minutes. The tick after it comes on
+  // time, so only the time awake shows the sleep.
+  let slept = false;
+  d.doable.answerHolds("CA-7K2M9Q", () => {
+    if (!slept) {
+      slept = true;
+      d.clock.sleepNow(61 * MINUTE);
+    }
+    return working("CA-7K2M9Q");
+  });
+  await d.to(245 * SECOND + 61 * MINUTE + 5 * SECOND);
+  const wokeAt = T0 + 245 * SECOND + 61 * MINUTE + 5 * SECOND;
+  assert.equal(logLines(m.dir).at(-1), "the computer slept (the dispatcher's tick came 3660 seconds late): the dispatcher holds each request now, and waits 45 seconds before it waits for requests.");
+  await d.to(wokeAt - T0 + 5 * SECOND);
+  assert.deepEqual(session.signals, []);
+  assert.equal(saved(m).state, "paused_after_sleep");
+  assert.equal(d.doable.holdsOf("CA-7K2M9Q").filter((call) => call.at === wokeAt).length, 1);
+  await d.stop();
+});
+
+test("the 5 minutes of 404s start again after a sleep", async (t) => {
+  const { m, d } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
+  d.doable.answerHolds("CA-7K2M9Q", stateOf("CA-7K2M9Q", "needs_answer"));
+  await d.to(5 * MINUTE);
+  d.sessions.started[0].end(0);
+  await d.to(5 * MINUTE + 5 * SECOND);
+  d.doable.answerHolds("CA-7K2M9Q", refused(404, "not_found: no request CA-7K2M9Q"));
+  // The first 404 comes at 5:35; the computer sleeps 10 minutes after the 404 at 6:35.
+  await d.to(6 * MINUTE + 35 * SECOND);
+  await d.late(10 * MINUTE);
+  const wokeAt = d.clock.now();
+  await d.to(wokeAt - T0 + 5 * MINUTE - 20 * SECOND);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_answer");
+  await d.to(wokeAt - T0 + 5 * MINUTE + 20 * SECOND);
+  assert.equal(saved(m).requests.length, 0);
   await d.stop();
 });
 

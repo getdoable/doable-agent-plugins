@@ -681,7 +681,8 @@ still put it to sleep. A sleep does not lose a request, and no request is done t
   10-minute lease of a request in work ends and nothing of this computer called Doable in the last minute, Doable
   counts no loss: it puts the request back in the queue and keeps it for this computer. The request's card in the
   chat names the computer that it waits for. Another code agent machine of the organization can take it.
-- When the computer wakes, the dispatcher finds that its tick came late. It holds each of its requests at once, and
+- When the computer wakes, the dispatcher finds that its tick came late, or that the time grew more than its time
+  awake (a sleep while it waited for an answer from Doable). It holds each of its requests at once, and
   the sessions go on where they stopped. A hold takes the request back when the request still waits in the queue, or
   when this machine sent the last progress report or question on it: another machine's session then learns at its
   next call that it no longer has the request. Else Doable refuses the hold, because another machine works on the
