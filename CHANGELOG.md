@@ -9,6 +9,37 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.2] - 2026-12-10
+
+Two faults of 0.8.0 and 0.8.1 kept an Always on machine from taking requests. A session that started just after the
+computer woke from a sleep, or while Doable MCP answered slowly, could start before the plugin's Doable MCP server was
+connected. The dispatcher took that for a Doable MCP server of your settings in the plugin server's place: it wrote
+"the session in slot N has no update_code_agent_request of the plugin's Doable MCP server" to `service.log` and took
+no new request for 30 minutes, and Doable showed the machine as not connected, while the session loaded the tools a
+few seconds later and served its request. And on a machine that plugin 0.6.4 or older set up, whose `config.json` has
+no `effort`, the dispatcher ended at each start with only "Cannot read properties of null (reading 'value')" in
+`service.log`, and the start script started it again 5 minutes later, again and again.
+
+### Fixed
+
+- The dispatcher reads the state of the plugin's Doable MCP server in each session's init line. It waits for a person
+  only when the line does not list that server (another Doable MCP server of your settings took its place) or lists it
+  with no `update_code_agent_request`, and the line in `service.log` now says how the init line lists the server. A
+  server that still connects (`pending`) changes nothing. For a server that could not connect (`failed`), one line in
+  `service.log` says so, and the dispatcher handles the session's end as the end of any other session (for a request:
+  a new session, at most 3 for each request).
+- Setup and `start` say nothing of a first session whose server still connects, and say when it could not connect.
+- The dispatcher starts with a `config.json` that has no `effort`: its sessions run at `xhigh`, as with 0.7.0, until
+  Doable asks for another effort. An `effort` that a person added to `config.json` by hand can stay.
+
+### Changed
+
+- No server change: 0.8.2 needs the same Doable server and Doable MCP as 0.8.0. A machine gets it by an update by hand
+  (then `stop` and `start`), or by self-update when Doable asks for 0.8.2 or a later release. A dispatcher that ends at
+  each start never gets Doable's ask, so it cannot update itself: on such a machine, add `"effort": "xhigh"` to
+  `config.json` (the dispatcher then starts and self-update works), or update the plugin by hand and run `stop` and
+  `start`.
+
 ## [0.8.1] - 2026-12-09
 
 The page calls a slot with no session "Free". In 0.8.0 such a slot showed "Between sessions", which read as a fault,

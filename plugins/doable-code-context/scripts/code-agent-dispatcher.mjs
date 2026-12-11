@@ -42,6 +42,7 @@ import {
   MACHINE_OWN_EFFORT,
   NEW_START_SCRIPT,
   NO_EFFORT_OPTION,
+  PLUGIN_SERVER,
   PLUGIN_TOOLS,
   PS_FULL_WIDTH,
   SESSION_DISALLOWED_TOOLS,
@@ -50,6 +51,7 @@ import {
   machineConfig,
   outputAfter,
   ownVersion,
+  pluginServerState,
   selfUpdate,
   selfUpdateOf,
   sessionDir,
@@ -85,8 +87,9 @@ const KILL_AFTER_MS = 30 * 1000;
 const SUMMARY_LIMIT_MS = 600 * 1000;
 // After a failed call to Doable, the next try comes after 5, 10, 20, 40, then 60 seconds each.
 const RETRY_MS = [5, 10, 20, 40, 60].map((seconds) => seconds * 1000);
-// A state that a person must change (a refused key, an update that did not happen, a session without the plugin's
-// tools), and an ask that this release cannot follow: the next try comes after 30 minutes.
+// A state that a person must change (a refused key, an update that did not happen, a session whose init line shows that
+// it cannot get the plugin's update_code_agent_request: readInit), and an ask that this release cannot follow: the next
+// try comes after 30 minutes.
 const PERSON_WAIT_MS = 1800 * 1000;
 // A tick that comes more than 30 seconds late means that the computer slept: no new wait opens for 45 seconds, so that a
 // short dark wake takes no new request.
@@ -606,7 +609,7 @@ class Dispatcher {
 
   lookAtSession(session, name) {
     const log = join(this.slotDir(session.session), "session.jsonl");
-    if (!session.initSeen) this.readInit(session, log);
+    if (!session.initSeen) this.readInit(session, log, name);
     const size = sizeOf(log);
     if (size !== session.lastOutputSize) {
       session.lastOutputSize = size;
@@ -619,21 +622,29 @@ class Dispatcher {
     }
   }
 
-  // Reads the session's init line, once it is there: a session without the plugin's own update_code_agent_request
-  // cannot serve a request (for example when another Doable MCP server of the person's settings took the plugin
-  // server's place), so the dispatcher takes no new request and a person must act.
-  readInit(session, log) {
+  // Reads the session's init line, once it is there, for the state of the plugin's Doable MCP server
+  // (pluginServerState). A session without the plugin's own update_code_agent_request cannot serve a request. Only a
+  // state that a person must change makes the dispatcher take no new request: the init line does not list the server
+  // (another Doable MCP server of the person's settings took its place), or lists it with no such tool. A server that
+  // still connects ("pending", as after a wake from a sleep) changes nothing: the session loads the tool a few seconds
+  // later. A server that could not connect ("failed") gets one line: the session cannot call Doable, and its end goes
+  // the way of each session's end (for a request: a new session, and a failed start when it ran less than a minute).
+  readInit(session, log, name) {
     const output = outputAfter(log, session.outputFrom).slice(0, INIT_READ_BYTES);
     for (const line of output.split("\n")) {
       if (!line.startsWith("{")) continue;
       const event = parseJson(line);
       if (event?.type !== "system" || event.subtype !== "init") continue;
       session.initSeen = true;
-      const tools = Array.isArray(event.tools) ? event.tools : [];
-      if (!tools.includes(PLUGIN_UPDATE_TOOL)) {
+      const state = pluginServerState(event);
+      if (state === "failed") {
+        this.line(`${name} in slot ${session.session} could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.`);
+      } else if (state === "not_usable") {
+        const status = Array.isArray(event.mcp_servers) ? event.mcp_servers.find((server) => server?.name === PLUGIN_SERVER)?.status : undefined;
+        const listed = status === undefined ? "its init line does not list that server" : `its init line lists that server as ${JSON.stringify(String(status).slice(0, 40))}`;
         this.personWait(
           `the session in slot ${session.session} has no ${PLUGIN_UPDATE_TOOL}`,
-          `the session in slot ${session.session} has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal"), then run stop and start. The next try is in 30 minutes.`,
+          `the session in slot ${session.session} has no update_code_agent_request of the plugin's Doable MCP server (${listed}), so it cannot serve a request: the dispatcher takes no new request. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal"), then run stop and start. The next try is in 30 minutes.`,
         );
       }
       return;
@@ -1154,10 +1165,11 @@ class Dispatcher {
   }
 
   // The session's effort (session-effort, once for each effort of config.json), or null when session-effort failed:
-  // then no session starts and no wait opens for 30 minutes.
+  // then no session starts and no wait opens for 30 minutes. A config.json with no effort (an older release's) has the
+  // effort undefined, which is also what an empty cache would compare as: the cache counts only once it is there.
   effortNow() {
     const configured = machineConfig(this.dir).effort;
-    if (this.effortCache?.configured === configured) return this.effortCache.value;
+    if (this.effortCache !== null && this.effortCache.configured === configured) return this.effortCache.value;
     let value;
     try {
       value = sessionEffort({ dir: this.dir }, this.env, (words) => this.rawLine(words), (text) => maskSecrets(text));

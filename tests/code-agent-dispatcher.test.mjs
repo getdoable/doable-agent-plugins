@@ -1064,17 +1064,105 @@ test("a session with no output for 60 minutes is stopped and handled as ended; o
   await d.stop();
 });
 
-test("a session with no plugin update_code_agent_request: the dispatcher takes no new request and waits for a person", async (t) => {
-  const { m, d } = await withFirstSession(t, "CA-7K2M9Q");
+// A session's init line as Claude Code 2.1.345 writes it (`claude -p --output-format stream-json --verbose`), with only
+// the parts that the dispatcher reads: its tools, and its MCP servers with their states. The plugin's server has the
+// name `plugin:doable-code-context:doable`, also from a development folder (--plugin-dir).
+const PLUGIN_SERVER = "plugin:doable-code-context:doable";
+const PLUGIN = "mcp__plugin_doable-code-context_doable__";
+const initLine = ({ servers, tools }) => `${JSON.stringify({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools, mcp_servers: servers })}\n`;
+
+for (const { what, servers, tools, listed } of [
+  {
+    what: "another Doable MCP server of the person's settings took the plugin server's place",
+    servers: [{ name: "doable", status: "connected", source: "user" }],
+    tools: ["Bash", "mcp__doable__update_code_agent_request"],
+    listed: "its init line does not list that server",
+  },
+  {
+    what: "the plugin's server is connected with no update_code_agent_request",
+    servers: [{ name: PLUGIN_SERVER, status: "connected", source: "plugin" }],
+    tools: ["Bash", `${PLUGIN}read_code_agent_mail`],
+    listed: 'its init line lists that server as "connected"',
+  },
+]) {
+  test(`a session with no plugin update_code_agent_request (${what}): the dispatcher takes no new request and waits for a person`, async (t) => {
+    const { m, d } = await withFirstSession(t, "CA-7K2M9Q");
+    d.doable.give(waitAnswer());
+    appendFileSync(join(m.dir, "session.jsonl"), initLine({ servers, tools }));
+    await d.to(10 * SECOND);
+    assert.equal(saved(m).state, "waits_for_person");
+    assert.equal(saved(m).state_detail, `the session in slot 1 has no ${PLUGIN}update_code_agent_request`);
+    assert.equal(
+      logLines(m.dir).at(-1),
+      `the session in slot 1 has no update_code_agent_request of the plugin's Doable MCP server (${listed}), so it cannot serve a request: the dispatcher takes no new request. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal"), then run stop and start. The next try is in 30 minutes.`,
+    );
+    // No new wait after the answer of the second one.
+    assert.equal(d.doable.waits().length, 2);
+    await d.to(20 * MINUTE);
+    assert.equal(d.doable.waits().length, 2);
+    await d.stop();
+  });
+}
+
+test("a session whose plugin server still connects at its start (pending, as just after a wake from a sleep): no person wait, no line, and the dispatcher goes on waiting for requests", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q");
   d.doable.give(waitAnswer());
-  appendFileSync(join(m.dir, "session.jsonl"), `${JSON.stringify({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools: ["Bash", "mcp__doable__update_code_agent_request"] })}\n`);
+  const lines = logLines(m.dir).length;
+  appendFileSync(join(m.dir, "session.jsonl"), initLine({ servers: [{ name: PLUGIN_SERVER, status: "pending", source: "plugin" }], tools: ["Bash", "Read"] }));
   await d.to(10 * SECOND);
-  assert.equal(saved(m).state, "waits_for_person");
-  assert.match(logLines(m.dir).at(-1), /^the session in slot 1 has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request\./);
-  const waits = d.doable.waits().length;
-  await d.to(20 * MINUTE);
-  assert.equal(d.doable.waits().length, waits);
+  assert.equal(saved(m).state, "waits_for_requests");
+  assert.equal(logLines(m.dir).length, lines);
+  // A third wait opened after the answer of the second one, and the next answer opens a fourth.
+  assert.equal(d.doable.waits().length, 3);
+  d.doable.give(waitAnswer());
+  await d.to(15 * SECOND);
+  assert.equal(d.doable.waits().length, 4);
+  assert.deepEqual(session.signals, []);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "running");
   await d.stop();
+});
+
+test("a session whose plugin server could not connect at its start (failed): one line, no person wait, and its end goes the way of each session's end", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q");
+  d.doable.give(waitAnswer());
+  appendFileSync(join(m.dir, "session.jsonl"), initLine({ servers: [{ name: PLUGIN_SERVER, status: "failed", source: "plugin" }], tools: ["Bash", "Read"] }));
+  await d.to(10 * SECOND);
+  assert.equal(saved(m).state, "waits_for_requests");
+  assert.equal(
+    logLines(m.dir).at(-1),
+    "the session of CA-7K2M9Q in slot 1 could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.",
+  );
+  assert.equal(d.doable.waits().length, 3);
+  // The session finds no update_code_agent_request and ends in less than a minute: a failed start, then a new session.
+  await d.to(15 * SECOND);
+  session.end(0);
+  await d.to(20 * SECOND);
+  assert.equal(saved(m).state, "paused_after_failed_start");
+  await d.to(20 * SECOND + 300 * SECOND);
+  assert.equal(d.sessions.started.length, 2);
+  assert.deepEqual(
+    (({ why, start }) => ({ why, start }))(markers(m.dir).at(-1)),
+    { why: "again", start: 2 },
+  );
+  assert.equal(logLines(m.dir).filter((line) => line.includes("could not connect to the plugin's Doable MCP server")).length, 1);
+  assert.ok(!logLines(m.dir).some((line) => line.includes("has no update_code_agent_request")));
+  await d.stop();
+});
+
+test("a dispatcher whose config.json an older release wrote (no effort, sessions, page or pagePort) starts and opens its wait at the effort xhigh, with two slots", async (t) => {
+  const m = machine(t);
+  const { effort: _effort, sessions: _sessions, page: _page, pagePort: _pagePort, ...older } = m.config;
+  writeFileSync(join(m.dir, "config.json"), `${JSON.stringify(older, null, 2)}\n`);
+  const d = dispatcherOf(m);
+  d.doable.give(requestGiven("CA-7K2M9Q"));
+  await d.to(5 * SECOND);
+  assert.deepEqual(d.doable.waits()[0], { route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh" });
+  const [session] = d.sessions.started;
+  assert.deepEqual(session.args, sessionLine(["--effort", "xhigh"], sessionIdOf(session)));
+  assert.equal(logLines(m.dir).at(-1), "the session runs at the effort xhigh");
+  // The second slot is free: a second wait opens.
+  assert.equal(d.doable.waits().length, 2);
+  assert.equal(await d.stop(), 0);
 });
 
 test("dispatcher.json is readable only by its owner and holds no request text and no key", async (t) => {

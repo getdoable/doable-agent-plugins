@@ -821,6 +821,25 @@ test("setup says when the first session runs in another permission mode than the
   ]);
 });
 
+test("start says nothing of a first session whose plugin server still connects at its start, and says when that server could not connect", async (t) => {
+  // The init line of a session whose plugin server is not connected yet: none of its tools are there.
+  const initWith = (status) =>
+    jsonLine({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools: ["Bash"], mcp_servers: [{ name: "plugin:doable-code-context:doable", status, source: "plugin" }] });
+  const pending = await servedMachine(t, { output: initWith("pending") });
+  setup({ folder: pending.folder, machine: "mac-mini-1", promptFile: pending.prompt, page: false }, pending.env, () => {});
+  assert.deepEqual(pending.launched((print) => start("mac-mini-1", pending.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
+
+  const failed = await servedMachine(t, { output: initWith("failed") });
+  setup({ folder: failed.folder, machine: "mac-mini-1", promptFile: failed.prompt, page: false }, failed.env, () => {});
+  assert.deepEqual(failed.launched((print) => start("mac-mini-1", failed.launching, print)), [
+    STARTED,
+    CHROME_NOTE,
+    CONNECTED,
+    `Its first session could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session. If ${join(failed.dir, "service.log")} says this of the next sessions too, check that this machine reaches Doable MCP.`,
+    SESSIONS_LINE,
+  ]);
+});
+
 test("the output that setup and start read after the launch is all of it when the dispatcher moved a large earlier output away", () => {
   const dir = mkdtempSync(join(tmpdir(), "code-agent-output-"));
   const log = join(dir, "session.jsonl");
