@@ -124,9 +124,13 @@ export { ANY_DOABLE_KEY };
 const MACHINE_NAME = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/;
 // An organization API key: the code agent tools refuse a personal key and a login token.
 const ORGANIZATION_KEY = /^sk-doable-(?!personal-)[A-Za-z0-9_-]{16,}$/;
-// The prefix of the tool names of the plugin's Doable MCP server: the server that sends the key and the machine name of
-// this setup (the env file) to Doable.
-export const PLUGIN_TOOLS = "mcp__plugin_doable-code-context_doable__";
+// The plugin's Doable MCP server: the server that sends the key and the machine name of this setup (the env file) to
+// Doable. In a session, Claude Code gives it the name `plugin:<plugin>:<key>` (in the `mcp_servers` of the session's
+// init line), with its key in the plugin's .mcp.json (`doable`). A development folder (--plugin-dir) gives the same name:
+// its plugin.json has the same plugin name. The prefix of the server's tool names is that name with each ":" as "_".
+const PLUGIN_NAME = "doable-code-context";
+export const PLUGIN_SERVER = `plugin:${PLUGIN_NAME}:doable`;
+export const PLUGIN_TOOLS = `mcp__${PLUGIN_SERVER.replaceAll(":", "_")}__`;
 // The tool that a session cannot load (README, "With nobody at the terminal"): the tool with which a person's Claude
 // Code asks a machine. With it, the session could send a request to itself. It has one name for each server that gives
 // it: the plugin's server, and a user-scoped or project-scoped server named `doable` (Doable MCP's README and the
@@ -158,7 +162,6 @@ export const LOG_MAX_BYTES = 20 * 1024 * 1024;
 // `claude plugin list --json` names.
 const SCRIPT = fileURLToPath(import.meta.url);
 const PLUGIN_ROOT = resolve(dirname(SCRIPT), "..");
-const PLUGIN_NAME = "doable-code-context";
 // The time limits of the commands of the self-update: a command that hangs (for example a git fetch with no answer)
 // must not keep the machine from its next request.
 const UPDATE_LIMIT_S = 300;
@@ -981,9 +984,27 @@ function effortIn(words) {
   return CODE_AGENT_EFFORTS.includes(effort) ? { restart: effort, unknownEffort: null } : { restart: null, unknownEffort: effort };
 }
 
+// What a session's `system` `init` line (its `tools` and `mcp_servers`) says of the plugin's Doable MCP server, for the
+// dispatcher and for setup and start:
+// - "ready": the session has the plugin's update_code_agent_request.
+// - "pending": the server still connects. Claude Code waits for a server only for a short time before the session
+//   starts, so a session that starts while Doable MCP answers slowly (for example just after a wake from a sleep) starts
+//   with no tool of it, and loads its tools when it connects.
+// - "failed": the server could not connect. The session cannot call Doable, and ends with no result.
+// - "not_usable": the init line does not list the server (another Doable MCP server of the person's settings that has
+//   the plugin server's address took its place), or lists it in another state (connected, needs-auth) with no
+//   update_code_agent_request. A person must act.
+export function pluginServerState(init) {
+  if (Array.isArray(init.tools) && init.tools.includes(PLUGIN_UPDATE_TOOL)) return "ready";
+  const server = Array.isArray(init.mcp_servers) ? init.mcp_servers.find((one) => one?.name === PLUGIN_SERVER) : undefined;
+  if (server?.status === "pending" || server?.status === "failed") return server.status;
+  return "not_usable";
+}
+
 // What the first session after a launch wrote, in slot 1's session.jsonl after the launch (`output`): whether it
-// started (the dispatcher's marker line before it), and the permission mode and the tools of its `system` `init` line
-// (`init`, null until it is there). The first session after a launch is in slot 1, the lowest free slot.
+// started (the dispatcher's marker line before it), and the permission mode, the tools and the MCP servers of its
+// `system` `init` line (`init`, null until it is there). The first session after a launch is in slot 1, the lowest free
+// slot.
 function firstSession(output) {
   let started = false;
   for (const line of output.split("\n")) {
@@ -1001,7 +1022,14 @@ function firstSession(output) {
       if (started) break;
       started = true;
     } else if (started && event.type === "system" && event.subtype === "init") {
-      return { started, init: { permissionMode: event.permissionMode ?? null, tools: Array.isArray(event.tools) ? event.tools : [] } };
+      return {
+        started,
+        init: {
+          permissionMode: event.permissionMode ?? null,
+          tools: Array.isArray(event.tools) ? event.tools : [],
+          mcp_servers: Array.isArray(event.mcp_servers) ? event.mcp_servers : [],
+        },
+      };
     }
   }
   return { started, init: null };
@@ -1202,10 +1230,19 @@ function printStart(seen, dir, print, selfUpdate) {
   const sessionWords = firstSessionWords(seen, dir);
   if (sessionWords !== null) print(sessionWords);
   if (seen.init === null) return;
-  const { permissionMode, tools } = seen.init;
-  if (!tools.includes(PLUGIN_UPDATE_TOOL)) {
+  const { permissionMode } = seen.init;
+  // A server that still connects at the session's start says nothing: the session loads its tools when it connects.
+  const server = pluginServerState(seen.init);
+  if (server === "not_usable") {
+    const listed = seen.init.mcp_servers.find((one) => one?.name === PLUGIN_SERVER);
     print(
-      `Its first session has no update_code_agent_request of the plugin's Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server's address. Remove that server (README, "With nobody at the terminal"), then run stop and start.`,
+      listed === undefined
+        ? `Its first session has no update_code_agent_request of the plugin's Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server's address. Remove that server (README, "With nobody at the terminal"), then run stop and start.`
+        : `Its first session has no update_code_agent_request of the plugin's Doable MCP server, which its init line lists as ${JSON.stringify(String(listed.status).slice(0, 40))}, so a session cannot serve a request, and the dispatcher takes no new request. Check the key in the machine's env file and the plugin's release, then run stop and start.`,
+    );
+  } else if (server === "failed") {
+    print(
+      `Its first session could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session. If ${join(dir, "service.log")} says this of the next sessions too, check that this machine reaches Doable MCP.`,
     );
   }
   if (permissionMode !== null && permissionMode !== "bypassPermissions") {

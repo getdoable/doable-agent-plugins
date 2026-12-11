@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.8.1` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.8.2` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.8.1`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.8.2`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -390,7 +390,8 @@ machine is connected: whether the dispatcher's first wait for a request returned
 and was not Doable's ask for a newer release. It always tells you which Chrome you chose in Claude
 Code, or that you chose none. It also tells you when the first session runs in another permission
 mode than the bypass mode, and when it has no `update_code_agent_request` of the plugin's Doable
-MCP server, because another Doable MCP server of your settings took its place.
+MCP server, because another Doable MCP server of your settings took its place, or because it could
+not connect to that server at its start.
 
 Manage an Always on agent with the same script, from the plugin's folder that
 `claude plugin list --json` names (`installPath`):
@@ -467,6 +468,16 @@ failed start: it starts no session and takes no new request for 5 minutes, or fo
 it ended a request after three such starts. The `service.log` of each slot holds the exit code of
 each session ("the serving session ended with code N", or "the serving session ended, exit code not
 known" for a session that ran while the dispatcher started again), and the page shows it.
+
+The dispatcher reads the init line of each session (its `system` `init` event) for the plugin's
+Doable MCP server. When that line shows that another Doable MCP server of your settings took the
+plugin server's place (see [With nobody at the terminal](#with-nobody-at-the-terminal)), or that the
+server is there with no `update_code_agent_request`, the dispatcher takes no new request, says why
+in `service.log`, and tries again after 30 minutes. A session that starts while the server still connects (for example
+just after a wake from a sleep, or while Doable MCP answers slowly) loads the server's tools when it
+connects: the dispatcher does nothing. When the session could not connect to the server at its
+start, `service.log` says so, and the dispatcher handles the session's end as the end of any other
+session.
 
 #### Self-update
 
@@ -688,8 +699,9 @@ still put it to sleep. A sleep does not lose a request, and no request is done t
   10-minute lease of a request in work ends and nothing of this computer called Doable in the last minute, Doable
   counts no loss: it puts the request back in the queue and keeps it for this computer. The request's card in the
   chat names the computer that it waits for. Another code agent machine of the organization can take it.
-- When the computer wakes, the dispatcher finds that its tick came late, or that the time grew more than its time
-  awake (a sleep while it waited for an answer from Doable). It holds each of its requests at once, and
+- When the computer wakes, the dispatcher finds that its tick came late, or on Linux also that the time grew more
+  than its time awake (a sleep while it waited for an answer from Doable; on a Mac, Node's clock of the time awake goes
+  on during a sleep). It holds each of its requests at once, and
   the sessions go on where they stopped. A hold takes the request back when the request still waits in the queue, or
   when this machine sent the last progress report or question on it: another machine's session then learns at its
   next call that it no longer has the request. Else Doable refuses the hold, because another machine works on the
@@ -1244,7 +1256,11 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   dispatcher asks Doable again every 30 minutes. Doable's asks (a newer release, another effort,
   service work) reach the dispatcher only with a wait for a request, so only while a slot is free.
 - Dispatcher: after a wake from a sleep, the dispatcher takes no new request for 45 seconds, but a
-  wake in the dark of more than 45 seconds can still take one. Each session start counts toward
+  wake in the dark of more than 45 seconds can still take one. In those 45 seconds Doable shows the
+  machine as not connected when no request of it is in work: it connects again by itself, with no
+  restart. A session whose plugin Doable MCP server stays "pending" or "failed" (for example behind
+  a proxy that blocks only Claude Code's connection) gets no 30-minute pause: each request uses its
+  3 sessions and ends failed, while Doable shows the machine as connected. Each session start counts toward
   the 3 sessions of a request, also a start after `stop` and `start`. The capability summary is
   written only at the setup and at `start`: when that session writes no usable file, Doable holds no
   summary until the dispatcher's next start, and after a restart of the Doable server, a dispatcher

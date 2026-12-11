@@ -83,7 +83,7 @@ const MESSAGE_CHARS = 500;
 const REASON_CHARS = 1000;
 // What /data.json gives of each request: the start of its text, and a question that waits for its answer whole. Doable
 // takes a question of at most 2,000 characters (Doable MCP's `question`): before 0.6.7 the page cut it at 1,000, so a
-// longer question showed cut also after "Show more" (a HireEZ request of 2026-12-03 waited on a question of 1,323).
+// longer question showed cut also after "Show more" (a customer's request of 2026-12-03 waited on a question of 1,323).
 const ROW_TEXT_CHARS = 300;
 const QUESTION_CHARS = 2000;
 // The newest steps of the request in progress that /data.json gives.
@@ -2546,7 +2546,9 @@ function renderAttention(data) {
     if (session.permissionMode && session.permissionMode !== "bypassPermissions") {
       items.push(add(needItem("attention:mode", "bad", "The session does not run in the bypass mode"), el("p", null, modeWords(session.permissionMode))));
     }
-    if (!session.doableServers.some((server) => server.status === "connected")) {
+    // A server that still connected at the session's start ("pending", as just after a wake) gives its tools a few
+    // seconds later: only a session with no Doable server that connected or still connected needs a person.
+    if (!session.doableServers.some((server) => server.status === "connected" || server.status === "pending")) {
       items.push(add(needItem("attention:doable", "bad", "Doable MCP was not connected at the session's start"), el("p", null, doableWords(session.doableServers))));
     }
   }

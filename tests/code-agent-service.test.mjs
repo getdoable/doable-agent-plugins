@@ -821,6 +821,37 @@ test("setup says when the first session runs in another permission mode than the
   ]);
 });
 
+test("start says nothing of a first session whose plugin server still connects at its start, and says when that server could not connect", async (t) => {
+  // The init line of a session whose plugin server is not connected yet: none of its tools are there.
+  const initWith = (status) =>
+    jsonLine({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools: ["Bash"], mcp_servers: [{ name: "plugin:doable-code-context:doable", status, source: "plugin" }] });
+  const pending = await servedMachine(t, { output: initWith("pending") });
+  setup({ folder: pending.folder, machine: "mac-mini-1", promptFile: pending.prompt, page: false }, pending.env, () => {});
+  assert.deepEqual(pending.launched((print) => start("mac-mini-1", pending.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
+
+  const failed = await servedMachine(t, { output: initWith("failed") });
+  setup({ folder: failed.folder, machine: "mac-mini-1", promptFile: failed.prompt, page: false }, failed.env, () => {});
+  assert.deepEqual(failed.launched((print) => start("mac-mini-1", failed.launching, print)), [
+    STARTED,
+    CHROME_NOTE,
+    CONNECTED,
+    `Its first session could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session. If ${join(failed.dir, "service.log")} says this of the next sessions too, check that this machine reaches Doable MCP.`,
+    SESSIONS_LINE,
+  ]);
+
+  // The init line lists the plugin's server, but with no tool (here: it needs another sign-in): no other server took
+  // its place, so the advice is about the key and the release, not about another server.
+  const noTool = await servedMachine(t, { output: initWith("needs-auth") });
+  setup({ folder: noTool.folder, machine: "mac-mini-1", promptFile: noTool.prompt, page: false }, noTool.env, () => {});
+  assert.deepEqual(noTool.launched((print) => start("mac-mini-1", noTool.launching, print)), [
+    STARTED,
+    CHROME_NOTE,
+    CONNECTED,
+    `Its first session has no update_code_agent_request of the plugin's Doable MCP server, which its init line lists as "needs-auth", so a session cannot serve a request, and the dispatcher takes no new request. Check the key in the machine's env file and the plugin's release, then run stop and start.`,
+    SESSIONS_LINE,
+  ]);
+});
+
 test("the output that setup and start read after the launch is all of it when the dispatcher moved a large earlier output away", () => {
   const dir = mkdtempSync(join(tmpdir(), "code-agent-output-"));
   const log = join(dir, "session.jsonl");
