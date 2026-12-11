@@ -210,8 +210,9 @@ function parseJson(text) {
 // The real boundaries
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The real clock: the time, the time awake (a monotonic clock, which stops while macOS or Linux sleeps), and the wait
-// between two ticks.
+// The real clock: the time, the time awake, and the wait between two ticks. The time awake is a monotonic clock. It
+// stops while Linux sleeps. On macOS it goes on during a sleep (Node's libuv reads mach_continuous_time), so there the
+// time asleep stays 0 and only a late tick shows a sleep.
 export const realClock = {
   now: () => Date.now(),
   awake: () => performance.now(),
@@ -356,7 +357,8 @@ class Dispatcher {
     this.startUp();
     for (;;) {
       // A sleep shows two ways: the wait between two ticks ends late (also when the process was stopped), or the time
-      // grew more than the time awake (also when the computer slept while the tick waited for a call to Doable).
+      // grew more than the time awake (also when the computer slept while the tick waited for a call to Doable; on
+      // Linux only, see realClock).
       const asleepBefore = this.timeAsleep();
       await this.tick();
       if (this.exitCode !== null) break;
@@ -641,10 +643,15 @@ class Dispatcher {
         this.line(`${name} in slot ${session.session} could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.`);
       } else if (state === "not_usable") {
         const status = Array.isArray(event.mcp_servers) ? event.mcp_servers.find((server) => server?.name === PLUGIN_SERVER)?.status : undefined;
-        const listed = status === undefined ? "its init line does not list that server" : `its init line lists that server as ${JSON.stringify(String(status).slice(0, 40))}`;
+        // Not listed: another server took the plugin server's place. Listed with no tool (for example needs-auth): the
+        // key or the plugin's release is wrong.
+        const why =
+          status === undefined
+            ? `its init line does not list that server. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal")`
+            : `its init line lists that server as ${JSON.stringify(String(status).slice(0, 40))}. Check the key in the machine's env file and the plugin's release`;
         this.personWait(
           `the session in slot ${session.session} has no ${PLUGIN_UPDATE_TOOL}`,
-          `the session in slot ${session.session} has no update_code_agent_request of the plugin's Doable MCP server (${listed}), so it cannot serve a request: the dispatcher takes no new request. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal"), then run stop and start. The next try is in 30 minutes.`,
+          `the session in slot ${session.session} has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
         );
       }
       return;

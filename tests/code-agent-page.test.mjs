@@ -1532,7 +1532,7 @@ test("a refusal while the request's question waits for its answer, or of a field
 });
 
 test("a question that waits for its answer reaches the page whole, also at 2,000 characters, the most that Doable takes", (t) => {
-  // Before 0.6.7 /data.json cut it at 1,000 characters, so a longer question showed cut also after "Show more" (a HireEZ
+  // Before 0.6.7 /data.json cut it at 1,000 characters, so a longer question showed cut also after "Show more" (a customer's
   // request of 2026-12-03 waited on a question of 1,323 characters).
   const m = machine(t);
   turnOn(t, m);

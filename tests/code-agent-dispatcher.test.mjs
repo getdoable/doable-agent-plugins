@@ -1071,18 +1071,18 @@ const PLUGIN_SERVER = "plugin:doable-code-context:doable";
 const PLUGIN = "mcp__plugin_doable-code-context_doable__";
 const initLine = ({ servers, tools }) => `${JSON.stringify({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools, mcp_servers: servers })}\n`;
 
-for (const { what, servers, tools, listed } of [
+for (const { what, servers, tools, why } of [
   {
     what: "another Doable MCP server of the person's settings took the plugin server's place",
     servers: [{ name: "doable", status: "connected", source: "user" }],
     tools: ["Bash", "mcp__doable__update_code_agent_request"],
-    listed: "its init line does not list that server",
+    why: 'its init line does not list that server. Remove a Doable MCP server of your Claude Code settings that has the plugin server\'s address (README, "With nobody at the terminal")',
   },
   {
     what: "the plugin's server is connected with no update_code_agent_request",
     servers: [{ name: PLUGIN_SERVER, status: "connected", source: "plugin" }],
     tools: ["Bash", `${PLUGIN}read_code_agent_mail`],
-    listed: 'its init line lists that server as "connected"',
+    why: 'its init line lists that server as "connected". Check the key in the machine\'s env file and the plugin\'s release',
   },
 ]) {
   test(`a session with no plugin update_code_agent_request (${what}): the dispatcher takes no new request and waits for a person`, async (t) => {
@@ -1094,7 +1094,7 @@ for (const { what, servers, tools, listed } of [
     assert.equal(saved(m).state_detail, `the session in slot 1 has no ${PLUGIN}update_code_agent_request`);
     assert.equal(
       logLines(m.dir).at(-1),
-      `the session in slot 1 has no update_code_agent_request of the plugin's Doable MCP server (${listed}), so it cannot serve a request: the dispatcher takes no new request. Remove a Doable MCP server of your Claude Code settings that has the plugin server's address (README, "With nobody at the terminal"), then run stop and start. The next try is in 30 minutes.`,
+      `the session in slot 1 has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
     );
     // No new wait after the answer of the second one.
     assert.equal(d.doable.waits().length, 2);

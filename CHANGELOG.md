@@ -9,7 +9,7 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
-## [0.8.2] - 2026-12-10
+## [0.8.2] - 2026-12-11
 
 Two faults of 0.8.0 and 0.8.1 kept an Always on machine from taking requests. A session that started just after the
 computer woke from a sleep, or while Doable MCP answered slowly, could start before the plugin's Doable MCP server was
@@ -24,11 +24,13 @@ no `effort`, the dispatcher ended at each start with only "Cannot read propertie
 
 - The dispatcher reads the state of the plugin's Doable MCP server in each session's init line. It waits for a person
   only when the line does not list that server (another Doable MCP server of your settings took its place) or lists it
-  with no `update_code_agent_request`, and the line in `service.log` now says how the init line lists the server. A
-  server that still connects (`pending`) changes nothing. For a server that could not connect (`failed`), one line in
+  with no `update_code_agent_request`. Its line in `service.log` now gives the right advice for each: remove the other
+  server, or check the key and the plugin's release. A server that still connects (`pending`) changes nothing. For a server that could not connect (`failed`), one line in
   `service.log` says so, and the dispatcher handles the session's end as the end of any other session (for a request:
   a new session, at most 3 for each request).
 - Setup and `start` say nothing of a first session whose server still connects, and say when it could not connect.
+- The code agent's page does not show "Doable MCP was not connected at the session's start" for a session whose
+  server still connected at its start.
 - The dispatcher starts with a `config.json` that has no `effort`: its sessions run at `xhigh`, as with 0.7.0, until
   Doable asks for another effort. An `effort` that a person added to `config.json` by hand can stay.
 

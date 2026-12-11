@@ -1234,8 +1234,11 @@ function printStart(seen, dir, print, selfUpdate) {
   // A server that still connects at the session's start says nothing: the session loads its tools when it connects.
   const server = pluginServerState(seen.init);
   if (server === "not_usable") {
+    const listed = seen.init.mcp_servers.find((one) => one?.name === PLUGIN_SERVER);
     print(
-      `Its first session has no update_code_agent_request of the plugin's Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server's address. Remove that server (README, "With nobody at the terminal"), then run stop and start.`,
+      listed === undefined
+        ? `Its first session has no update_code_agent_request of the plugin's Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server's address. Remove that server (README, "With nobody at the terminal"), then run stop and start.`
+        : `Its first session has no update_code_agent_request of the plugin's Doable MCP server, which its init line lists as ${JSON.stringify(String(listed.status).slice(0, 40))}, so a session cannot serve a request, and the dispatcher takes no new request. Check the key in the machine's env file and the plugin's release, then run stop and start.`,
     );
   } else if (server === "failed") {
     print(
