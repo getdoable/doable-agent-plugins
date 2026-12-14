@@ -23,7 +23,10 @@ sends no report: Settings > Code agent shows them.
 - `service result --id ID --failed --request CA-XXXXXX [--note TEXT]`: the id of the request that the failed service
   blocked. The command refuses `--request` with `--ok`, and a value that is not a request's id (`CA-` and six
   characters of Crockford's base32). `service-results/<id>.json` gets `request` (the id, or null); a file of 0.8.3 or
-  older reads as null.
+  older reads as null. Such a result also gets a file of its own, `service-blocked/<id>-<request>-<ms>.json`
+  (`{id, at, request}`), which the helper turns into a blocked tell and removes: the result file keeps only a
+  service's newest result, and two sessions of the machine can write results of one service within one round of the
+  helper.
 - The helper adds a `blocked` tell for each failed result with a request, also when the service was failed already.
   In the report it is `{id, event: "blocked", at, request}`; every other tell stays `{id, event, at}`. Doable names it
   in `told` as any tell (`<id>:blocked:<at>`). The helper keeps the blocked tells in a list of their own in
@@ -44,8 +47,9 @@ sends no report: Settings > Code agent shows them.
   service blocks; Settings > Code agent shows the rest. TESTING: scenario 77 expects no alert for a failed key service
   or a machine with no report, and scenario 85 checks the post of a blocked chat.
 - No Doable MCP change: it forwards the report and Doable's answer as they are. With a Doable server that does not
-  take blocked tells, 0.8.4 works as 0.8.3. A machine gets 0.8.4 by an update by hand (then `stop` and `start`), or
-  by self-update when Doable asks for 0.8.4 or a later release.
+  take blocked tells, 0.8.4 works as 0.8.3. A machine gets 0.8.4 by an update by hand or by Claude Code's
+  auto-update of the marketplace (then `stop` and `start`), or by self-update when Doable asks for 0.8.4 or a later
+  release.
 
 ### Known limits
 

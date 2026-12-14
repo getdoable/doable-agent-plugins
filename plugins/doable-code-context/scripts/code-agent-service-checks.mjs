@@ -17,7 +17,12 @@
 //   blocked tells (`takes_blocked`); and the helper's last report.
 // - service-results/<id>.json, written only by `service result` (the serving session), by a rename: {"ok", "note",
 //   "at", "request"}. `request` is the id of the request that a failed service blocked, else null (a file of 0.8.3 or
-//   older has no `request`: it reads as null). The helper applies each new one.
+//   older has no `request`: it reads as null). It holds only the service's newest result, and the helper applies each
+//   new one.
+// - service-blocked/<id>-<request>-<ms>.json, written only by `service result --failed --request`, by a rename, after
+//   the result file: {"id", "at", "request"}, one file for each such result. The helper turns each one into a blocked
+//   tell and removes it. A file of its own for each one: two sessions of the machine can write results of the same
+//   service within one round of the helper, and the result file keeps only the newer one.
 // - checks.log, the helper's own log of its script checks: the end of each check's output, masked. Each start of the
 //   helper empties it, and nothing sends it.
 //
@@ -44,7 +49,7 @@
 // This module imports no other script of the plugin: code-agent-service.mjs and code-agent-page.mjs import it.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +77,7 @@ const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
 const SERVICES_FILE = "services.json";
 const STATE_FILE = "service-state.json";
 const RESULTS_DIR = "service-results";
+const BLOCKED_DIR = "service-blocked";
 const CHECKS_LOG = "checks.log";
 const SERVICE_LOG = "service.log";
 
@@ -273,7 +279,8 @@ function writeServiceState(dir, state) {
 
 // `service result`: the session's result of a check of the service `id` (its agent check, or a failure that it met in
 // real work), as { ok, note, request }. `request` is the id of the request that a failed service blocked (only with a
-// failed result), else null. The helper applies it at its next round.
+// failed result), else null; such a result also gets its own file in service-blocked/. The helper applies both at its
+// next round.
 export function saveResult(dir, { id, ok, note, request = null }, now = Date.now()) {
   const service = recorded(dir, id);
   if (service.kind === "none") fail(`${id} is of the kind none: this machine cannot reach it, and it has no result.`);
@@ -287,7 +294,38 @@ export function saveResult(dir, { id, ok, note, request = null }, now = Date.now
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const result = { ok, note: text, at: iso(now), request };
   writeJson(join(folder, `${id}.json`), result);
+  // After the result file: a round of the helper that finds the blocked file finds its result too, so the report that
+  // holds the blocked tell shows the service failed (or a newer result).
+  if (request !== null) {
+    const blocked = join(dir, BLOCKED_DIR);
+    mkdirSync(blocked, { recursive: true, mode: 0o700 });
+    writeJson(join(blocked, `${id}-${request}-${now}.json`), { id, at: result.at, request });
+  }
   return result;
+}
+
+// The blocked files that `service result --failed --request` wrote and the helper has not taken yet, oldest first, as
+// { file, id, at, request }.
+function readBlocked(dir) {
+  const folder = join(dir, BLOCKED_DIR);
+  if (!existsSync(folder)) return [];
+  // Only the finished files: a draft of writeJson ends in `.next`.
+  const names = readdirSync(folder).filter((name) => name.endsWith(".json"));
+  const found = names.map((name) => {
+    const file = join(folder, name);
+    const blocked = JSON.parse(readFileSync(file, "utf8"));
+    if (
+      typeof blocked?.id !== "string" ||
+      !SERVICE_ID.test(blocked.id) ||
+      !ISO_TIME.test(blocked.at ?? "") ||
+      typeof blocked.request !== "string" ||
+      !REQUEST_ID.test(blocked.request)
+    ) {
+      fail(`${file} is not a blocked request that the service command wrote: remove it.`);
+    }
+    return { file, id: blocked.id, at: blocked.at, request: blocked.request };
+  });
+  return found.sort((one, other) => Date.parse(one.at) - Date.parse(other.at) || one.file.localeCompare(other.file));
 }
 
 // The newest result that `service result` wrote for the service `id`, or null. A result of 0.8.3 or older has no
@@ -382,8 +420,7 @@ function record(state, id, { ok, note, at, atOnce }) {
 
 // Applies each result of the session that is newer than the last one applied, and not older than the service's first
 // save with its kind (a result of an earlier record with another kind, or of a record that the session removed, does
-// not count). A failed result that names the request that it blocked also adds a blocked tell, also when the service
-// was failed already: each one is a request that waits for the service. Returns whether the state changed.
+// not count). Returns whether the state changed.
 function applyResults(dir, state, services) {
   let changed = false;
   for (const service of services) {
@@ -394,7 +431,26 @@ function applyResults(dir, state, services) {
     if (entry.result_at !== null && Date.parse(result.at) <= Date.parse(entry.result_at)) continue;
     entry.result_at = result.at;
     record(state, service.id, { ok: result.ok, note: result.note, at: result.at, atOnce: true });
-    if (result.request !== null) state.blocked_tells.push({ id: service.id, event: "blocked", at: result.at, request: result.request });
+    changed = true;
+  }
+  return changed;
+}
+
+// A blocked tell for each blocked file (readBlocked), also when the service was failed already: each one is a request
+// that waits for the service. A file of a service that is not recorded, or older than the service's first save with
+// its kind, gives none, as its result counts for nothing. (A service of the kind none has no newer file: `service
+// result` refuses it, and its save as none is its kind's first.) The round removes the files after it saved the state;
+// a tell that the state holds already (the helper ended before it removed its file) is not added again. Returns whether
+// the state changed.
+function addBlocked(state, services, blocked) {
+  let changed = false;
+  const byId = new Map(services.map((service) => [service.id, service]));
+  for (const { id, at, request } of blocked) {
+    const service = byId.get(id);
+    if (service === undefined || Date.parse(at) < Date.parse(service.saved_at)) continue;
+    const tell = { id, event: "blocked", at, request };
+    if (state.blocked_tells.some((one) => tellKey(one) === tellKey(tell))) continue;
+    state.blocked_tells.push(tell);
     changed = true;
   }
   return changed;
@@ -627,13 +683,19 @@ export class ServiceHelper {
   async round() {
     const services = readServices(this.dir);
     const state = readServiceState(this.dir);
+    // The blocked files before the results: `service result` writes a blocked file after its result file, so each
+    // blocked file read here has its result (or a newer one) applied in this round.
+    const blocked = readBlocked(this.dir);
     const now = this.now();
     let changed = follow(state, services, now);
     changed = applyResults(this.dir, state, services) || changed;
+    changed = addBlocked(state, services, blocked) || changed;
     changed = (await this.runChecks(services.filter((service) => service.kind === "script" && isDue(state.services[service.id], now)), state)) || changed;
     changed = remind(state, this.now()) || changed;
     changed = dropLateBlocked(state, this.now()) || changed;
     if (changed) writeServiceState(this.dir, state);
+    // Only after the state holds their tells: a round that fails before this point leaves the files for the next one.
+    for (const { file } of blocked) rmSync(file);
     if (changed || this.reportPending || this.lastReportAt === null || this.now() - this.lastReportAt >= REPORT_EVERY_MS) {
       await this.report(services, state, true);
     }
