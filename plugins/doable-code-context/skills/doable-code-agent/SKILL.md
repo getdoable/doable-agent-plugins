@@ -833,8 +833,9 @@ A service is a system that you reach for the work of requests: for example a cod
 issue tracker, an internal site, a VPN or a connector. You keep a record of this machine's
 services, so that a person sees when one stops working. The Always on service runs a helper next to
 this session: it checks the services that you recorded and sends their states to Doable. Doable's
-feature admins can name some services as key services: Doable asks you about those (see "The
-loop"), and tells the Doable team when one fails.
+feature admins can name some services as key services: Doable asks you to check those of the kind
+`agent` every 6 hours (see "The loop"), and tells the Doable team when a chat's request finds one
+down.
 
 Record and read the services with the shell command
 `node <plugin-directory>/scripts/code-agent-service.mjs service <action> ...` (the plugin directory
@@ -859,14 +860,19 @@ no code agent is set up on this machine, a person started this session by hand: 
    token or host name in them. The command and the look words stay on this machine, and they may
    name a host.
 2. When a request finds a recorded service down (for example a sign-in page, the VPN down, or a
-   connector's sign-in error), run `service result --id <id> --failed --note "<one line>"` at once.
-   Then do the other parts of the request, and name the part that you could not do in the result.
-   Never repair the service yourself: do not sign in with a password, do not start or change a VPN,
-   and do not change a sign-in. A person unblocks it, and the Doable team is told.
+   connector's sign-in error), run
+   `service result --id <id> --failed --request <the request id> --note "<one line>"` at once.
+   The request id tells Doable which chat needs the service, so that Doable can tell the Doable
+   team when it is a key service. Then do the other parts of the request, and name the part that
+   you could not do in the result. Never repair the service yourself: do not sign in with a
+   password, do not start or change a VPN, and do not change a sign-in. A person unblocks it.
+
+   When a request uses a recorded service that `service list` shows as failed, and the service
+   works, run `service result --id <id> --ok`, so that Settings > Code agent stops showing it down.
 3. When a wait's answer has `service_work` (see "The loop"), and your session is the first one
    (`DOABLE_CODE_AGENT_SESSION` is 1 or not set), or when the dispatcher's first message names a
    service work file that holds it (see "A session that the dispatcher started"), do its work, then
-   call the wait again:
+   call the wait again. This work serves no request: give its results no `--request`.
    - For each entry of `set_up` (an `id`, and a `name` and a `description` that a person wrote):
      find which service of this machine it is, or a new one. Record it with `service save` under
      the given `id`; if you recorded the same system under another id, remove that entry with

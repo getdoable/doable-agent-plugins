@@ -9,6 +9,51 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.4] - 2026-12-14
+
+The Doable team hears about a key service only when a chat needs it and cannot get it. When a request finds a
+recorded service down, the session now gives the request's id with the failed result, and the helper tells Doable
+which request the service blocked. Doable tells the Doable team when that request is a chat's and the service is a key
+service. With the Doable server of the same change, Doable asks for the agent check of a key service every 6 hours (it
+was 4), and no longer tells the Doable team when a key service fails, stays failed or works again, or when a machine
+sends no report: Settings > Code agent shows them.
+
+### Added
+
+- `service result --id ID --failed --request CA-XXXXXX [--note TEXT]`: the id of the request that the failed service
+  blocked. The command refuses `--request` with `--ok`, and a value that is not a request's id (`CA-` and six
+  characters of Crockford's base32). `service-results/<id>.json` gets `request` (the id, or null); a file of 0.8.3 or
+  older reads as null.
+- The helper adds a `blocked` tell for each failed result with a request, also when the service was failed already.
+  In the report it is `{id, event: "blocked", at, request}`; every other tell stays `{id, event, at}`. Doable names it
+  in `told` as any tell (`<id>:blocked:<at>`). The helper keeps the blocked tells in a list of their own in
+  `service-state.json` (`blocked_tells`), which a helper of 0.8.3 or older keeps and never sends, and drops one that
+  Doable has not taken 1 hour after its time: a later post comes too late to help the chat.
+- The order guard: the helper sends blocked tells only while Doable's last answer said `takes_blocked: true` (kept in
+  `service-state.json`; an answer with no such key counts as false). A report that Doable refuses with 422 makes it
+  false. So a Doable that does not know a blocked tell (older, or rolled back) refuses at most one report, and the
+  helper's next report goes without it.
+
+### Changed
+
+- The `doable-code-agent` skill's "Services": a request that finds a recorded service down writes
+  `service result --failed --request <the request id>`; a request that uses a service that `service list` shows as
+  failed, and finds it working, writes `service result --ok`, so that Settings > Code agent stops showing it down; the
+  checks that Doable asks for give no `--request`. Doable asks for the agent checks of key services every 6 hours.
+- README and PRIVACY: the report can hold a request's id; Doable tells the Doable team only of a chat that a key
+  service blocks; Settings > Code agent shows the rest. TESTING: scenario 77 expects no alert for a failed key service
+  or a machine with no report, and scenario 85 checks the post of a blocked chat.
+- No Doable MCP change: it forwards the report and Doable's answer as they are. With a Doable server that does not
+  take blocked tells, 0.8.4 works as 0.8.3. A machine gets 0.8.4 by an update by hand (then `stop` and `start`), or
+  by self-update when Doable asks for 0.8.4 or a later release.
+
+### Known limits
+
+- Only the skill's rules make the session give the request's id: without it, the Doable team is not told that the
+  chat is blocked.
+- A blocked tell that Doable does not take within 1 hour (the helper does not run, the reports fail, or the Doable
+  server does not take blocked tells yet) is dropped, and the Doable team is not told about that chat.
+
 ## [0.8.3] - 2026-12-14
 
 - The code agent skill says how to read only the next email at the same address: pass the first read's
