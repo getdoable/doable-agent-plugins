@@ -64,7 +64,8 @@ async function roundAt(m, helper, ms) {
 }
 
 // A fake Doable MCP: its /code-agent/services keeps each request (its method, path, headers and body) and answers with
-// `answer(body, n)` (n from 1 for the first request): { status, json }, by default 200 with no tell taken.
+// `answer(body, n)` (n from 1 for the first request): { status, json }, by default 200 with no tell taken. An answer of
+// null closes the connection with no answer: a network error for the helper.
 async function fakeDoable(t, answer = () => ({ status: 200, json: { told: [], check_now: [] } })) {
   const requests = [];
   const server = createServer((request, response) => {
@@ -75,7 +76,12 @@ async function fakeDoable(t, answer = () => ({ status: 200, json: { told: [], ch
     });
     request.on("end", () => {
       requests.push({ method: request.method, path: request.url, headers: request.headers, text, body: JSON.parse(text) });
-      const { status, json } = answer(JSON.parse(text), requests.length);
+      const reply = answer(JSON.parse(text), requests.length);
+      if (reply === null) {
+        request.socket.destroy();
+        return;
+      }
+      const { status, json } = reply;
       response.writeHead(status, { "Content-Type": "application/json" });
       response.end(JSON.stringify(json));
     });
@@ -615,6 +621,29 @@ test("a blocked tell that Doable has not taken 1 hour after its time is dropped;
   assert.deepEqual([state.blocked_tells, state.tells.length], [[], 1]);
 });
 
+test("while Doable takes blocked tells, one that its answers leave out of told goes in each report until 1 hour after its time, then is dropped; a younger one stays", async (t) => {
+  // Doable takes each tell but the blocked ones: its post to the Doable team did not go, or it still loads its chats.
+  // The helper sends such a tell again only for 1 hour: a later post comes too late to help the chat.
+  const doable = await fakeDoable(t, (body) => ({
+    status: 200,
+    json: { told: body.tell.filter((tell) => tell.event !== "blocked").map((tell) => `${tell.id}:${tell.event}:${tell.at}`), check_now: [], takes_blocked: true },
+  }));
+  const m = machine(t, doable.url);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  const helper = helperOf(m);
+  const sentBlocked = (request) => request.body.tell.filter((tell) => tell.event === "blocked").map((tell) => tell.request);
+  await roundAt(m, helper, 0);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0 + 10 * 1000);
+  await roundAt(m, helper, 30 * 1000);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-3HXW8P" }, T0 + 30 * MINUTE);
+  await roundAt(m, helper, 30 * MINUTE + 30 * 1000);
+  await roundAt(m, helper, HOUR);
+  // The first tell's hour ends at HOUR + 10 s: the round drops it, and its report goes at once for that change.
+  const state = await roundAt(m, helper, HOUR + 10 * 1000);
+  assert.deepEqual(doable.requests.map(sentBlocked), [[], ["CA-7K2M9Q"], ["CA-7K2M9Q", "CA-3HXW8P"], ["CA-7K2M9Q", "CA-3HXW8P"], ["CA-3HXW8P"]]);
+  assert.deepEqual([state.takes_blocked, state.blocked_tells.map((tell) => tell.request)], [true, ["CA-3HXW8P"]]);
+});
+
 test("a script check with no answer in its limit is killed with what it started, fails with that note, runs with no DOABLE_API_KEY, and checks.log keeps the end of its output masked", async (t) => {
   const m = machine(t);
   // A sleep of 30 seconds and a fraction that names this test, so that ps finds only this one.
@@ -781,6 +810,40 @@ test("a report that Doable refuses with 422 makes the helper send no blocked tel
   await roundAt(m, helper, 240 * 1000);
   assert.deepEqual([sentBlocked(5), sentBlocked(6)], [[], ["CA-7K2M9Q"]]);
 });
+
+// The failures of a report that do not say that Doable refused the report's form (only a 422 says it). null: Doable MCP
+// closes the connection with no answer.
+for (const [failure, reply] of [
+  ["a 403", { status: 403, json: { detail: "Not an organization API key." } }],
+  ["a 413", { status: 413, json: { detail: "Request Entity Too Large" } }],
+  ["a 502", { status: 502, json: { detail: "doable_unreachable" } }],
+  ["a network error", null],
+  ["a 200 answer that is not a report's", { status: 200, json: { detail: "ok" } }],
+]) {
+  test(`a report that fails with ${failure} leaves takes_blocked as it was: true, the next report sends the blocked tell again; false, the tell still waits`, async (t) => {
+    let answer;
+    const doable = await fakeDoable(t, () => answer);
+    const m = machine(t, doable.url);
+    saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+    saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0);
+    const helper = helperOf(m);
+    const takes = (value) => ({ status: 200, json: { told: [], check_now: [], takes_blocked: value } });
+    answer = takes(true);
+    await roundAt(m, helper, 0);
+    answer = reply;
+    let state = await roundAt(m, helper, MINUTE);
+    assert.deepEqual([state.report_problem !== null, state.takes_blocked], [true, true]);
+    answer = takes(false);
+    await roundAt(m, helper, 2 * MINUTE);
+    answer = reply;
+    state = await roundAt(m, helper, 3 * MINUTE);
+    assert.deepEqual([state.report_problem !== null, state.takes_blocked], [true, false]);
+    answer = takes(true);
+    await roundAt(m, helper, 4 * MINUTE);
+    const sentBlocked = (request) => request.body.tell.filter((tell) => tell.event === "blocked").map((tell) => tell.request);
+    assert.deepEqual(doable.requests.map(sentBlocked), [[], ["CA-7K2M9Q"], ["CA-7K2M9Q"], [], []]);
+  });
+}
 
 test("the script checks of the answer's check_now run at once and the helper reports again; an agent service in check_now does not run", async (t) => {
   let checkNow = [];
