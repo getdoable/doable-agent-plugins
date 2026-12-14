@@ -794,9 +794,11 @@ inbox (see "Words") with `read_code_agent_mail`:
 4. Report progress (for example `Waiting for the sign-up email`). Then call
    `read_code_agent_mail` with the request id, that address in `to`, and `wait_seconds` up to 60.
    Give a `keyword` (a word of the subject or the sender) when other mail can come to that
-   address. When no mail came, call it again, until about 5 minutes have passed since the
-   invitation; then say under **Not known** that no mail came. An empty list of mails is a
-   normal answer.
+   address. To wait for the next email at the same address, set `after` to the newest mail's
+   `received_at` from the first read (`mails[0].received_at`). Keep that value on retries so the
+   tool returns only mail received later. An empty list is a normal answer. If no mail comes,
+   retry until about 5 minutes have passed since the invitation. Then say under **Not known**
+   that no mail came.
 5. Before you use the browser, do the check of "The browser" again: Chrome can have closed while
    you waited for the mail. If the check does not pass, open no link, say so under **Not known**,
    and name the login that you could not finish.
