@@ -9,6 +9,12 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.3] - 2026-12-14
+
+- The code agent skill says how to read only the next email at the same address: pass the first read's
+  `mails[0].received_at` as `after`, and keep it on retries. No script or server change; Doable MCP already
+  returns only mail received after `after`.
+
 ## [0.8.2] - 2026-12-11
 
 Two faults of 0.8.0 and 0.8.1 kept an Always on machine from taking requests. A session that started just after the
