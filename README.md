@@ -871,9 +871,11 @@ and keeps each one at most 1 hour until Doable takes it.
 
 Of the services, Doable tells the Doable team only what a chat needs and cannot get. When a chat's
 request finds a key service down, Doable tells the Doable team that the chat is blocked: once for
-that chat and that service on that machine, until the service works again, with the service's
-label, the machine, the note and a link to the chat. A request from a person's Claude Code tells
-nobody: that person gets the result, which says what the session could not do. A key service that
+that chat and that service on that machine, until the service works again, with the label and
+note that the machine sent, the machine, the request's id, the description that Doable's feature
+admins wrote for the key service, the organization, and links to the chat and to
+Settings > Code agent. A request from a person's Claude Code tells nobody: that person gets the
+result, which says what the session could not do. A key service that
 fails, stays failed or works again, and a machine that sends no report, show only in
 Settings > Code agent.
 
