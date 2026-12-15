@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.8.3` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.8.4` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.8.3`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.8.4`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -850,7 +850,7 @@ are two kinds of check:
 Doable's feature admins can name key services in Doable's Settings > Code agent, in plain words.
 That list is a watch list: it does not limit what the code agent may use. Doable asks the machine
 for service work in the answer of a wait for a request: to record a key service that it did not
-record yet, and to do the agent check of each key service every 4 hours. The dispatcher then writes
+record yet, and to do the agent check of each key service every 6 hours. The dispatcher then writes
 the work to `~/.doable/code-agent/<machine>/service-work.json` and starts one session for it in a
 free slot, also while other sessions work on requests; a session that you start by hand does the
 work only while it holds no open request. Any member of the
@@ -862,15 +862,28 @@ services get the scheduled agent checks and the alerts below.
 
 The helper sends a report to Doable MCP (`https://mcp.getdoable.ai/code-agent/services`) every
 minute, and at once after a change, with the machine's key and name: each service's id, label,
-description, kind, state, since when, last check and note. It never sends a command, the look words
-or the output of a check. Doable's Settings > Code agent shows the organization's members the
-services of each machine. When a key service fails, Doable tells the Doable team, again each 24
-hours while it stays failed, and when it works again. When a machine of an organization with key
-services sends no report for 15 minutes, the Doable team is told too.
+description, kind, state, since when, last check and note, and the id of each request that a failed
+service blocked. It never sends a command, the look words or the output of a check. Doable's
+Settings > Code agent shows the organization's members the services of each machine: which work,
+which failed and since when, and, in an organization with key services, a machine that sent no
+report for 15 minutes. The helper sends request ids only to a Doable that says that it takes them,
+and keeps each one at most 1 hour until Doable takes it.
 
-When a request finds a service down, the session marks it failed at once, does the other parts of
-the request, and says in the result what it could not do. It never repairs a service: a person
-unblocks it, for example signs in again or starts the VPN. Then the next check shows it as OK.
+Of the services, Doable tells the Doable team only what a chat needs and cannot get. When a chat's
+request finds a key service down, Doable tells the Doable team that the chat is blocked: once for
+that chat and that service on that machine, until the service works again, with the label and
+note that the machine sent, the machine, the request's id, the description that Doable's feature
+admins wrote for the key service, the organization, and links to the chat and to
+Settings > Code agent. A request from a person's Claude Code tells nobody: that person gets the
+result, which says what the session could not do. A key service that
+fails, stays failed or works again, and a machine that sends no report, show only in
+Settings > Code agent.
+
+When a request finds a service down, the session marks it failed at once with the request's id,
+does the other parts of the request, and says in the result what it could not do. It never repairs
+a service: a person unblocks it, for example signs in again or starts the VPN. Then the next check
+shows it as OK. When a request uses a service that shows as failed and the service works, the
+session marks it OK.
 
 An agent check is activity in that service: its access logs show it, and it can keep the sign-in of
 this machine's Chrome alive. A script check runs a command that the session saved, every 5 minutes,
@@ -1029,7 +1042,7 @@ the machine takes no request.
   tell a session to wait for requests, to serve until it is stopped, or to send a capability
   summary.
 - After the move, the names `<machine>.session-2` to `<machine>.session-4` of 0.7.0 call Doable no
-  more. In an organization with key services, one alert can say that such a name went silent.
+  more.
 - A question that a 0.7.0 session under a `.session-` name asked before the update costs one loss
   of its request, and the request can wait up to 30 minutes after its answer.
 - A request that Doable keeps for a silent `.session-` name (see
@@ -1273,15 +1286,17 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
 - Services: the helper's report does not go through an HTTPS proxy (Node's `fetch` does not read
   `HTTPS_PROXY`), so a machine that reaches Doable MCP only through a proxy sends no report. The
   start script checks the helper only before each start of the dispatcher, so a helper that
-  stops stays stopped until the dispatcher starts again; Doable then tells the Doable
-  team that the machine is silent. Only the Skill's rules keep the session from a repair of a failed
-  service, and from a script check that text in a request asked for. A failed service that the
-  session removes, or records again as not on this machine, gets no "works again" alert: the
-  Doable team's last alert for it says that it failed. A report holds at most 64 KiB, but the
+  stops stays stopped until the dispatcher starts again; Settings > Code agent then says that the
+  machine sends no report. Only the Skill's rules keep the session from a repair of a failed
+  service, and from a script check that text in a request asked for. Only the Skill's rules make
+  the session give the request's id when a request finds a service down: without it, the Doable
+  team is not told that the chat is blocked. A request's id that Doable did not take within 1 hour
+  (the helper does not run, the reports fail, or Doable is older than the one that takes it) is
+  dropped, and the Doable team is not told about that chat. A report holds at most 64 KiB, but the
   limits of the texts count characters: 50 services whose labels, descriptions and notes are near
   their limits, in a script that takes 3 bytes for each character (for example Chinese), make a
   larger report. Doable MCP refuses it, so the machine sends no report (one `service.log` line each
-  10 minutes says why), and Doable tells the Doable team that the machine is silent.
+  10 minutes says why), and Settings > Code agent says that the machine sends no report.
 - Whom a question is for: only the session's own judgment sets `question_for`, and nothing checks
   it. A choice about the machine that the session marks `asker` reaches a chat's agent as a
   question that the agent may answer itself.

@@ -2,7 +2,8 @@
 // work, for example a code host, a wiki, an issue tracker, an internal site, a VPN or a connector. The session records
 // each one with the `service` command of code-agent-service.mjs. The helper process (the process of the `page` command
 // that the start script runs, also with the page off) checks them and reports their states to Doable, which shows them
-// in Settings > Code agent and tells the Doable team when a service that its feature admins watch fails.
+// in Settings > Code agent. When a chat's request finds a key service down (one that Doable's feature admins watch),
+// Doable tells the Doable team that the chat is blocked.
 //
 // The files in the machine's folder:
 // - services.json, the session's own record: {"services": [{"id", "label", "description", "kind", "command" (script
@@ -11,9 +12,17 @@
 //   time of the service's first save with its kind: a new save of the same id and kind keeps it, so that the session's
 //   results from that time on still count.
 // - service-state.json, written only by the helper: each service's state, since when, its last check, its note and its
-//   failed checks in a row; the tells that Doable has not taken yet; and the helper's last report.
+//   failed checks in a row; the tells that Doable has not taken yet, with the blocked tells in a list of their own
+//   (`blocked_tells`: a plugin of 0.8.3 or older keeps that list and never sends it); whether Doable's last answer took
+//   blocked tells (`takes_blocked`); and the helper's last report.
 // - service-results/<id>.json, written only by `service result` (the serving session), by a rename: {"ok", "note",
-//   "at"}. The helper applies each new one.
+//   "at", "request"}. `request` is the id of the request that a failed service blocked, else null (a file of 0.8.3 or
+//   older has no `request`: it reads as null). It holds only the service's newest result, and the helper applies each
+//   new one.
+// - service-blocked/<id>-<request>-<ms>.json, written only by `service result --failed --request`, by a rename, after
+//   the result file: {"id", "at", "request"}, one file for each such result. The helper turns each one into a blocked
+//   tell and removes it. A file of its own for each one: two sessions of the machine can write results of the same
+//   service within one round of the helper, and the result file keeps only the newer one.
 // - checks.log, the helper's own log of its script checks: the end of each check's output, masked. Each start of the
 //   helper empties it, and nothing sends it.
 //
@@ -22,16 +31,25 @@
 // which only the model can check, when Doable asks; and `none`, a service that Doable's feature admins named and that
 // this machine cannot reach (state `not_here`), which is never checked and never told.
 //
+// The tells: `failed`, `still_failed` (each 24 hours while failed) and `recovered` for a change of a service's state;
+// and `blocked`, for each failed result that names the request that it blocked (`service result --failed --request`),
+// also when the service was failed already. A blocked tell also holds the request's id: from it, Doable finds the chat
+// that needs the service. An older Doable (or one rolled back) refuses a whole report with 422 for a tell that it does
+// not know, so the helper sends blocked tells only while Doable's last answer said `takes_blocked: true`, and a report
+// that Doable refuses with 422 makes it false. A blocked tell helps the chat only soon after it: the helper drops one
+// that Doable has not taken 1 hour after its time.
+//
 // The report: every 60 seconds, and at once after a change, the helper posts to Doable MCP's /code-agent/services (on
 // the origin of the address in the plugin's .mcp.json) with the organization API key of the machine's env file. It
 // holds each service's id, label, description, kind, state, since, last check and note, and the tells: never a
-// command, the look words or a check's output. Doable's answer names the tells that it took (`told`) and the script
-// checks that a person asked to run again (`check_now`).
+// command, the look words or a check's output. Doable's answer names the tells that it took (`told`), the script checks
+// that a person asked to run again (`check_now`), and whether it takes blocked tells (`takes_blocked`; an older Doable
+// does not send it).
 //
 // This module imports no other script of the plugin: code-agent-service.mjs and code-agent-page.mjs import it.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,16 +71,20 @@ const KINDS = ["script", "agent", "none"];
 // The keys of an entry of services.json.
 const ENTRY_KEYS = new Set(["id", "label", "description", "kind", "command", "look", "saved_at"]);
 const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/;
+// A request's id as Doable gives it: "CA-" and six characters of Crockford's base32 (no I, L, O, U).
+const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
 
 const SERVICES_FILE = "services.json";
 const STATE_FILE = "service-state.json";
 const RESULTS_DIR = "service-results";
+const BLOCKED_DIR = "service-blocked";
 const CHECKS_LOG = "checks.log";
 const SERVICE_LOG = "service.log";
 
 // The helper's times: a round every 30 seconds, a script check every 5 minutes with a limit of 20 seconds, a report
 // every 60 seconds (or at once after a change) with a limit of 30 seconds, at most one line in service.log for its
-// problems every 10 minutes, and a tell for a failed service every 24 hours.
+// problems every 10 minutes, a tell for a failed service every 24 hours, and a blocked tell that Doable has not taken
+// dropped 1 hour after its time.
 const ROUND_MS = 30 * 1000;
 const CHECK_EVERY_MS = 5 * 60 * 1000;
 const CHECK_LIMIT_MS = 20 * 1000;
@@ -70,6 +92,7 @@ const REPORT_EVERY_MS = 60 * 1000;
 const REPORT_LIMIT_MS = 30 * 1000;
 const PROBLEM_LINE_EVERY_MS = 10 * 60 * 1000;
 const STILL_FAILED_EVERY_MS = 24 * 60 * 60 * 1000;
+const BLOCKED_TELL_FOR_MS = 60 * 60 * 1000;
 // A script service fails after this many failed checks in a row; one passed check makes it OK.
 const FAILS_TO_FAIL = 2;
 // How much of a check's output checks.log keeps, and how large checks.log grows before the helper empties it.
@@ -236,12 +259,14 @@ export function removeService(dir, id) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 function emptyState() {
-  return { services: {}, tells: [], reported_at: null, report_problem: null };
+  return { services: {}, tells: [], blocked_tells: [], takes_blocked: false, reported_at: null, report_problem: null };
 }
 
 // What the helper wrote last: each service's state ({ kind, state, since, checked_at, note, fails_in_a_row,
-// last_still_failed_at, result_at }), the tells that Doable has not taken yet ({ id, event, at }), the time of the last
-// report that Doable took, and the last report's problem ({ at, words }) while the reports fail.
+// last_still_failed_at, result_at }), the tells that Doable has not taken yet ({ id, event, at }), the blocked tells
+// that Doable has not taken yet ({ id, event: "blocked", at, request }), whether Doable's last answer took blocked
+// tells, the time of the last report that Doable took, and the last report's problem ({ at, words }) while the reports
+// fail. A file of 0.8.3 or older has no blocked tells and does not say whether Doable takes them (it reads as false).
 export function readServiceState(dir) {
   const file = join(dir, STATE_FILE);
   if (!existsSync(file)) return emptyState();
@@ -253,30 +278,72 @@ function writeServiceState(dir, state) {
 }
 
 // `service result`: the session's result of a check of the service `id` (its agent check, or a failure that it met in
-// real work), as { ok, note }. The helper applies it at its next round.
-export function saveResult(dir, { id, ok, note }, now = Date.now()) {
+// real work), as { ok, note, request }. `request` is the id of the request that a failed service blocked (only with a
+// failed result), else null; such a result also gets its own file in service-blocked/. The helper applies both at its
+// next round.
+export function saveResult(dir, { id, ok, note, request = null }, now = Date.now()) {
   const service = recorded(dir, id);
   if (service.kind === "none") fail(`${id} is of the kind none: this machine cannot reach it, and it has no result.`);
   if (typeof ok !== "boolean") fail("Give --ok or --failed.");
+  if (request !== null && ok) fail("Give --request only with --failed: it names the request that the failed service blocked.");
+  if (request !== null && !REQUEST_ID.test(request)) fail("--request must be the id of the request that you serve, for example CA-7K2M9Q.");
   const text = note === undefined || note === null || note.trim() === "" ? null : note.trim();
   if (text !== null && (text.length > NOTE_CHARS || !onOneLine(text))) fail(`The note must be ${NOTE_CHARS} characters or fewer, on one line.`);
   if (text !== null && ANY_DOABLE_KEY.test(text)) fail("The note holds a Doable API key: take it out.");
   const folder = join(dir, RESULTS_DIR);
   mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const result = { ok, note: text, at: iso(now) };
+  const result = { ok, note: text, at: iso(now), request };
   writeJson(join(folder, `${id}.json`), result);
+  // After the result file: a round of the helper that finds the blocked file finds its result too, so the report that
+  // holds the blocked tell shows the service failed (or a newer result).
+  if (request !== null) {
+    const blocked = join(dir, BLOCKED_DIR);
+    mkdirSync(blocked, { recursive: true, mode: 0o700 });
+    writeJson(join(blocked, `${id}-${request}-${now}.json`), { id, at: result.at, request });
+  }
   return result;
 }
 
-// The newest result that `service result` wrote for the service `id`, or null.
+// The blocked files that `service result --failed --request` wrote and the helper has not taken yet, oldest first, as
+// { file, id, at, request }.
+function readBlocked(dir) {
+  const folder = join(dir, BLOCKED_DIR);
+  if (!existsSync(folder)) return [];
+  // Only the finished files: a draft of writeJson ends in `.next`.
+  const names = readdirSync(folder).filter((name) => name.endsWith(".json"));
+  const found = names.map((name) => {
+    const file = join(folder, name);
+    const blocked = JSON.parse(readFileSync(file, "utf8"));
+    if (
+      typeof blocked?.id !== "string" ||
+      !SERVICE_ID.test(blocked.id) ||
+      !ISO_TIME.test(blocked.at ?? "") ||
+      typeof blocked.request !== "string" ||
+      !REQUEST_ID.test(blocked.request)
+    ) {
+      fail(`${file} is not a blocked request that the service command wrote: remove it.`);
+    }
+    return { file, id: blocked.id, at: blocked.at, request: blocked.request };
+  });
+  return found.sort((one, other) => Date.parse(one.at) - Date.parse(other.at) || one.file.localeCompare(other.file));
+}
+
+// The newest result that `service result` wrote for the service `id`, or null. A result of 0.8.3 or older has no
+// `request`: it reads as null.
 function readResult(dir, id) {
   const file = join(dir, RESULTS_DIR, `${id}.json`);
   if (!existsSync(file)) return null;
   const result = JSON.parse(readFileSync(file, "utf8"));
-  if (typeof result?.ok !== "boolean" || !(result.note === null || typeof result.note === "string") || !ISO_TIME.test(result.at ?? "")) {
+  const request = result !== null && typeof result === "object" && Object.hasOwn(result, "request") ? result.request : null;
+  if (
+    typeof result?.ok !== "boolean" ||
+    !(result.note === null || typeof result.note === "string") ||
+    !ISO_TIME.test(result.at ?? "") ||
+    !(request === null || (typeof request === "string" && REQUEST_ID.test(request) && !result.ok))
+  ) {
     fail(`${file} is not a result that the service command wrote: write the result again with service result.`);
   }
-  return result;
+  return { ...result, request };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -298,9 +365,10 @@ function newEntry(kind, now) {
 }
 
 // Makes the state follow services.json: a new service, or one whose kind changed, starts unknown (not_here for the kind
-// none); a removed service leaves, with its tells, and so do the tells of a service of the kind none. A failed service
-// whose check moves between a script and an agent check stays failed, since the same time, until a check passes: then
-// Doable gets its `recovered` tell, and its `still_failed` tells go on meanwhile. Returns whether the state changed.
+// none); a removed service leaves, with its tells and its blocked tells, and so do those of a service of the kind none.
+// A failed service whose check moves between a script and an agent check stays failed, since the same time, until a
+// check passes: then Doable gets its `recovered` tell, and its `still_failed` tells go on meanwhile. Returns whether the
+// state changed.
 function follow(state, services, now) {
   let changed = false;
   const kinds = new Map(services.map((service) => [service.id, service.kind]));
@@ -320,9 +388,11 @@ function follow(state, services, now) {
     state.services[service.id] = entry;
     changed = true;
   }
-  const tells = state.tells.filter((tell) => kinds.has(tell.id) && kinds.get(tell.id) !== "none");
-  if (tells.length !== state.tells.length) changed = true;
-  state.tells = tells;
+  for (const list of ["tells", "blocked_tells"]) {
+    const kept = state[list].filter((tell) => kinds.has(tell.id) && kinds.get(tell.id) !== "none");
+    if (kept.length !== state[list].length) changed = true;
+    state[list] = kept;
+  }
   return changed;
 }
 
@@ -366,6 +436,35 @@ function applyResults(dir, state, services) {
   return changed;
 }
 
+// A blocked tell for each blocked file (readBlocked), also when the service was failed already: each one is a request
+// that waits for the service. A file of a service that is not recorded, or older than the service's first save with
+// its kind, gives none, as its result counts for nothing. (A service of the kind none has no newer file: `service
+// result` refuses it, and its save as none is its kind's first.) The round removes the files after it saved the state;
+// a tell that the state holds already (the helper ended before it removed its file) is not added again. Returns whether
+// the state changed.
+function addBlocked(state, services, blocked) {
+  let changed = false;
+  const byId = new Map(services.map((service) => [service.id, service]));
+  for (const { id, at, request } of blocked) {
+    const service = byId.get(id);
+    if (service === undefined || Date.parse(at) < Date.parse(service.saved_at)) continue;
+    const tell = { id, event: "blocked", at, request };
+    if (state.blocked_tells.some((one) => tellKey(one) === tellKey(tell))) continue;
+    state.blocked_tells.push(tell);
+    changed = true;
+  }
+  return changed;
+}
+
+// Drops each blocked tell that Doable has not taken 1 hour after its time: a post to the Doable team that late comes
+// too late to help the chat. Returns whether the state changed.
+function dropLateBlocked(state, now) {
+  const kept = state.blocked_tells.filter((tell) => now - Date.parse(tell.at) < BLOCKED_TELL_FOR_MS);
+  if (kept.length === state.blocked_tells.length) return false;
+  state.blocked_tells = kept;
+  return true;
+}
+
 // A `still_failed` tell for each service that failed 24 hours ago, or got its last such tell 24 hours ago. Returns
 // whether the state changed.
 function remind(state, now) {
@@ -388,8 +487,10 @@ function tellKey(tell) {
   return `${tell.id}:${tell.event}:${tell.at}`;
 }
 
-// The body of a report: each recorded service with its state, and the oldest TELL_LIMIT tells. Only these fields: never
-// the command, the look words or a check's output.
+// The body of a report: each recorded service with its state, and TELL_LIMIT tells at most: first the blocked tells,
+// while Doable's last answer took them (a chat waits on each, and each counts only for 1 hour), then the oldest other
+// tells. Only these fields: never the command, the look words or a check's output. A blocked tell holds the request's
+// id too; every other tell is { id, event, at }.
 export function reportBody(services, state) {
   return {
     services: services.map((service) => {
@@ -405,7 +506,9 @@ export function reportBody(services, state) {
         note: entry.note,
       };
     }),
-    tell: state.tells.slice(0, TELL_LIMIT).map(({ id, event, at }) => ({ id, event, at })),
+    tell: [...(state.takes_blocked ? state.blocked_tells : []), ...state.tells]
+      .slice(0, TELL_LIMIT)
+      .map(({ id, event, at, request }) => (event === "blocked" ? { id, event, at, request } : { id, event, at })),
   };
 }
 
@@ -480,8 +583,14 @@ export function reportTarget(pluginRoot) {
   return { url: new URL("/code-agent/services", server.url).href, version: server.headers["X-Doable-Plugin-Version"] };
 }
 
-// A report that Doable did not take: a network error, an answer that is not 2xx, or an answer that is not a report's.
-class ReportFailed extends Error {}
+// A report that Doable did not take: a network error, an answer that is not 2xx (its `status`), or an answer that is
+// not a report's (`status` null, as for a network error).
+class ReportFailed extends Error {
+  constructor(message, status = null) {
+    super(message);
+    this.status = status;
+  }
+}
 
 // Doable's words in an answer that is not 2xx (FastAPI's `detail`), cut, or nothing.
 function detailOf(text) {
@@ -499,7 +608,8 @@ function detailOf(text) {
   return `: ${detail.length > 300 ? `${detail.slice(0, 300)}…` : detail}`;
 }
 
-// The answer of a report ({ told, check_now }, each a list of strings), or null for another answer.
+// The answer of a report ({ told, check_now, takes_blocked }: two lists of strings, and a boolean that an older Doable
+// does not send, read as false), or null for another answer.
 function reportAnswer(text) {
   let answer;
   try {
@@ -509,7 +619,10 @@ function reportAnswer(text) {
     throw error;
   }
   const strings = (list) => Array.isArray(list) && list.every((item) => typeof item === "string");
-  return strings(answer?.told) && strings(answer?.check_now) ? { told: answer.told, check_now: answer.check_now } : null;
+  if (!strings(answer?.told) || !strings(answer?.check_now)) return null;
+  const takesBlocked = Object.hasOwn(answer, "takes_blocked") ? answer.takes_blocked : false;
+  if (typeof takesBlocked !== "boolean") return null;
+  return { told: answer.told, check_now: answer.check_now, takes_blocked: takesBlocked };
 }
 
 // The helper of one machine: every 30 seconds it reads services.json, applies the session's new results, runs the
@@ -559,7 +672,8 @@ export class ServiceHelper {
       // The helper's loop outlives one round that fails (for example on a services.json that a person changed by hand):
       // service.log says why and page.log has the masked traceback, both at most once in 10 minutes (a failure that
       // stays must not fill page.log every 30 seconds), and the next round tries again. Until a round works, Doable
-      // gets no report, and the Doable team gets its alert for a machine that is silent.
+      // gets no report, and Settings > Code agent says that the machine sends none (in an organization with key
+      // services).
       if (this.problemLine(`a round of the service checks failed: ${error.message}`)) console.error(this.mask(String(error?.stack ?? error)));
     }
     if (!this.stopped) this.timer = setTimeout(() => this.tick(), ROUND_MS);
@@ -569,12 +683,19 @@ export class ServiceHelper {
   async round() {
     const services = readServices(this.dir);
     const state = readServiceState(this.dir);
+    // The blocked files before the results: `service result` writes a blocked file after its result file, so each
+    // blocked file read here has its result (or a newer one) applied in this round.
+    const blocked = readBlocked(this.dir);
     const now = this.now();
     let changed = follow(state, services, now);
     changed = applyResults(this.dir, state, services) || changed;
+    changed = addBlocked(state, services, blocked) || changed;
     changed = (await this.runChecks(services.filter((service) => service.kind === "script" && isDue(state.services[service.id], now)), state)) || changed;
     changed = remind(state, this.now()) || changed;
+    changed = dropLateBlocked(state, this.now()) || changed;
     if (changed) writeServiceState(this.dir, state);
+    // Only after the state holds their tells: a round that fails before this point leaves the files for the next one.
+    for (const { file } of blocked) rmSync(file);
     if (changed || this.reportPending || this.lastReportAt === null || this.now() - this.lastReportAt >= REPORT_EVERY_MS) {
       await this.report(services, state, true);
     }
@@ -604,9 +725,10 @@ export class ServiceHelper {
     appendFileSync(file, `${logTime(at)} ${service.id}: ${result.ok ? "OK" : result.note}. Its output: ${output}\n`, { mode: 0o600 });
   }
 
-  // Sends the report under the machine's name. On Doable's answer: drops the tells that it took. When `withCheckNow`,
-  // runs the script checks that the answer names in `check_now` (a person's "Check again") at once and reports again. A
-  // report that fails is tried again at the next round, and service.log says why, at most once in 10 minutes.
+  // Sends the report under the machine's name. On Doable's answer: drops the tells that it took, and keeps whether it
+  // takes blocked tells. When `withCheckNow`, runs the script checks that the answer names in `check_now` (a person's
+  // "Check again") at once and reports again. A report that fails is tried again at the next round, and service.log
+  // says why, at most once in 10 minutes.
   async report(services, state, withCheckNow) {
     this.lastReportAt = this.now();
     if (this.env.DOABLE_CODE_AGENT_NO_REPORT) return;
@@ -616,6 +738,9 @@ export class ServiceHelper {
     } catch (error) {
       if (!(error instanceof ReportFailed)) throw error;
       this.reportPending = true;
+      // Doable refused the report's form: an older Doable, or one rolled back, refuses a blocked tell so. The next
+      // report goes without the blocked tells, until an answer says that Doable takes them again.
+      if (error.status === 422) state.takes_blocked = false;
       state.report_problem = { at: iso(this.now()), words: this.mask(error.message) };
       writeServiceState(this.dir, state);
       this.problemLine(`the service report to Doable failed: ${error.message}. The helper sends it again at its next round, in 30 seconds (README, "Services").`);
@@ -624,6 +749,8 @@ export class ServiceHelper {
     this.reportPending = false;
     const told = new Set(answer.told);
     state.tells = state.tells.filter((tell) => !told.has(tellKey(tell)));
+    state.blocked_tells = state.blocked_tells.filter((tell) => !told.has(tellKey(tell)));
+    state.takes_blocked = answer.takes_blocked;
     state.reported_at = iso(this.now());
     state.report_problem = null;
     writeServiceState(this.dir, state);
@@ -663,7 +790,7 @@ export class ServiceHelper {
       const why = error.name === "TimeoutError" ? `no answer in ${REPORT_LIMIT_MS / 1000} s` : (error.cause?.code ?? error.cause?.message ?? error.message);
       throw new ReportFailed(`${this.target.url} could not be reached (${why})`);
     }
-    if (!response.ok) throw new ReportFailed(`Doable answered ${response.status}${detailOf(text)}`);
+    if (!response.ok) throw new ReportFailed(`Doable answered ${response.status}${detailOf(text)}`, response.status);
     const answer = reportAnswer(text);
     if (answer === null) throw new ReportFailed(`Doable's answer (${response.status}) is not the answer of a report`);
     return answer;

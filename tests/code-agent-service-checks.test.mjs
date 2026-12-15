@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -64,7 +64,8 @@ async function roundAt(m, helper, ms) {
 }
 
 // A fake Doable MCP: its /code-agent/services keeps each request (its method, path, headers and body) and answers with
-// `answer(body, n)` (n from 1 for the first request): { status, json }, by default 200 with no tell taken.
+// `answer(body, n)` (n from 1 for the first request): { status, json }, by default 200 with no tell taken. An answer of
+// null closes the connection with no answer: a network error for the helper.
 async function fakeDoable(t, answer = () => ({ status: 200, json: { told: [], check_now: [] } })) {
   const requests = [];
   const server = createServer((request, response) => {
@@ -75,7 +76,12 @@ async function fakeDoable(t, answer = () => ({ status: 200, json: { told: [], ch
     });
     request.on("end", () => {
       requests.push({ method: request.method, path: request.url, headers: request.headers, text, body: JSON.parse(text) });
-      const { status, json } = answer(JSON.parse(text), requests.length);
+      const reply = answer(JSON.parse(text), requests.length);
+      if (reply === null) {
+        request.socket.destroy();
+        return;
+      }
+      const { status, json } = reply;
       response.writeHead(status, { "Content-Type": "application/json" });
       response.end(JSON.stringify(json));
     });
@@ -95,6 +101,13 @@ function countedScript(m, id = "vpn") {
     runs: () => (existsSync(runs) ? readFileSync(runs, "utf8").split("\n").filter(Boolean).length : 0),
     exitWith: (value) => writeFileSync(code, `${value}\n`),
   };
+}
+
+// The blocked files that `service result --failed --request` wrote and the helper has not taken yet, by their names.
+function blockedFiles(m) {
+  const folder = join(m.dir, "service-blocked");
+  if (!existsSync(folder)) return {};
+  return Object.fromEntries(readdirSync(folder).map((name) => [name, JSON.parse(readFileSync(join(folder, name), "utf8"))]));
 }
 
 function printedBy(command) {
@@ -228,6 +241,40 @@ test("service remove, list, show and result: a result goes to its own file, and 
   assert.deepEqual(await run("remove", { id: "vpn" }), ["Removed the service vpn."]);
   assert.deepEqual(readServices(m.dir).map((entry) => entry.id), ["wiki", "crm"]);
   await assert.rejects(run("remove", { id: "vpn" }), /^Error: No service "vpn" is recorded/);
+});
+
+test("service result --failed --request keeps the id of the request that the failed service blocked; --request is refused with --ok and for a value that is not a request's id", async (t) => {
+  const m = machine(t);
+  const run = (options) => printedBy((print) => service("result", { machine: "mac-mini-1", id: "bmc", ...options }, m.env, print));
+  const saved = () => JSON.parse(readFileSync(join(m.dir, "service-results", "bmc.json"), "utf8"));
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2 in Chrome: OK when it shows the dashboard." });
+  assert.deepEqual(parseArgs(["service", "result", "--id", "bmc", "--failed", "--request", "CA-7K2M9Q", "--note", "a sign-in page"]).options, {
+    id: "bmc",
+    ok: false,
+    request: "CA-7K2M9Q",
+    note: "a sign-in page",
+  });
+  assert.deepEqual(await run({ ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }), [
+    "Saved the result of bmc (failed; it blocked the request CA-7K2M9Q). The helper takes it at its next round, in 30 seconds or less.",
+  ]);
+  assert.deepEqual([saved().ok, saved().note, saved().request], [false, "A sign-in page.", "CA-7K2M9Q"]);
+  // The request also gets a file of its own, which the next result of the service does not replace.
+  const [[name, blocked]] = Object.entries(blockedFiles(m));
+  assert.match(name, /^bmc-CA-7K2M9Q-\d+\.json$/);
+  assert.deepEqual(blocked, { id: "bmc", at: saved().at, request: "CA-7K2M9Q" });
+  assert.equal(statSync(join(m.dir, "service-blocked", name)).mode & 0o777, 0o600);
+  // With no --request (a check that Doable asked, or a failure met with no request): null, and no blocked file.
+  await run({ ok: false, note: "A sign-in page." });
+  assert.equal(saved().request, null);
+  assert.deepEqual(Object.keys(blockedFiles(m)), [name]);
+
+  await assert.rejects(run({ ok: true, request: "CA-7K2M9Q" }), /^Error: Give --request only with --failed: it names the request that the failed service blocked\.$/);
+  for (const request of ["CA-7K2M9I", "ca-7k2m9q", "CA-7K2M9QX", "7K2M9Q", ""]) {
+    await assert.rejects(run({ ok: false, request }), /^Error: --request must be the id of the request that you serve, for example CA-7K2M9Q\.$/, request);
+  }
+  assert.equal(saved().request, null, "a refused result writes nothing");
+  assert.deepEqual(Object.keys(blockedFiles(m)), [name], "a refused result writes no blocked file");
+  assert.throws(() => parseArgs(["service", "save", "--id", "bmc", "--request", "CA-7K2M9Q"]), /^Error: service save does not take --request/);
 });
 
 test("service check runs one script check now in the folder of the repositories, prints OK or why not with the end of its output masked, and changes no state", async (t) => {
@@ -443,6 +490,160 @@ test("a result that the session wrote before it saved the same service again wit
   assert.deepEqual([state.services.wiki.state, state.services.wiki.result_at, state.tells], ["unknown", null, []]);
 });
 
+test("a failed result that names the request it blocked adds a blocked tell, also when the service is failed already, one for each result; a result with no request, also a 0.8.3 file, adds none", async (t) => {
+  const m = machine(t);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0);
+  const helper = helperOf(m, { noReport: true });
+  const blocked = (state) => state.blocked_tells.map((tell) => [tell.id, tell.event, tell.at, tell.request]);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0);
+  let state = await roundAt(m, helper, 0);
+  assert.deepEqual(blocked(state), [["bmc", "blocked", at(T0), "CA-7K2M9Q"]]);
+  // The change to failed gives its failed tell as before; the blocked tells are a list of their own, which a helper of
+  // 0.8.3 keeps in the file and never sends.
+  assert.deepEqual(state.tells, [{ id: "bmc", event: "failed", at: at(T0) }]);
+  // The same result at the next round adds nothing.
+  state = await roundAt(m, helper, 30 * 1000);
+  assert.equal(state.blocked_tells.length, 1);
+
+  // Another request finds the service still down: a second blocked tell, and no second failed tell.
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-3HXW8P" }, T0 + MINUTE);
+  saveResult(m.dir, { id: "wiki", ok: false, note: "A 502 page.", request: "CA-9TQ4ZD" }, T0 + MINUTE);
+  state = await roundAt(m, helper, MINUTE);
+  assert.deepEqual(blocked(state), [
+    ["bmc", "blocked", at(T0), "CA-7K2M9Q"],
+    ["bmc", "blocked", at(T0 + MINUTE), "CA-3HXW8P"],
+    ["wiki", "blocked", at(T0 + MINUTE), "CA-9TQ4ZD"],
+  ]);
+  assert.deepEqual(state.tells.map((tell) => [tell.id, tell.event]), [["bmc", "failed"], ["wiki", "failed"]]);
+
+  // A failed result with no request (Doable's check), and one that the service command of 0.8.3 wrote (no `request`):
+  // applied, and no blocked tell.
+  saveResult(m.dir, { id: "bmc", ok: false, note: "Still a sign-in page." }, T0 + 2 * MINUTE);
+  state = await roundAt(m, helper, 2 * MINUTE);
+  writeFileSync(join(m.dir, "service-results", "bmc.json"), JSON.stringify({ ok: false, note: "Signed out.", at: at(T0 + 3 * MINUTE) }));
+  state = await roundAt(m, helper, 3 * MINUTE);
+  assert.deepEqual([state.services.bmc.note, state.services.bmc.result_at], ["Signed out.", at(T0 + 3 * MINUTE)]);
+  assert.equal(state.blocked_tells.length, 3);
+
+  // A removed service's blocked tells leave with it.
+  removeService(m.dir, "wiki");
+  state = await roundAt(m, helper, 4 * MINUTE);
+  assert.deepEqual(blocked(state).map(([id]) => id), ["bmc", "bmc"]);
+
+  // A result file with a request that no service command writes stops the round.
+  for (const result of [
+    { ok: true, note: null, at: at(T0 + 5 * MINUTE), request: "CA-7K2M9Q" },
+    { ok: false, note: null, at: at(T0 + 5 * MINUTE), request: "CA-NOPE" },
+  ]) {
+    writeFileSync(join(m.dir, "service-results", "bmc.json"), JSON.stringify(result));
+    await assert.rejects(roundAt(m, helper, 5 * MINUTE), /bmc\.json is not a result that the service command wrote: write the result again with service result\.$/);
+  }
+});
+
+test("results of one service that land within one round of the helper each keep their blocked tell: two requests' results, and a request's result before a result with no request; the round removes the blocked files only after it saved the state", async (t) => {
+  const m = machine(t);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0);
+  saveService(m.dir, { id: "crm", label: "CRM", kind: "agent", look: "Open the CRM." }, T0);
+  saveService(m.dir, { id: "vpn", label: "Office VPN", kind: "agent", look: "Open an internal site." }, T0);
+  const helper = helperOf(m, { noReport: true });
+  const requests = (state) => state.blocked_tells.map((tell) => [tell.id, tell.at, tell.request]);
+  await roundAt(m, helper, 0);
+
+  // The sessions of two slots serve two chats, and each finds BMC signed out, 10 seconds apart.
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-AAAAAA" }, T0 + 5 * 1000);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-BBBBBB" }, T0 + 15 * 1000);
+  let state = await roundAt(m, helper, 30 * 1000);
+  assert.deepEqual(requests(state), [
+    ["bmc", at(T0 + 5 * 1000), "CA-AAAAAA"],
+    ["bmc", at(T0 + 15 * 1000), "CA-BBBBBB"],
+  ]);
+  assert.deepEqual([state.services.bmc.state, state.tells.length], ["failed", 1]);
+  assert.deepEqual(blockedFiles(m), {});
+
+  // A request's failed result, then Doable's check (no request) of the same service in the same round.
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-CCCCCC" }, T0 + 40 * 1000);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "Still a sign-in page." }, T0 + 45 * 1000);
+  state = await roundAt(m, helper, 60 * 1000);
+  assert.deepEqual(requests(state).map(([, , request]) => request), ["CA-AAAAAA", "CA-BBBBBB", "CA-CCCCCC"]);
+  assert.equal(state.services.bmc.note, "Still a sign-in page.");
+
+  // The helper ended after it saved the state and before it removed a file: the file gives no second tell.
+  mkdirSync(join(m.dir, "service-blocked"), { recursive: true });
+  writeFileSync(join(m.dir, "service-blocked", "bmc-CA-CCCCCC-1.json"), JSON.stringify({ id: "bmc", at: at(T0 + 40 * 1000), request: "CA-CCCCCC" }));
+  state = await roundAt(m, helper, 90 * 1000);
+  assert.equal(state.blocked_tells.length, 3);
+  assert.deepEqual(blockedFiles(m), {});
+
+  // A round that fails keeps the blocked file, and the next round that works takes it.
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-DDDDDD" }, T0 + 100 * 1000);
+  writeFileSync(join(m.dir, "service-results", "bmc.json"), "{}");
+  await assert.rejects(roundAt(m, helper, 2 * MINUTE), /bmc\.json is not a result that the service command wrote/);
+  assert.equal(Object.keys(blockedFiles(m)).length, 1);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page." }, T0 + 130 * 1000);
+  state = await roundAt(m, helper, 150 * 1000);
+  assert.deepEqual(requests(state).at(-1), ["bmc", at(T0 + 100 * 1000), "CA-DDDDDD"]);
+  assert.deepEqual(blockedFiles(m), {});
+
+  // A blocked file of a service that the session removed, recorded again since, or saved again as not on this machine
+  // gives no tell, and the round removes it.
+  saveResult(m.dir, { id: "vpn", ok: false, note: null, request: "CA-EEEEEE" }, T0 + 3 * MINUTE);
+  saveResult(m.dir, { id: "wiki", ok: false, note: null, request: "CA-FFFFFF" }, T0 + 3 * MINUTE);
+  saveResult(m.dir, { id: "crm", ok: false, note: null, request: "CA-GGGGGG" }, T0 + 3 * MINUTE);
+  removeService(m.dir, "vpn");
+  removeService(m.dir, "wiki");
+  saveService(m.dir, { id: "wiki", label: "Team wiki", kind: "agent", look: "Open the wiki." }, T0 + 3 * MINUTE + 1000);
+  saveService(m.dir, { id: "crm", label: "CRM", kind: "none" }, T0 + 3 * MINUTE + 1000);
+  state = await roundAt(m, helper, 3 * MINUTE + 30 * 1000);
+  assert.deepEqual(requests(state).map(([id]) => id), ["bmc", "bmc", "bmc", "bmc"]);
+  assert.deepEqual(blockedFiles(m), {});
+
+  // A service saved again as not on this machine loses its blocked tells.
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "none" }, T0 + 4 * MINUTE);
+  state = await roundAt(m, helper, 4 * MINUTE + 30 * 1000);
+  assert.deepEqual(state.blocked_tells, []);
+});
+
+test("a blocked tell that Doable has not taken 1 hour after its time is dropped; the other tells stay", async (t) => {
+  const m = machine(t);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  const helper = helperOf(m, { noReport: true });
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0);
+  await roundAt(m, helper, 0);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-3HXW8P" }, T0 + 10 * MINUTE);
+  let state = await roundAt(m, helper, HOUR - 1000);
+  assert.deepEqual(state.blocked_tells.map((tell) => tell.request), ["CA-7K2M9Q", "CA-3HXW8P"]);
+  state = await roundAt(m, helper, HOUR);
+  assert.deepEqual(state.blocked_tells.map((tell) => tell.request), ["CA-3HXW8P"]);
+  assert.deepEqual(state.tells, [{ id: "bmc", event: "failed", at: at(T0) }]);
+  state = await roundAt(m, helper, HOUR + 10 * MINUTE);
+  assert.deepEqual([state.blocked_tells, state.tells.length], [[], 1]);
+});
+
+test("while Doable takes blocked tells, one that its answers leave out of told goes in each report until 1 hour after its time, then is dropped; a younger one stays", async (t) => {
+  // Doable takes each tell but the blocked ones: its post to the Doable team did not go, or it still loads its chats.
+  // The helper sends such a tell again only for 1 hour: a later post comes too late to help the chat.
+  const doable = await fakeDoable(t, (body) => ({
+    status: 200,
+    json: { told: body.tell.filter((tell) => tell.event !== "blocked").map((tell) => `${tell.id}:${tell.event}:${tell.at}`), check_now: [], takes_blocked: true },
+  }));
+  const m = machine(t, doable.url);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  const helper = helperOf(m);
+  const sentBlocked = (request) => request.body.tell.filter((tell) => tell.event === "blocked").map((tell) => tell.request);
+  await roundAt(m, helper, 0);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0 + 10 * 1000);
+  await roundAt(m, helper, 30 * 1000);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-3HXW8P" }, T0 + 30 * MINUTE);
+  await roundAt(m, helper, 30 * MINUTE + 30 * 1000);
+  await roundAt(m, helper, HOUR);
+  // The first tell's hour ends at HOUR + 10 s: the round drops it, and its report goes at once for that change.
+  const state = await roundAt(m, helper, HOUR + 10 * 1000);
+  assert.deepEqual(doable.requests.map(sentBlocked), [[], ["CA-7K2M9Q"], ["CA-7K2M9Q", "CA-3HXW8P"], ["CA-7K2M9Q", "CA-3HXW8P"], ["CA-3HXW8P"]]);
+  assert.deepEqual([state.takes_blocked, state.blocked_tells.map((tell) => tell.request)], [true, ["CA-3HXW8P"]]);
+});
+
 test("a script check with no answer in its limit is killed with what it started, fails with that note, runs with no DOABLE_API_KEY, and checks.log keeps the end of its output masked", async (t) => {
   const m = machine(t);
   // A sleep of 30 seconds and a fraction that names this test, so that ps finds only this one.
@@ -538,6 +739,111 @@ test("a report goes out each 60 seconds, and at once after a change; the answer'
     ["vpn", "recovered"],
   ]);
 });
+
+test("a report holds the blocked tells, first and with their request's id, only while Doable's last answer took them; told drops a blocked tell by its key", async (t) => {
+  // Each answer: the tells that the test names in `told`, and `takes_blocked` as the test sets it (undefined: the
+  // answer of an older Doable, which has no such key).
+  let takes;
+  let told = [];
+  const doable = await fakeDoable(t, () => ({ status: 200, json: { told, check_now: [], ...(takes === undefined ? {} : { takes_blocked: takes }) } }));
+  const m = machine(t, doable.url);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0);
+  const helper = helperOf(m);
+  const failed = { id: "bmc", event: "failed", at: at(T0) };
+  const blocked = { id: "bmc", event: "blocked", at: at(T0), request: "CA-7K2M9Q" };
+  // No answer said yet that Doable takes blocked tells, and an older Doable's answer does not say it.
+  await roundAt(m, helper, 0);
+  await roundAt(m, helper, MINUTE);
+  assert.deepEqual(doable.requests.map((request) => request.body.tell), [[failed], [failed]]);
+  assert.equal(readServiceState(m.dir).takes_blocked, false);
+  // This Doable takes them: the report after its answer holds the blocked tell before the others, each in its own form.
+  takes = true;
+  await roundAt(m, helper, 2 * MINUTE);
+  assert.equal(readServiceState(m.dir).takes_blocked, true);
+  told = [`bmc:blocked:${at(T0)}`];
+  await roundAt(m, helper, 3 * MINUTE);
+  assert.deepEqual(doable.requests[3].body.tell, [blocked, failed]);
+  assert.deepEqual([readServiceState(m.dir).blocked_tells, readServiceState(m.dir).tells], [[], [failed]]);
+  told = [];
+  await roundAt(m, helper, 4 * MINUTE);
+  assert.deepEqual(doable.requests[4].body.tell, [failed]);
+  // Doable is rolled back to a build that does not say it: the helper keeps the next blocked tell.
+  takes = undefined;
+  await roundAt(m, helper, 5 * MINUTE);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-3HXW8P" }, T0 + 5 * MINUTE);
+  await roundAt(m, helper, 5 * MINUTE + 30 * 1000);
+  assert.deepEqual(doable.requests[6].body.tell, [failed]);
+  assert.deepEqual(readServiceState(m.dir).blocked_tells.map((tell) => tell.request), ["CA-3HXW8P"]);
+});
+
+test("a report that Doable refuses with 422 makes the helper send no blocked tell until an answer takes them again; a refusal with another status does not", async (t) => {
+  let status = 200;
+  let takes = true;
+  const doable = await fakeDoable(t, () => (status === 200 ? { status, json: { told: [], check_now: [], takes_blocked: takes } } : { status, json: { detail: "refused" } }));
+  const m = machine(t, doable.url);
+  saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+  const helper = helperOf(m);
+  await roundAt(m, helper, 0);
+  assert.equal(readServiceState(m.dir).takes_blocked, true);
+  const sentBlocked = (n) => doable.requests[n].body.tell.filter((tell) => tell.event === "blocked").map((tell) => tell.request);
+  saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0 + 10 * 1000);
+  // Contrast: a 500 changes nothing; the next report sends the blocked tell again.
+  status = 500;
+  await roundAt(m, helper, 30 * 1000);
+  status = 422;
+  await roundAt(m, helper, 60 * 1000);
+  assert.deepEqual([sentBlocked(1), sentBlocked(2)], [["CA-7K2M9Q"], ["CA-7K2M9Q"]]);
+  assert.equal(readServiceState(m.dir).takes_blocked, false);
+  // An older Doable takes the report without the blocked tell; the tell waits.
+  status = 200;
+  takes = false;
+  await roundAt(m, helper, 90 * 1000);
+  assert.deepEqual([sentBlocked(3), doable.requests[3].body.tell.map((tell) => tell.event)], [[], ["failed"]]);
+  assert.equal(readServiceState(m.dir).blocked_tells.length, 1);
+  // An answer whose takes_blocked is not a boolean is not a report's answer.
+  takes = "yes";
+  await roundAt(m, helper, 150 * 1000);
+  assert.match(readServiceState(m.dir).report_problem.words, /^Doable's answer \(200\) is not the answer of a report$/);
+  takes = true;
+  await roundAt(m, helper, 180 * 1000);
+  await roundAt(m, helper, 240 * 1000);
+  assert.deepEqual([sentBlocked(5), sentBlocked(6)], [[], ["CA-7K2M9Q"]]);
+});
+
+// The failures of a report that do not say that Doable refused the report's form (only a 422 says it). null: Doable MCP
+// closes the connection with no answer.
+for (const [failure, reply] of [
+  ["a 403", { status: 403, json: { detail: "Not an organization API key." } }],
+  ["a 413", { status: 413, json: { detail: "Request Entity Too Large" } }],
+  ["a 502", { status: 502, json: { detail: "doable_unreachable" } }],
+  ["a network error", null],
+  ["a 200 answer that is not a report's", { status: 200, json: { detail: "ok" } }],
+]) {
+  test(`a report that fails with ${failure} leaves takes_blocked as it was: true, the next report sends the blocked tell again; false, the tell still waits`, async (t) => {
+    let answer;
+    const doable = await fakeDoable(t, () => answer);
+    const m = machine(t, doable.url);
+    saveService(m.dir, { id: "bmc", label: "BMC test2", kind: "agent", look: "Open BMC test2." }, T0);
+    saveResult(m.dir, { id: "bmc", ok: false, note: "A sign-in page.", request: "CA-7K2M9Q" }, T0);
+    const helper = helperOf(m);
+    const takes = (value) => ({ status: 200, json: { told: [], check_now: [], takes_blocked: value } });
+    answer = takes(true);
+    await roundAt(m, helper, 0);
+    answer = reply;
+    let state = await roundAt(m, helper, MINUTE);
+    assert.deepEqual([state.report_problem !== null, state.takes_blocked], [true, true]);
+    answer = takes(false);
+    await roundAt(m, helper, 2 * MINUTE);
+    answer = reply;
+    state = await roundAt(m, helper, 3 * MINUTE);
+    assert.deepEqual([state.report_problem !== null, state.takes_blocked], [true, false]);
+    answer = takes(true);
+    await roundAt(m, helper, 4 * MINUTE);
+    const sentBlocked = (request) => request.body.tell.filter((tell) => tell.event === "blocked").map((tell) => tell.request);
+    assert.deepEqual(doable.requests.map(sentBlocked), [[], ["CA-7K2M9Q"], ["CA-7K2M9Q"], [], []]);
+  });
+}
 
 test("the script checks of the answer's check_now run at once and the helper reports again; an agent service in check_now does not run", async (t) => {
   let checkNow = [];

@@ -64,7 +64,9 @@
 //   service save --id ID --label TEXT --kind script|agent|none [--description TEXT] [--command TEXT | --look TEXT]
 //   service remove|show|check --id ID
 //   service list
-//   service result --id ID --ok|--failed [--note TEXT]
+//   service result --id ID --ok|--failed [--note TEXT] [--request ID]
+// `--request` (only with --failed) is the id of the request (CA-...) that the failed service blocked: Doable tells the
+// Doable team when that request is a chat's and the service is a key service.
 //
 // The serving session can use every tool with no permission check, and Claude in Chrome, so that it can open a page in
 // this machine's Chrome, for example the link of a sign-up mail from the request's test inbox. Only the rules of its
@@ -1983,8 +1985,9 @@ export async function service(action, options, env, print = console.log, mask = 
   } else if (action === "check") {
     for (const line of await checkServiceNow(dir, { id: options.id, folder: config.folder, env, mask })) print(line);
   } else if (action === "result") {
-    const result = saveResult(dir, { id: options.id, ok: options.ok, note: options.note });
-    print(`Saved the result of ${options.id} (${result.ok ? "OK" : "failed"}). The helper takes it at its next round, in 30 seconds or less.`);
+    const result = saveResult(dir, { id: options.id, ok: options.ok, note: options.note, request: options.request });
+    const what = result.ok ? "OK" : result.request === null ? "failed" : `failed; it blocked the request ${result.request}`;
+    print(`Saved the result of ${options.id} (${what}). The helper takes it at its next round, in 30 seconds or less.`);
   } else fail("Use service save, remove, list, show, check or result.");
 }
 
@@ -2011,7 +2014,7 @@ const COMMAND_OPTIONS = {
   "service list": ["--machine"],
   "service show": ["--machine", "--id"],
   "service check": ["--machine", "--id"],
-  "service result": ["--machine", "--id", "--ok", "--failed", "--note"],
+  "service result": ["--machine", "--id", "--ok", "--failed", "--note", "--request"],
 };
 const KNOWN_OPTIONS = new Set(Object.values(COMMAND_OPTIONS).flat());
 // The options that take no value: the result of `service result`.
@@ -2056,6 +2059,7 @@ export function parseArgs(argv) {
     else if (name === "--command") options.command = value;
     else if (name === "--look") options.look = value;
     else if (name === "--note") options.note = value;
+    else if (name === "--request") options.request = value;
     else if (name === "--pid-file") options.pidFile = value;
     else if (name === "--auto-update") options.autoUpdate = onOrOff(name, value);
     else if (name === "--page") options.page = onOrOff(name, value);
