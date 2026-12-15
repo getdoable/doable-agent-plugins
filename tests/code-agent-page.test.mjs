@@ -2939,6 +2939,20 @@ test("on a machine with two sessions each data route reads the logs of the sessi
   const reloaded = await scriptPage(t, m, "#requests&name=mac-mini-1.session-2");
   assert.deepEqual(rowIds(reloaded), ["CA-BBBBB2"]);
 
+  // Doable sets 3, then 1 while the session in slot 2 still runs: the page shows three slots, then slot 2 until its
+  // session ends.
+  const names = async () => (await data("/data.json")).sessions.map((session) => session.label);
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, sessions: 3 }));
+  assert.deepEqual(await names(), ["Session 1", "Session 2", "Session 3"]);
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, sessions: 1 }));
+  const dispatcher = { format: 1, plugin: "0.8.5", pid: 0, started_at: null, state: "all_slots_busy", state_since: null, state_detail: null, last_wait: null, other_work: null };
+  const running = { request_id: "CA-BBBBB2", state: "running", session: 2, starts: 1, why: "new" };
+  writeFileSync(join(m.dir, "dispatcher.json"), JSON.stringify({ ...dispatcher, requests: [running] }));
+  assert.deepEqual(await names(), ["Session 1", "Session 2"]);
+  writeFileSync(join(m.dir, "dispatcher.json"), JSON.stringify({ ...dispatcher, requests: [] }));
+  assert.deepEqual(await names(), ["Session 1"]);
+
   // Contrast: a machine with one session shows no switch, and reads with no name.
   const single = machine(t, "mac-mini-9");
   turnOn(t, single);

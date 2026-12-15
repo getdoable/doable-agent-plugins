@@ -200,7 +200,7 @@ const configOf = (dir) => JSON.parse(readFileSync(join(dir, "config.json"), "utf
 const NOT_STARTED = 'The code agent "mac-mini-1": not started (DOABLE_CODE_AGENT_NO_LAUNCH is set).';
 // What setup, start and status say of the sessions of "mac-mini-1" with no --sessions (README, "Sessions").
 const SESSIONS_LINE =
-  'Sessions: 2 at the same time, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. To change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").';
+  'Sessions: 2 at the same time, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable\'s Settings > Code agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").';
 const KEEP_CHROME_OPEN =
   "It uses Claude in Chrome: keep Chrome open on this machine with the Claude in Chrome extension connected.";
 // The note of a machine on which the person chose no Chrome in Claude Code.
@@ -2618,7 +2618,7 @@ test("the stop-page step of this release ends a page whose command line is the o
 // ---------------------------------------------------------------------------------------------------------------------
 
 const sessionsLine = (which) =>
-  `Sessions: ${which}, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. To change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").`;
+  `Sessions: ${which}, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable's Settings > Code agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").`;
 
 test("with no --sessions the dispatcher runs up to 2 sessions at the same time, all under the machine's name; setup and start take 1 to 4, and status shows the last activity of each slot", () => {
   const m = machine();
@@ -2660,6 +2660,24 @@ test("with no --sessions the dispatcher runs up to 2 sessions at the same time, 
   const before = run();
   assert.throws(() => start("mac-mini-1", m.env, () => {}), /config\.json holds the sessions 9, which is not a whole number from 1 to 4/);
   assert.equal(run(), before);
+});
+
+test("Doable's number of sessions: start prints the number that the dispatcher's first wait got, and status shows a session that still runs in a slot above the number", async (t) => {
+  const m = await servedMachine(t, { wait: { status: 200, body: { ...NO_REQUEST, sessions: 3 } } });
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
+  const atStart = m.launched((print) => start("mac-mini-1", m.launching, print, { sessions: 4 }));
+  assert.equal(atStart.at(-1), sessionsLine("3 at the same time"), atStart.join("\n"));
+  stop("mac-mini-1", m.launching, () => {});
+  // Doable then set 1 while the session in slot 2 works.
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...configOf(m.dir), sessions: 1 }));
+  const entry = { request_id: "ca-1", session: 2, state: "running", starts: 1, claimed_at: "2026-12-09T09:58:00.000Z", session_started_at: "2026-12-09T09:58:01.000Z" };
+  writeFileSync(join(m.dir, "dispatcher.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(m.dir, "dispatcher.json"), "utf8")), requests: [entry], other_work: null }));
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  assert.ok(lines.includes(sessionsLine("1 at a time")), lines.join("\n"));
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("Slot ")),
+    ["Slot 1: free.", "Slot 2: the session of ca-1 (start 1 of 3, running since 2026-12-09T09:58:01.000Z)."],
+  );
 });
 
 test("a machine name of 64 characters is set up with the default sessions: all sessions serve under the machine's name", () => {

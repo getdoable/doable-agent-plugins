@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -106,7 +106,8 @@ function machine(t, { sessions = 2, effort = "xhigh", capabilities = CAPABILITIE
   return { base, folder, dir, claude: claudePath, config, env };
 }
 
-// The answers of Doable MCP's three routes.
+// The answers of Doable MCP's three routes. An answer of the wait has no `sessions` key unless a test gives one, as from a
+// Doable MCP that does not know the number.
 const stateOf = (id, status, { cancel = false } = {}) => ({ status: 200, json: { id, status, machine: MACHINE, cancel_requested: cancel }, why: null });
 const working = (id) => stateOf(id, "working");
 const waitAnswer = (fields = {}) => ({ status: 200, json: { request: null, capabilities_missing: false, update: null, restart: null, service_work: null, ...fields }, why: null });
@@ -134,8 +135,8 @@ function fakeDoable(clock) {
         done(answer);
       }
     },
-    wait({ waitSeconds, capabilities, effort }) {
-      calls.push({ route: "wait", at: clock.now(), waitSeconds, capabilities, effort });
+    wait({ waitSeconds, capabilities, effort, sessions }) {
+      calls.push({ route: "wait", at: clock.now(), waitSeconds, capabilities, effort, sessions });
       if (queued.length > 0) return Promise.resolve(queued.shift());
       return new Promise((done) => {
         open = done;
@@ -268,6 +269,19 @@ const markers = (folder) =>
     .filter((event) => event.type === "doable_dispatch");
 const sessionIdOf = (session) => session.args[session.args.indexOf("--session-id") + 1];
 
+// The result event with which a session ends its output: `modelUsage` gives the four counts of each model ([input,
+// output, cache read, cache write]), the subagents' too, and `usage` only the main loop's.
+function resultEvent(sessionId, models) {
+  const modelUsage = Object.fromEntries(
+    Object.entries(models).map(([model, [inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens]]) => [
+      model,
+      { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, webSearchRequests: 0, costUSD: 1.5, contextWindow: 200000 },
+    ]),
+  );
+  return `${JSON.stringify({ type: "result", subtype: "success", is_error: false, num_turns: 9, result: "Done.", session_id: sessionId, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage })}\n`;
+}
+const usageLines = (m) => readFileSync(join(m.dir, "usage.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+
 function requestPrompt(m, id, why) {
   const part1 = [
     `The dispatcher of the code agent "${MACHINE}" started this session for one Doable request.`,
@@ -295,8 +309,8 @@ test("a new request: the dispatcher writes its entry, holds it, and starts a ses
   const d = dispatcherOf(m);
   d.doable.give(requestGiven("CA-7K2M9Q"));
   await d.to(5 * SECOND);
-  // The first wait returns at once and carries the capability summary and the effort.
-  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh" }]);
+  // The first wait returns at once and carries the capability summary, the effort and the number of slots.
+  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 1 }]);
   assert.deepEqual(d.doable.holdsOf("CA-7K2M9Q"), [{ route: "hold", at: T0 + 5 * SECOND, id: "CA-7K2M9Q", effort: "xhigh" }]);
   const [session] = d.sessions.started;
   const sessionId = sessionIdOf(session);
@@ -834,6 +848,105 @@ test("Doable asks for another effort: config.json gets it and the next session r
   await d.stop();
 });
 
+test("Doable asks for 3 sessions in place of 2, then for 1: the next request gets a third session, no session ends, and no new one starts above the number", async (t) => {
+  const [a, b, c] = ["CA-7K2M9Q", "CA-8K2M9Q", "CA-9K2M9Q"];
+  const { m, d } = await withFirstSession(t, a);
+  const sessionsOfConfig = () => JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8")).sessions;
+  const slots = () => d.sessions.started.map((session) => session.env.DOABLE_CODE_AGENT_SESSION);
+  // Doable gives the new number next to a request: both sessions run, and a third slot is free for the next request.
+  d.doable.give(waitAnswer({ sessions: 3, request: { id: b, status: "working", machine: MACHINE, cancel_requested: false } }));
+  await d.to(10 * SECOND);
+  assert.deepEqual(slots(), ["1", "2"]);
+  assert.equal(sessionsOfConfig(), 3);
+  assert.deepEqual(d.doable.waits().map((call) => call.sessions), [2, 2, 3]);
+  d.doable.give(requestGiven(c));
+  await d.to(15 * SECOND);
+  assert.deepEqual(slots(), ["1", "2", "3"]);
+  assert.deepEqual([a, b, c].map((id) => entryOf(m, id).state), ["running", "running", "running"]);
+
+  // The first session asks a question and ends, so a wait opens: its answer asks for one session.
+  d.doable.answerHolds(a, stateOf(a, "needs_answer"));
+  d.sessions.started[0].end(0);
+  await d.to(20 * SECOND);
+  d.doable.give(waitAnswer({ sessions: 1 }));
+  await d.to(25 * SECOND);
+  assert.equal(sessionsOfConfig(), 1);
+  assert.deepEqual([entryOf(m, b).state, entryOf(m, c).state, saved(m).state], ["running", "running", "all_slots_busy"]);
+  // The question gets its answer: slot 1 has no session, but two run, then one: the request gets its session only when
+  // none runs.
+  d.doable.answerHolds(a, working(a));
+  for (const [index, id] of [[1, b], [2, c]]) {
+    await d.to((index + 1) * MINUTE);
+    assert.equal(d.sessions.started.length, 3);
+    assert.equal(entryOf(m, a).state, "waits_for_slot");
+    d.doable.answerHolds(id, stateOf(id, "done"));
+    d.sessions.started[index].end(0);
+  }
+  await d.to(3 * MINUTE + 5 * SECOND);
+  assert.deepEqual(slots(), ["1", "2", "3", "1"]);
+  assert.equal(d.doable.waits().length, 4);
+  assert.deepEqual(d.sessions.started.flatMap((session) => session.signals), []);
+  assert.deepEqual(
+    logLines(m.dir).filter((line) => line.startsWith("Doable asked")),
+    [
+      "Doable asked for 3 sessions at the same time (Settings > Code agent) in place of 2: the dispatcher runs up to 3 from now, and no session ends.",
+      "Doable asked for 1 session at the same time (Settings > Code agent) in place of 3: the dispatcher runs up to 1 from now, and no session ends.",
+    ],
+  );
+  await d.stop();
+});
+
+test("a number of sessions that this release does not know: one line, the dispatcher keeps its own number and still takes requests; no number, or its own, changes nothing", async (t) => {
+  const m = machine(t);
+  const config = readFileSync(join(m.dir, "config.json"), "utf8");
+  const d = dispatcherOf(m);
+  // The answer of a Doable MCP that does not know the number, then this machine's own number.
+  d.doable.give(waitAnswer());
+  await d.to(5 * SECOND);
+  d.doable.give(waitAnswer({ sessions: 2 }));
+  await d.to(10 * SECOND);
+  assert.ok(!logLines(m.dir).some((line) => line.startsWith("Doable asked")));
+  d.doable.give(waitAnswer({ sessions: 8 }));
+  await d.to(15 * SECOND);
+  d.doable.give(waitAnswer({ sessions: 8, request: { id: "CA-7K2M9Q", status: "working", machine: MACHINE, cancel_requested: false } }));
+  await d.to(20 * SECOND);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "running");
+  assert.deepEqual(d.doable.waits().map((call) => call.sessions), [2, 2, 2, 2, 2]);
+  assert.equal(readFileSync(join(m.dir, "config.json"), "utf8"), config);
+  assert.deepEqual(
+    logLines(m.dir).filter((line) => line.startsWith("Doable asked")),
+    [`Doable asked for 8 sessions at the same time, which this plugin (${RELEASE}) does not know: the dispatcher goes on with 2. Update the plugin (README, "Self-update").`],
+  );
+  await d.stop();
+});
+
+test("the tokens of each session that ended go to usage.jsonl: the newest result event's, over all its models; a session with no result event adds no line, and lines older than 8 days go", async (t) => {
+  const day = 24 * 60 * MINUTE;
+  const line = (age, id) => ({ at: new Date(T0 - age).toISOString(), session_id: id, input: 1, output: 1, cache_read: 1, cache_write: 1 });
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q");
+  writeFileSync(join(m.dir, "usage.jsonl"), [line(8 * day, "old"), line(7 * day, "kept")].map((one) => `${JSON.stringify(one)}\n`).join(""));
+  const id = sessionIdOf(session);
+  // Two turns of the session (the second count holds the first), then a tool's output that quotes another session's event.
+  appendFileSync(session.logFile, resultEvent(id, { opus: [10, 20, 3000, 400] }));
+  appendFileSync(session.logFile, resultEvent(id, { opus: [12, 25, 5000, 600], haiku: [100, 7, 0, 50] }));
+  appendFileSync(session.logFile, `${JSON.stringify({ type: "user", session_id: id, tool_use_result: resultEvent("another", { opus: [9, 9, 9, 9] }) })}\n`);
+  await d.to(2 * MINUTE);
+  session.end(0);
+  await d.to(2 * MINUTE + 5 * SECOND);
+  const expected = [line(7 * day, "kept"), { at: new Date(T0 + 2 * MINUTE + 5 * SECOND).toISOString(), session_id: id, input: 112, output: 32, cache_read: 5000, cache_write: 650 }];
+  assert.deepEqual(usageLines(m), expected);
+  assert.equal(statSync(join(m.dir, "usage.jsonl")).mode & 0o777, 0o600);
+  // The next session is stopped before its end: its output has no result event.
+  const next = d.sessions.started.at(-1);
+  assert.notEqual(sessionIdOf(next), id);
+  appendFileSync(next.logFile, `${JSON.stringify({ type: "assistant", session_id: sessionIdOf(next) })}\n`);
+  next.end(null, "SIGTERM");
+  await d.to(4 * MINUTE);
+  assert.match(logLines(m.dir).join("\n"), /the serving session ended with code 143/);
+  assert.deepEqual(usageLines(m), expected);
+  await d.stop();
+});
+
 test("service work: the file as it came and one service session; no second one while it runs", async (t) => {
   const m = machine(t);
   const d = dispatcherOf(m);
@@ -877,7 +990,7 @@ test("with no capability summary, a summary session starts with the first wait; 
     ].join("\n\n"),
   );
   assert.equal(markers(m.dir)[0].work, "capability_summary");
-  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: null, effort: "xhigh" }]);
+  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2 }]);
   writeFileSync(join(m.dir, "capabilities.txt"), `${CAPABILITIES}\n`);
   session.end(0);
   await d.to(5 * SECOND);
@@ -966,6 +1079,14 @@ test("a dispatcher's start takes over the sessions that still run, by pid or by 
   );
   mkdirSync(join(m.dir, "requests", "CA-BBBBB2"), { recursive: true });
   mkdirSync(join(m.dir, "requests", "CA-GONE99"), { recursive: true });
+  // The ended session gave its tokens while no dispatcher ran. The log of the one that runs holds an earlier session's.
+  writeFileSync(join(m.dir, "session.jsonl"), resultEvent(randomUUID(), { opus: [9, 9, 9, 9] }));
+  // The ended one's output is larger than the longest text that Node can hold (a file with a hole, so it takes no space).
+  mkdirSync(join(m.dir, "sessions", "2"), { recursive: true });
+  const deadLog = join(m.dir, "sessions", "2", "session.jsonl");
+  writeFileSync(deadLog, "");
+  truncateSync(deadLog, 600 * 1024 * 1024);
+  appendFileSync(deadLog, `\n${resultEvent(deadId, { opus: [1, 2, 3, 4] })}`);
   const d = dispatcherOf(m);
   await d.to(0);
   assert.deepEqual(
@@ -983,6 +1104,8 @@ test("a dispatcher's start takes over the sessions that still run, by pid or by 
   assert.deepEqual(logLines(join(m.dir, "sessions", "2"))[0], "the serving session ended, exit code not known");
   assert.equal(d.sessions.started[0].prompt, requestPrompt(m, "CA-BBBBB2", whyAgain(2)));
   assert.equal(entryOf(m, "CA-BBBBB2").session, 2);
+  const deadTokens = { at: new Date(T0).toISOString(), session_id: deadId, input: 1, output: 2, cache_read: 3, cache_write: 4 };
+  assert.deepEqual(usageLines(m), [deadTokens]);
   // A notes folder of a request that left dispatcher.json is deleted.
   assert.equal(existsSync(join(m.dir, "requests", "CA-GONE99")), false);
   assert.ok(existsSync(join(m.dir, "requests", "CA-BBBBB2")));
@@ -993,6 +1116,8 @@ test("a dispatcher's start takes over the sessions that still run, by pid or by 
   assert.equal(logLines(m.dir).at(-3), "the serving session ended, exit code not known");
   assert.equal(d.sessions.started.length, 2);
   assert.equal(d.sessions.started[1].prompt, requestPrompt(m, "CA-AAAAA1", whyAgain(2)));
+  // It ended with no result event: the earlier session's tokens are not its own.
+  assert.deepEqual(usageLines(m), [deadTokens]);
   await d.stop();
 });
 
@@ -1156,7 +1281,7 @@ test("a dispatcher whose config.json an older release wrote (no effort, sessions
   const d = dispatcherOf(m);
   d.doable.give(requestGiven("CA-7K2M9Q"));
   await d.to(5 * SECOND);
-  assert.deepEqual(d.doable.waits()[0], { route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh" });
+  assert.deepEqual(d.doable.waits()[0], { route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 2 });
   const [session] = d.sessions.started;
   assert.deepEqual(session.args, sessionLine(["--effort", "xhigh"], sessionIdOf(session)));
   assert.equal(logLines(m.dir).at(-1), "the session runs at the effort xhigh");
@@ -1291,6 +1416,7 @@ test("the dispatch command starts a real session through the real startSession; 
   assert.equal(wait.headers["x-doable-machine"], MACHINE);
   assert.equal(wait.headers["x-doable-plugin-version"], RELEASE);
   assert.equal(wait.headers["x-doable-code-agent-effort"], "xhigh");
+  assert.equal(wait.headers["x-doable-code-agent-sessions"], "1");
   assert.deepEqual(JSON.parse(wait.body), { wait_seconds: 0, capabilities: CAPABILITIES });
   first.child.kill("SIGTERM");
   const code = await new Promise((done) => first.child.once("exit", (exitCode) => done(exitCode)));

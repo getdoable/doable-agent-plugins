@@ -4,11 +4,11 @@
 // for Doable's requests under the machine's one name and starts one session of Claude Code for each request, in the
 // bypass permission mode (no permission check) with Claude in Chrome. The start script runs the dispatcher and starts it
 // again when it ends; it is kept awake on a Mac, and started at login by launchd on a Mac. The machine serves
-// `sessions` requests at the same time (2 unless setup or start got `--sessions N`; README, "Sessions"): the
-// dispatcher's slots. A person runs `setup` (the README's "Always on"), then `status`, `stop`, `start` and `remove`.
-// `start` writes the start script again with the plugin release that runs it, so a plugin update, then `stop` and
-// `start`, gives the machine the new release. Fixed code does these steps, not the model: they must be the same on
-// every machine.
+// `sessions` requests at the same time (2 unless setup or start got `--sessions N`, or Doable's Settings > Code agent
+// sets a number for the organization; README, "Sessions"): the dispatcher's slots. A person runs `setup` (the README's
+// "Always on"), then `status`, `stop`, `start` and `remove`. `start` writes the start script again with the plugin
+// release that runs it, so a plugin update, then `stop` and `start`, gives the machine the new release. Fixed code does
+// these steps, not the model: they must be the same on every machine.
 //
 // Self-update (on unless setup or start got `--auto-update off`) runs only when Doable asks. Doable asks in the answer
 // of the dispatcher's wait for a request (its `update`): the dispatcher then takes no new request, and when no session
@@ -222,10 +222,10 @@ const PAGE_END_S = 10;
 const RETIRED_POLICY_FILE = join(".doable", ["code-agent", "md"].join("."));
 // The sessions that run at the same time on a machine, the dispatcher's slots (README, "Sessions"): each serves one
 // request, so the machine serves this many requests at once, all under the machine's one name in Doable. A config.json
-// with no `sessions` (a setup of plugin 0.6.10 or older, or one with no --sessions) means DEFAULT_SESSIONS; setup and
-// start take 1 to MAX_SESSIONS.
+// with no `sessions` (a setup of plugin 0.6.10 or older, or one with no --sessions) means DEFAULT_SESSIONS; setup,
+// start and Doable's number for the organization, which the dispatcher writes to config.json, are 1 to MAX_SESSIONS.
 export const DEFAULT_SESSIONS = 2;
-const MAX_SESSIONS = 4;
+export const MAX_SESSIONS = 4;
 // Plugin 0.7.0 named a machine's session K (2 and up) in Doable with the machine's name, this, and K. Doable gives a
 // request that a machine holds to any call under the machine's name, and it counts such a name as one more session of
 // that machine, so no machine may have a name that ends so: checkMachine refuses it (SESSION_NAME).
@@ -275,10 +275,19 @@ export function sessionsOf(config) {
   return config.sessions;
 }
 
+// How many slots `status` and the page show: the `count` of config.json, or up to the highest slot whose session still
+// runs. Doable can set a lower number while more sessions run, and no session ends then.
+function shownSlots(dir, count) {
+  const file = join(dir, DISPATCHER_FILE);
+  if (!existsSync(file)) return count;
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  return Math.max(count, ...[...saved.requests, saved.other_work].map((one) => one?.session ?? 0));
+}
+
 // What setup, start and status say of the sessions.
 function sessionsWords(machine, count) {
   const which = count === 1 ? "1 at a time" : `${count} at the same time`;
-  return `Sessions: ${which}, all under the name "${machine}" in Doable: the dispatcher starts one session for each request. To change it, run stop, then start --machine ${machine} --sessions <1 to ${MAX_SESSIONS}> (README, "Sessions").`;
+  return `Sessions: ${which}, all under the name "${machine}" in Doable: the dispatcher starts one session for each request. Doable's Settings > Code agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine ${machine} --sessions <1 to ${MAX_SESSIONS}> (README, "Sessions").`;
 }
 
 export function launchdLabel(machine) {
@@ -1332,7 +1341,8 @@ export function setup(options, env, print = console.log, mask = maskBasic) {
   print(chromeNote(chosen));
   printStart(seen, dir, print, selfUpdateOf(config));
   print(`Its files are in ${dir} (the key is in ${join(dir, "env")}, readable only by you).`);
-  print(sessionsWords(machine, sessionsOf(config)));
+  // config.json again: the dispatcher's first wait can have brought Doable's number for the organization.
+  print(sessionsWords(machine, sessionsOf(machineConfig(dir))));
   print(SELF_UPDATE_WORDS[selfUpdateOf(config)](machine));
   print(pageWords(machine, pageOf(config), look));
   print(`Status: node ${SCRIPT} status --machine ${machine}`);
@@ -1389,7 +1399,8 @@ export function start(machine, env, print = console.log, { autoUpdate, page, pag
   print(`The code agent "${machine}": ${how}.`);
   print(chromeNote(chosen));
   printStart(seen, dir, print, selfUpdateOf(config));
-  print(sessionsWords(machine, sessionsOf(config)));
+  // config.json again: the dispatcher's first wait can have brought Doable's number for the organization.
+  print(sessionsWords(machine, sessionsOf(machineConfig(dir))));
   // A changed choice says what it does now; `status` and the page always show it. A page that does not run is said
   // with no option too.
   if (autoUpdate !== undefined) print(SELF_UPDATE_WORDS[selfUpdateOf(config)](machine));
@@ -1436,10 +1447,9 @@ export function pageSetting(machine, env) {
   return { on: page.on, address: pageAddress(page.port) };
 }
 
-// The page's key of each slot of the machine, from its config.json (sessionsOf, sessionNames): the page shows one at a
-// time.
+// The page's key of each slot of the machine (shownSlots, sessionNames): the page shows one at a time.
 export function sessionsSetting(machine, env) {
-  return sessionNames(machine, sessionsOf(setupConfig(machine, env)));
+  return sessionNames(machine, shownSlots(serviceDir(env, machine), sessionsOf(setupConfig(machine, env))));
 }
 
 // What `status` says about the page, with the code agent's `state` (serviceState). service.log and page.log say why the
@@ -1532,14 +1542,15 @@ export function status(machine, env, print = console.log) {
   print(effortWords(effortOf(config)));
   const sessions = sessionsOf(config);
   print(sessionsWords(machine, sessions));
-  for (const line of dispatcherLines(dir, machine, sessions)) print(masked(line));
+  const slots = shownSlots(dir, sessions);
+  for (const line of dispatcherLines(dir, machine, slots)) print(masked(line));
   const asked = askedRelease(dir);
   if (asked !== null) {
     print(`Doable asked for the plugin ${asked} at ${statSync(join(dir, UPDATE_ASKED)).mtime.toISOString()}: service.log says what the dispatcher did.`);
   }
-  for (let slot = 1; slot <= sessions; slot += 1) {
+  for (let slot = 1; slot <= slots; slot += 1) {
     const session = join(sessionDir(dir, slot), "session.jsonl");
-    const whose = sessions === 1 ? "" : ` of slot ${slot}`;
+    const whose = slots === 1 ? "" : ` of slot ${slot}`;
     if (existsSync(session)) print(`Last activity${whose}: ${statSync(session).mtime.toISOString()} (${session}).`);
   }
   const log = join(dir, "service.log");

@@ -9,6 +9,52 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.5] - 2026-12-15
+
+Doable's Settings > Code agent can now set how many sessions each machine of the organization runs at the same time (1
+to 4). The number reaches an Always on machine with no `stop` and `start`, and wins over `--sessions`. While Settings >
+Code agent has no number, each machine keeps its own, as before.
+
+An Always on machine also tells Doable how much of its Claude plan is used, and the tokens that the code agent's own
+sessions used. Settings > Code agent shows both to the organization's members and to the Doable team.
+
+### Added
+
+- With each wait for a request, the dispatcher sends the number of its slots (the `X-Doable-Code-Agent-Sessions`
+  header). When the answer gives another number (`sessions`), the dispatcher writes it to `config.json` and goes on with
+  it at once, and `service.log` says so. An answer with a higher number can also give a request or service work. No
+  session ends: with a higher number, the next request gets a session in a new slot; with a lower one, the sessions that
+  run go on to their end, and no new one starts while that many or more run.
+- A number that this release does not know (not a whole number from 1 to 4) gives one line in `service.log`: the
+  dispatcher keeps its own number and still takes requests.
+- The helper reads how much of the Claude plan is used, at its start and every 10 minutes, with Claude Code's local
+  command `/usage` on the login of the machine's sessions. The read makes no model request. The report gets each window
+  of the plan (the week, the 5 hours, a week of one model): its percent, its reset as Claude Code writes it, and the
+  time of the read. The rest of the command's text never leaves the machine and goes to no log.
+- The dispatcher keeps the tokens of each session that ended in `usage.jsonl` of the machine's folder, for 8 days. The
+  report gets their sums over the last 24 hours and the last 7 days.
+- The helper reads and sends this (`claude_usage`) only while Doable's last answer said `takes_claude_usage: true`. A
+  report that Doable refuses with 422 turns it off until an answer says it again.
+
+### Changed
+
+- `setup`, `start` and `status` say that Doable's Settings > Code agent can set the number and then wins over
+  `--sessions`. `setup` and `start` print the number that the dispatcher's first wait got.
+- `status` and the code agent's page also show a slot above the number while its session still runs.
+- README and PRIVACY say what the report holds of the Claude plan and the tokens, and who sees it.
+- With a Doable MCP that does not know the number, 0.8.5 works as 0.8.4: no answer gives a number. With a Doable server
+  that does not take the Claude plan usage, the helper reads none and sends none. A machine gets 0.8.5 by an update by
+  hand or by Claude Code's auto-update of the marketplace (then `stop` and `start`), or by self-update when Doable asks
+  for 0.8.5 or a later release.
+
+### Known limits
+
+- The dispatcher waits for requests only while a slot is free, so on a machine whose slots are all busy, a new number
+  comes when a session ends.
+- When a feature admin takes the number out of Settings > Code agent, the machine keeps the last number that it got,
+  until the next `start --sessions`.
+- A session that was stopped before its end gives no count of its tokens, so the sums leave it out.
+
 ## [0.8.4] - 2026-12-14
 
 The Doable team hears about a key service only when a chat needs it and cannot get it. When a request finds a

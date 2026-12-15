@@ -902,6 +902,162 @@ test("a report that fails writes one line to service.log at most once in 10 minu
   assert.match(readServiceState(offline.dir).report_problem.words, /could not be reached/);
 });
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The Claude plan usage and the tokens
+// ---------------------------------------------------------------------------------------------------------------------
+
+const WEEK_RESET = "Dec 19 at 8am (America/Los_Angeles)";
+// The text of Claude Code's `/usage`: the windows of the plan, then a part about the person that never leaves the
+// machine, with lines that look almost like a window's.
+const USAGE_TEXT = `You are currently using your subscription to power your Claude Code usage
+
+Current session: 12% used · 29m of 5h · resets Dec 15 at 4pm (America/Los_Angeles)
+Current week (all models): 85% used · day 4 of 7 · resets ${WEEK_RESET}
+Current week (Fable): 29% used · resets ${WEEK_RESET}
+
+What's contributing to your limits usage?
+  /acme-payroll-fix: 40% used · resets never
+  Current week (acme-agent): 9% used by acme-agent · 3 sessions
+  Current week (\`acme-code\`): 8% used
+  Current session: 7% used · resets acme never
+  Current session acme-habit: 31% used`;
+const LIMITS = [
+  { window: "five_hours", model: null, used_percent: 12, resets: "Dec 15 at 4pm (America/Los_Angeles)" },
+  { window: "week", model: null, used_percent: 85, resets: WEEK_RESET },
+  { window: "week", model: "Fable", used_percent: 29, resets: WEEK_RESET },
+];
+const NO_TOKENS = { sessions: 0, input: 0, output: 0, cache_read: 0, cache_write: 0 };
+
+// A fake `claude` of the machine `m`: it writes its arguments, environment and standard input to the folder `calls`,
+// then gives `answer` (its JSON) and ends with `code`. `read(helper)` waits until the helper's read ended.
+function fakeClaude(m) {
+  const calls = join(m.base, "calls");
+  mkdirSync(calls);
+  const claude = join(m.base, "claude");
+  const file = (name) => join(calls, name);
+  writeFileSync(
+    claude,
+    `#!/bin/sh\ncd '${calls}'\necho run >> runs\nfor one in "$@"; do echo "[$one]"; done > args\nenv > env\ncat > stdin\necho "acme-stderr" >&2\ncat answer\nexit "$(cat code)"\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8")), claude, path: "/usr/bin:/bin:/sessions/bin" }));
+  const fake = {
+    runs: () => (existsSync(file("runs")) ? readFileSync(file("runs"), "utf8").trim().split("\n").length : 0),
+    wrote: (name) => readFileSync(file(name), "utf8"),
+    answer(json, code = 0) {
+      writeFileSync(file("answer"), JSON.stringify(json));
+      writeFileSync(file("code"), `${code}`);
+    },
+  };
+  fake.answer({ type: "result", subtype: "success", is_error: false, num_turns: 0, total_cost_usd: 0, result: USAGE_TEXT });
+  return fake;
+}
+
+// A round, and the end of the read of the Claude plan's usage that it started, if it started one.
+async function roundAndRead(m, helper, ms) {
+  await roundAt(m, helper, ms);
+  await helper.planReading;
+}
+
+test("while Doable takes it, each report has the windows of the Claude plan and the tokens of the sessions: only the percent lines of Claude Code's answer leave the machine, read every 10 minutes with the sessions' login", async (t) => {
+  let takes;
+  const doable = await fakeDoable(t, () => ({ status: 200, json: { told: [], check_now: [], ...(takes === undefined ? {} : { takes_claude_usage: takes }) } }));
+  const m = machine(t, doable.url);
+  m.env = { ...m.env, HOME: join(m.base, "login"), ANTHROPIC_API_KEY: "anthropic-key-not-used" };
+  const claude = fakeClaude(m);
+  const ended = (hours, input) => `${JSON.stringify({ at: at(T0 - hours * HOUR), session_id: `s-${hours}`, input, output: 2, cache_read: 3000, cache_write: 400 })}\n`;
+  writeFileSync(join(m.dir, "usage.jsonl"), `${ended(8 * 24 - 1, 1000)}${ended(6 * 24, 100)}${ended(23, 10)}${ended(1, 1)}`);
+  const helper = helperOf(m);
+  // An older Doable: no read, and no key in the report.
+  await roundAndRead(m, helper, 0);
+  takes = true;
+  await roundAndRead(m, helper, MINUTE);
+  assert.equal(claude.runs(), 1);
+  assert.ok(doable.requests.every((request) => !("claude_usage" in request.body)));
+  // The read ended: the next round reports it, with no wait for the report of each minute.
+  await roundAndRead(m, helper, MINUTE + 30 * 1000);
+  assert.deepEqual(doable.requests[2].body, {
+    services: [],
+    tell: [],
+    claude_usage: {
+      limits: LIMITS,
+      limits_read_at: at(T0 + MINUTE),
+      tokens: {
+        last_24_hours: { sessions: 2, input: 11, output: 4, cache_read: 6000, cache_write: 800 },
+        last_7_days: { sessions: 3, input: 111, output: 6, cache_read: 9000, cache_write: 1200 },
+      },
+    },
+  });
+  // The command, with an empty standard input, the sessions' PATH and login, and no API key.
+  assert.equal(claude.wrote("args"), ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""].map((one) => `[${one}]\n`).join(""));
+  assert.equal(claude.wrote("stdin"), "");
+  const env = claude.wrote("env");
+  assert.ok(env.includes(`HOME=${join(m.base, "login")}\n`) && env.includes("PATH=/usr/bin:/bin:/sessions/bin\n"), env);
+  assert.ok(!/ANTHROPIC_API_KEY|DOABLE_API_KEY/.test(env), env);
+  // The next read is 10 minutes after the last one.
+  await roundAndRead(m, helper, 10 * MINUTE + 30 * 1000);
+  assert.equal(claude.runs(), 1);
+  await roundAndRead(m, helper, 11 * MINUTE);
+  assert.equal(claude.runs(), 2);
+  // The rest of the answer is in no report and in no file of the machine.
+  await roundAndRead(m, helper, 12 * MINUTE);
+  const kept = readdirSync(m.dir).map((name) => join(m.dir, name)).filter((file) => statSync(file).isFile()).map((file) => readFileSync(file, "utf8"));
+  for (const text of [...doable.requests.map((request) => request.text), ...kept]) assert.ok(!/acme|contributing|subscription/.test(text), text);
+});
+
+test("a report with the Claude plan usage that Doable refuses with 422 turns it off, and its reads too, until an answer takes it again", async (t) => {
+  let status = 200;
+  let takes = true;
+  const doable = await fakeDoable(t, () => (status === 200 ? { status, json: { told: [], check_now: [], takes_claude_usage: takes } } : { status, json: { detail: "refused" } }));
+  const m = machine(t, doable.url);
+  const claude = fakeClaude(m);
+  const helper = helperOf(m);
+  await roundAndRead(m, helper, 0);
+  status = 422;
+  await roundAndRead(m, helper, MINUTE);
+  // Doable was rolled back: it takes the next report, which has no such key, and its answer does not say that it takes it.
+  [status, takes] = [200, undefined];
+  await roundAndRead(m, helper, 2 * MINUTE);
+  await roundAndRead(m, helper, 12 * MINUTE);
+  assert.equal(claude.runs(), 1);
+  takes = true;
+  await roundAndRead(m, helper, 13 * MINUTE);
+  assert.equal(claude.runs(), 2);
+  await roundAndRead(m, helper, 14 * MINUTE);
+  assert.deepEqual(doable.requests.map((request) => "claude_usage" in request.body), [false, true, false, false, false, true]);
+});
+
+test("a read of the Claude plan's usage that fails keeps the last one with its time; an answer with a turn or a cost ends the reads until the helper's next start; service.log says each once", async (t) => {
+  const doable = await fakeDoable(t, () => ({ status: 200, json: { told: [], check_now: [], takes_claude_usage: true } }));
+  const m = machine(t, doable.url);
+  const claude = fakeClaude(m);
+  const helper = helperOf(m);
+  const reported = () => doable.requests.at(-1).body.claude_usage;
+  const log = () => (existsSync(join(m.dir, "service.log")) ? readFileSync(join(m.dir, "service.log"), "utf8").trim().split("\n") : []);
+  await roundAndRead(m, helper, 0);
+  for (const minutes of [10, 20]) {
+    claude.answer({ is_error: true, num_turns: 0, total_cost_usd: 0, result: "acme is not signed in" }, 1);
+    await roundAndRead(m, helper, minutes * MINUTE);
+    await roundAndRead(m, helper, (minutes + 1) * MINUTE);
+    assert.deepEqual(reported(), { limits: LIMITS, limits_read_at: at(T0), tokens: { last_24_hours: NO_TOKENS, last_7_days: NO_TOKENS } });
+  }
+  assert.equal(claude.runs(), 3);
+  const failed = "2026-12-01T10:10:00Z the read of the Claude plan's usage failed: exit code 1. The helper reads it again every 10 minutes (README, \"Claude plan usage and tokens\").";
+  assert.deepEqual(log(), [failed]);
+  // A Claude Code that takes "/usage" as a prompt: its answer is no read of the plan, also with a percent line in it.
+  // With verbose output on, Claude Code gives the list of all events.
+  claude.answer([{ type: "system", subtype: "init" }, { type: "result", is_error: false, num_turns: 1, total_cost_usd: 0.02, result: USAGE_TEXT.replaceAll("85%", "99%") }]);
+  await roundAndRead(m, helper, 30 * MINUTE);
+  await roundAndRead(m, helper, 41 * MINUTE);
+  await roundAndRead(m, helper, 52 * MINUTE);
+  assert.equal(claude.runs(), 4);
+  assert.deepEqual(reported().limits, LIMITS);
+  assert.equal(log().length, 2);
+  assert.match(log()[1], /^2026-12-01T10:30:00Z this Claude Code \(.*\/claude\) sends "\/usage" to a model: the helper does not read the Claude plan's usage again until its next start\./);
+  await roundAndRead(m, helperOf(m), 53 * MINUTE);
+  assert.equal(claude.runs(), 5);
+});
+
 // A port of this computer on which nothing listens.
 async function closedPort() {
   const server = createServer();

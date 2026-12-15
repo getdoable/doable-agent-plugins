@@ -20,6 +20,8 @@
 //   dispatcher makes the folder and deletes it when the request leaves dispatcher.json.
 // - service-work.json: Doable's service work, as it came, for the service session.
 // - capabilities.txt: the capability summary that a session writes; the dispatcher sends it to Doable.
+// - usage.jsonl: the tokens of each session that ended, one line for each (code-agent-usage.mjs); the helper reports
+//   their sums to Doable.
 // - The slot folders, as plugin 0.7.0's session folders: the machine's folder for slot 1, sessions/K/ for slot K. Each
 //   holds session.jsonl (the output of its sessions, with one marker line before each start) and service.log (the lines
 //   of its sessions).
@@ -40,6 +42,7 @@ import {
   CODE_AGENT_EFFORTS,
   LOG_MAX_BYTES,
   MACHINE_OWN_EFFORT,
+  MAX_SESSIONS,
   NEW_START_SCRIPT,
   NO_EFFORT_OPTION,
   PLUGIN_SERVER,
@@ -59,6 +62,7 @@ import {
   sessionsOf,
   writeConfig,
 } from "./code-agent-service.mjs";
+import { USAGE_FILE, sessionTokens, usageWith } from "./code-agent-usage.mjs";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -106,6 +110,8 @@ const CALL_LIMIT_MS = 30 * 1000;
 const CAPABILITIES_CHARS = 600;
 // How much of a session's output the dispatcher reads for its init line.
 const INIT_READ_BYTES = 1024 * 1024;
+// How much of the end of an ended session's output the dispatcher reads for its newest result event.
+const TOKENS_READ_BYTES = 4 * 1024 * 1024;
 
 // A request id as Doable gives it: it names a folder of the machine.
 const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
@@ -222,16 +228,17 @@ export const realClock = {
 // The real calls to Doable MCP for the machine of `dir`, with the organization API key of `env` (the start script reads
 // it from the env file). Each call returns { status, json, why }: the HTTP status and the answer's JSON (null when it is
 // not JSON), or status null and why when Doable MCP gave no answer. The effort header is sent only with an effort (a
-// Claude Code with no --effort sends none).
+// Claude Code with no --effort sends none), and the sessions header only by a wait.
 export function doableClient({ dir, env }) {
   const config = machineConfig(dir);
   const target = reportTarget(config.pluginDir || PLUGIN_ROOT);
   const origin = new URL(target.url).origin;
   const key = env.DOABLE_API_KEY;
   if (!key) fail("DOABLE_API_KEY is not set in the dispatcher's environment: the start script reads it from the machine's env file.");
-  async function post(path, body, limitMs, effort) {
+  async function post(path, body, limitMs, effort, sessions = null) {
     const headers = { Authorization: `Bearer ${key}`, "X-Doable-Machine": config.machine, "X-Doable-Plugin-Version": target.version };
     if (effort) headers["X-Doable-Code-Agent-Effort"] = effort;
+    if (sessions !== null) headers["X-Doable-Code-Agent-Sessions"] = String(sessions);
     if (body !== undefined) headers["Content-Type"] = "application/json";
     let response;
     let text;
@@ -254,8 +261,8 @@ export function doableClient({ dir, env }) {
     return { status: response.status, json: parseJson(text), why: null };
   }
   return {
-    wait: ({ waitSeconds, capabilities, effort }) =>
-      post("/code-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort),
+    wait: ({ waitSeconds, capabilities, effort, sessions }) =>
+      post("/code-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort, sessions),
     hold: (requestId, { effort }) => post(`/code-agent/requests/${requestId}/hold`, undefined, CALL_LIMIT_MS, effort),
     failed: (requestId, summary, { effort }) => post(`/code-agent/requests/${requestId}/failed`, { summary }, CALL_LIMIT_MS, effort),
   };
@@ -312,6 +319,8 @@ class Dispatcher {
     this.config = machineConfig(dir);
     this.machine = this.config.machine;
     this.slots = sessionsOf(this.config);
+    // Doable's last number of sessions that this release does not know, as service.log has it.
+    this.unknownSessions = null;
     this.version = ownVersion();
     // The requests of dispatcher.json, by id, in the order that the dispatcher took them, and the session of other work.
     this.entries = new Map();
@@ -447,12 +456,14 @@ class Dispatcher {
             entry.session_started_at = iso(this.now());
           }
           if (entry.state === "stopping") entry.stoppingSince = this.now();
-        } else if (entry.state === "stopping") {
-          this.removeEntry(entry);
         } else {
           // Its session ended while no dispatcher ran (or never started): handled as an end, with no exit code.
-          if (entry.state === "running") this.slotLine(entry.session, "the serving session ended, exit code not known");
-          this.sessionEnded(entry, { failedStart: false });
+          this.keepTokens(entry);
+          if (entry.state === "stopping") this.removeEntry(entry);
+          else {
+            if (entry.state === "running") this.slotLine(entry.session, "the serving session ended, exit code not known");
+            this.sessionEnded(entry, { failedStart: false });
+          }
         }
       } else if (["starting", "running", "stopping"].includes(entry.state)) {
         this.sessionEnded(entry, { failedStart: false });
@@ -467,7 +478,10 @@ class Dispatcher {
       const pid = other.pid !== null && runsSession(other.pid, other.session_id) ? other.pid : findSession(other.session_id);
       if (pid !== null) {
         this.other = { work: other.work, session: other.session, session_id: other.session_id, pid, ...this.freshSessionState(), handle: { pid, adopted: true, sessionId: other.session_id } };
-      } else if (other.work === "capability_summary") this.summaryEnded();
+      } else {
+        this.keepTokens({ ...other, ...this.freshSessionState() });
+        if (other.work === "capability_summary") this.summaryEnded();
+      }
     }
     this.removeLeftNotes();
     this.summaryPending = !existsSync(join(this.dir, CAPABILITIES_FILE)) && this.other?.work !== "capability_summary";
@@ -557,6 +571,7 @@ class Dispatcher {
       const handle = entry.handle;
       if (handle === null || !this.processEnded(handle)) continue;
       this.slotLine(entry.session, this.endWords(handle));
+      this.keepTokens(entry);
       if (entry.state === "stopping") {
         this.removeEntry(entry);
         continue;
@@ -565,10 +580,20 @@ class Dispatcher {
     }
     if (this.other !== null && this.processEnded(this.other.handle)) {
       this.slotLine(this.other.session, this.endWords(this.other.handle));
+      this.keepTokens(this.other);
       const work = this.other.work;
       this.other = null;
       if (work === "capability_summary") this.summaryEnded();
     }
+  }
+
+  // The line of usage.jsonl for a session that ended (a request's or other work's): the tokens that its own output gives.
+  // A session that gave no count, for example one that was stopped, adds none. Only the end of the output is read: its
+  // newest result event is there, and Node cannot hold an output of more than 512 MB as one text.
+  keepTokens({ session, session_id, outputFrom }) {
+    const log = join(this.slotDir(session), "session.jsonl");
+    const tokens = sessionTokens(outputAfter(log, Math.max(outputFrom, sizeOf(log) - TOKENS_READ_BYTES)), session_id);
+    if (tokens !== null) writeAtomic(join(this.dir, USAGE_FILE), usageWith(this.dir, session_id, tokens, this.now()));
   }
 
   processEnded(handle) {
@@ -873,7 +898,7 @@ class Dispatcher {
     const waitSeconds = this.firstWait ? 0 : WAIT_SECONDS;
     this.firstWait = false;
     this.waitOpen = true;
-    this.call(() => this.doable.wait({ waitSeconds, capabilities, effort: carried.effort }), { isWait: true, withCapabilities: capabilities !== null }).then(
+    this.call(() => this.doable.wait({ waitSeconds, capabilities, effort: carried.effort, sessions: this.slots }), { isWait: true, withCapabilities: capabilities !== null }).then(
       (answer) => {
         this.waitAnswer = { answer, carried };
       },
@@ -883,8 +908,8 @@ class Dispatcher {
     );
   }
 
-  // What a wait's answer asks for: a request (rule: hold it when the dispatcher has it, else take it), a newer plugin, a
-  // new effort, service work, and the capability summary again.
+  // What a wait's answer asks for: another number of sessions at the same time, a request (rule: hold it when the
+  // dispatcher has it, else take it), a newer plugin, a new effort, service work, and the capability summary again.
   async waitAnswered({ answer, carried }) {
     if (answer.kind === "blocked") return;
     const json = answer.json;
@@ -900,6 +925,7 @@ class Dispatcher {
     if (answer.kind !== "ok") return;
     if (carried.capabilities !== null) this.sendCapabilities = false;
     if (json.capabilities_missing === true) this.sendCapabilities = this.capabilitiesText() !== null;
+    if (json.sessions !== null && json.sessions !== undefined) this.sessionsAsked(json.sessions);
     if (json.request !== null && json.request !== undefined) this.takeRequest(json.request);
     if (json.update !== null && json.update !== undefined) this.updateAsked(json.update.version);
     else if (json.restart !== null && json.restart !== undefined) this.restartAsked(json.restart.effort, carried.effort);
@@ -1002,6 +1028,24 @@ class Dispatcher {
     this.effortNow();
   }
 
+  // The organization's number of sessions at the same time (Doable's Settings > Code agent), which Doable gives when it
+  // is not the number that the wait sent: config.json gets it, and the slots are that many from now. No session ends:
+  // with fewer slots than sessions that run, no new one starts until fewer run (freeSlot). With a number that this
+  // release does not know, the dispatcher keeps its own number and goes on, and service.log says so once.
+  sessionsAsked(sessions) {
+    if (sessions === this.slots) return;
+    if (!Number.isInteger(sessions) || sessions < 1 || sessions > MAX_SESSIONS) {
+      const asked = String(sessions).slice(0, 40);
+      if (asked === this.unknownSessions) return;
+      this.unknownSessions = asked;
+      this.line(`Doable asked for ${asked} sessions at the same time, which this plugin (${this.version}) does not know: the dispatcher goes on with ${this.slots}. Update the plugin (README, "Self-update").`);
+      return;
+    }
+    writeConfig(this.dir, { ...machineConfig(this.dir), sessions });
+    this.line(`Doable asked for ${sessions} session${sessions === 1 ? "" : "s"} at the same time (Settings > Code agent) in place of ${this.slots}: the dispatcher runs up to ${sessions} from now, and no session ends.`);
+    this.slots = sessions;
+  }
+
   // Doable asks for service work: one service session in a free slot, when no other work runs; else Doable asks again.
   serviceWork(work) {
     if (this.other !== null || this.exitCode !== null) return;
@@ -1066,11 +1110,14 @@ class Dispatcher {
     return text.length >= 1 && text.length <= CAPABILITIES_CHARS ? text : null;
   }
 
-  // The lowest slot with no session, or null. A slot is also busy while sessions/K/loop.pid names a loop of plugin 0.7.0
-  // that still serves (`run.sh --session K`): it serves under its own name until Doable asks it to update.
+  // The lowest slot with no session, or null. While as many sessions run as there are slots, none is free, also when
+  // one of them runs in a slot above the number (sessionsAsked). A slot is also busy while sessions/K/loop.pid names a
+  // loop of plugin 0.7.0 that still serves (`run.sh --session K`): it serves under its own name until Doable asks it to
+  // update.
   freeSlot() {
     const busy = new Set([...this.entries.values()].filter((entry) => entry.handle !== null || entry.state === "starting").map((entry) => entry.session));
     if (this.other !== null) busy.add(this.other.session);
+    if (busy.size >= this.slots) return null;
     for (let slot = 1; slot <= this.slots; slot += 1) {
       if (!busy.has(slot) && !this.olderLoopRuns(slot)) return slot;
     }
