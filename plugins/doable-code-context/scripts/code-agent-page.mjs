@@ -10,9 +10,9 @@
 // plugin 0.7.0's name of that session in Doable).
 //
 // The process that the start script runs (`--pid-file`) is also the helper of code-agent-service-checks.mjs: it checks
-// the services and reports them to Doable MCP, the one call of this process on the network. With the page off, the
-// start script runs it with `--port off`: the helper alone, with no server. A page that a person runs by hand runs no
-// helper.
+// the services and reports them to Doable MCP, with how much of the machine's Claude plan is used: the one call of this
+// process on the network. With the page off, the start script runs it with `--port off`: the helper alone, with no
+// server. A page that a person runs by hand runs no helper.
 //
 // The page reads /data.json every 5 seconds: the session's state, the request in progress and one short line of each
 // request. It reads the rest only for the part that the person opens: one request (/request.json?id=CA-...), a page of
@@ -1456,8 +1456,8 @@ function dispatcherView(dir) {
 }
 
 // The data of each session of one machine (README, "Sessions"), made at the first read of that session. The sessions
-// are those of config.json at each read: from plugin 0.8.0, the dispatcher's slots, whose folders keep the names of
-// plugin 0.7.0's sessions as the routes' keys.
+// are those of config.json at each read, and a higher one while it still runs after Doable set a lower number: from
+// plugin 0.8.0, the dispatcher's slots, whose folders keep the names of plugin 0.7.0's sessions as the routes' keys.
 export class MachineData {
   constructor({ machine, env, now = Date.now, byService = false }) {
     this.options = { machine, env, now, byService };

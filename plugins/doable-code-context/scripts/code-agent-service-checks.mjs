@@ -14,7 +14,8 @@
 // - service-state.json, written only by the helper: each service's state, since when, its last check, its note and its
 //   failed checks in a row; the tells that Doable has not taken yet, with the blocked tells in a list of their own
 //   (`blocked_tells`: a plugin of 0.8.3 or older keeps that list and never sends it); whether Doable's last answer took
-//   blocked tells (`takes_blocked`); and the helper's last report.
+//   blocked tells (`takes_blocked`) and the Claude plan usage (`takes_claude_usage`); the last read of the Claude plan's
+//   usage (`plan_limits`, `plan_limits_read_at`); and the helper's last report.
 // - service-results/<id>.json, written only by `service result` (the serving session), by a rename: {"ok", "note",
 //   "at", "request"}. `request` is the id of the request that a failed service blocked, else null (a file of 0.8.3 or
 //   older has no `request`: it reads as null). It holds only the service's newest result, and the helper applies each
@@ -43,16 +44,25 @@
 // the origin of the address in the plugin's .mcp.json) with the organization API key of the machine's env file. It
 // holds each service's id, label, description, kind, state, since, last check and note, and the tells: never a
 // command, the look words or a check's output. Doable's answer names the tells that it took (`told`), the script checks
-// that a person asked to run again (`check_now`), and whether it takes blocked tells (`takes_blocked`; an older Doable
-// does not send it).
+// that a person asked to run again (`check_now`), and whether it takes blocked tells (`takes_blocked`) and the Claude
+// plan usage (`takes_claude_usage`); an older Doable does not send these two.
 //
-// This module imports no other script of the plugin: code-agent-service.mjs and code-agent-page.mjs import it.
+// The Claude plan usage and the tokens (code-agent-usage.mjs): while Doable's last answer said `takes_claude_usage:
+// true`, the helper reads the plan's usage from the machine's Claude Code at its start and every 10 minutes, beside its
+// rounds, and each report has `claude_usage`: the last read with its time, and the tokens of the code agent's own
+// sessions. An older Doable refuses a whole report with that key (422): the helper then leaves it out, as it does with
+// the blocked tells.
+//
+// Of the plugin's scripts, this module imports only code-agent-usage.mjs: code-agent-service.mjs and
+// code-agent-page.mjs import this one.
 
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { PLAN_USAGE_ARGS, planUsage, tokensByTime } from "./code-agent-usage.mjs";
 
 // Any Doable API key: `status` and the page mask each one, and the `service` command refuses a text that holds one.
 export const ANY_DOABLE_KEY = /sk-doable-[A-Za-z0-9_-]+/;
@@ -93,6 +103,11 @@ const REPORT_LIMIT_MS = 30 * 1000;
 const PROBLEM_LINE_EVERY_MS = 10 * 60 * 1000;
 const STILL_FAILED_EVERY_MS = 24 * 60 * 60 * 1000;
 const BLOCKED_TELL_FOR_MS = 60 * 60 * 1000;
+// A read of the Claude plan's usage every 10 minutes, for at most 90 seconds, and how much of its output the helper
+// reads (a longer output is cut, and then it is no JSON).
+const PLAN_READ_EVERY_MS = 10 * 60 * 1000;
+const PLAN_READ_LIMIT_MS = 90 * 1000;
+const PLAN_OUTPUT_CHARS = 1024 * 1024;
 // A script service fails after this many failed checks in a row; one passed check makes it OK.
 const FAILS_TO_FAIL = 2;
 // How much of a check's output checks.log keeps, and how large checks.log grows before the helper empties it.
@@ -259,14 +274,25 @@ export function removeService(dir, id) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 function emptyState() {
-  return { services: {}, tells: [], blocked_tells: [], takes_blocked: false, reported_at: null, report_problem: null };
+  return {
+    services: {},
+    tells: [],
+    blocked_tells: [],
+    takes_blocked: false,
+    takes_claude_usage: false,
+    plan_limits: [],
+    plan_limits_read_at: null,
+    reported_at: null,
+    report_problem: null,
+  };
 }
 
 // What the helper wrote last: each service's state ({ kind, state, since, checked_at, note, fails_in_a_row,
 // last_still_failed_at, result_at }), the tells that Doable has not taken yet ({ id, event, at }), the blocked tells
 // that Doable has not taken yet ({ id, event: "blocked", at, request }), whether Doable's last answer took blocked
-// tells, the time of the last report that Doable took, and the last report's problem ({ at, words }) while the reports
-// fail. A file of 0.8.3 or older has no blocked tells and does not say whether Doable takes them (it reads as false).
+// tells and the Claude plan usage, the last read of that usage, the time of the last report that Doable took, and the
+// last report's problem ({ at, words }) while the reports fail. A file of an older release lacks the keys that came
+// after it: they read as none, and as a Doable that takes neither.
 export function readServiceState(dir) {
   const file = join(dir, STATE_FILE);
   if (!existsSync(file)) return emptyState();
@@ -525,22 +551,22 @@ function killGroup(pid) {
   }
 }
 
-// Runs one script check: `/bin/sh -c <command>` in `folder`, with `env` less DOABLE_API_KEY, for at most `limitMs`. At
-// the limit, its process group is killed, so that a command that hangs leaves nothing behind. Returns { ok, note,
-// output }: the note is fixed words (`exit code <n>`, or `no answer in <n> s`), and the output is its last
-// OUTPUT_CHARS characters, not masked. `running` holds the process ids of the checks that run, for the helper's stop.
-export function runScriptCheck(command, { folder, env, limitMs = CHECK_LIMIT_MS, running = new Set() }) {
-  const { DOABLE_API_KEY: _key, ...checkEnv } = env;
+// Runs `command` with `args` in `folder` and with `env`, with an empty standard input, for at most `limitMs`. At the
+// limit, its process group is killed, so that a command that hangs leaves nothing behind. Returns { note, output }: the
+// note is null for exit code 0, else fixed words (`exit code <n>`, or `no answer in <n> s`); the output is its last
+// `keepChars` characters, with its standard error only when `errors`. `running` holds the process ids of the commands
+// that run, for the helper's stop.
+function runLimited(command, args, { folder, env, limitMs, running, keepChars, errors }) {
   return new Promise((done, failed) => {
-    const child = spawn("/bin/sh", ["-c", command], { cwd: folder, env: checkEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd: folder, env, detached: true, stdio: ["ignore", "pipe", errors ? "pipe" : "ignore"] });
     let output = "";
     let timedOut = false;
     let settled = false;
     const keep = (chunk) => {
-      output = (output + chunk).slice(-4 * OUTPUT_CHARS);
+      output = (output + chunk).slice(-keepChars);
     };
     child.stdout.setEncoding("utf8").on("data", keep);
-    child.stderr.setEncoding("utf8").on("data", keep);
+    child.stderr?.setEncoding("utf8").on("data", keep);
     running.add(child.pid);
     const timer = setTimeout(() => {
       timedOut = true;
@@ -559,13 +585,37 @@ export function runScriptCheck(command, { folder, env, limitMs = CHECK_LIMIT_MS,
     child.once("close", (code, signal) => {
       if (settled) return;
       end();
-      const tail = output.slice(-OUTPUT_CHARS);
-      if (timedOut) done({ ok: false, note: `no answer in ${limitMs / 1000} s`, output: tail });
-      else if (code === 0) done({ ok: true, note: null, output: tail });
-      // A check that a signal ended: its code as a shell gives it, 128 and the signal's number.
-      else done({ ok: false, note: `exit code ${code ?? 128 + constants.signals[signal]}`, output: tail });
+      if (timedOut) done({ note: `no answer in ${limitMs / 1000} s`, output });
+      else if (code === 0) done({ note: null, output });
+      // A command that a signal ended: its code as a shell gives it, 128 and the signal's number.
+      else done({ note: `exit code ${code ?? 128 + constants.signals[signal]}`, output });
     });
   });
+}
+
+// Runs one script check: `/bin/sh -c <command>` in `folder`, with `env` less DOABLE_API_KEY, for at most `limitMs`
+// (runLimited). Returns { ok, note, output }: the output is its last OUTPUT_CHARS characters, not masked.
+export async function runScriptCheck(command, { folder, env, limitMs = CHECK_LIMIT_MS, running = new Set() }) {
+  const { DOABLE_API_KEY: _key, ...checkEnv } = env;
+  const { note, output } = await runLimited("/bin/sh", ["-c", command], { folder, env: checkEnv, limitMs, running, keepChars: OUTPUT_CHARS, errors: true });
+  return { ok: note === null, note, output };
+}
+
+// One read of the Claude plan's usage with the machine's `claude`, in the folder and with the environment of its
+// sessions, so with the same Claude login. As a session, it gets no ANTHROPIC_API_KEY, and it needs no DOABLE_API_KEY.
+// Returns what planUsage returns; a run that failed is a problem too.
+async function readPlanUsage({ claude, folder, env, running }) {
+  const { DOABLE_API_KEY: _key, ANTHROPIC_API_KEY: _anthropicKey, ...readEnv } = env;
+  let run;
+  try {
+    run = await runLimited(claude, PLAN_USAGE_ARGS, { folder, env: readEnv, limitMs: PLAN_READ_LIMIT_MS, running, keepChars: PLAN_OUTPUT_CHARS, errors: false });
+  } catch (error) {
+    // The command could not start (for example its file is gone): a failed read, as one with no answer.
+    return { problem: `claude could not start (${error.code ?? error.message})` };
+  }
+  const read = planUsage(run.output);
+  // A run that failed can have gone to a model too.
+  return run.note === null || read.sentToModel ? read : { problem: run.note };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -608,8 +658,8 @@ function detailOf(text) {
   return `: ${detail.length > 300 ? `${detail.slice(0, 300)}…` : detail}`;
 }
 
-// The answer of a report ({ told, check_now, takes_blocked }: two lists of strings, and a boolean that an older Doable
-// does not send, read as false), or null for another answer.
+// The answer of a report ({ told, check_now, takes_blocked, takes_claude_usage }: two lists of strings, and two
+// booleans that an older Doable does not send, read as false), or null for another answer.
 function reportAnswer(text) {
   let answer;
   try {
@@ -620,9 +670,9 @@ function reportAnswer(text) {
   }
   const strings = (list) => Array.isArray(list) && list.every((item) => typeof item === "string");
   if (!strings(answer?.told) || !strings(answer?.check_now)) return null;
-  const takesBlocked = Object.hasOwn(answer, "takes_blocked") ? answer.takes_blocked : false;
-  if (typeof takesBlocked !== "boolean") return null;
-  return { told: answer.told, check_now: answer.check_now, takes_blocked: takesBlocked };
+  const { told, check_now, takes_blocked = false, takes_claude_usage = false } = answer;
+  if (typeof takes_blocked !== "boolean" || typeof takes_claude_usage !== "boolean") return null;
+  return { told, check_now, takes_blocked, takes_claude_usage };
 }
 
 // The helper of one machine: every 30 seconds it reads services.json, applies the session's new results, runs the
@@ -644,7 +694,18 @@ export class ServiceHelper {
     const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
     this.folder = config.folder;
     this.target = reportTarget(config.pluginDir || PLUGIN_ROOT);
+    // The claude command and the PATH of the machine's sessions.
+    this.claude = config.claude;
+    this.path = config.path;
     this.running = new Set();
+    // The reads of the Claude plan's usage: when the last one started, the one that runs now (a promise) or null, what a
+    // read gave until the next round takes it, why the last one failed or null, and whether they are off because this
+    // Claude Code sent "/usage" to a model.
+    this.planReadAt = null;
+    this.planReading = null;
+    this.planRead = null;
+    this.planProblem = null;
+    this.planReadsOff = false;
     this.lastReportAt = null;
     this.reportPending = false;
     this.lastProblemLineAt = null;
@@ -658,7 +719,7 @@ export class ServiceHelper {
     this.tick();
   }
 
-  // Ends the rounds and each script check that runs.
+  // Ends the rounds, each script check that runs, and the read of the Claude plan's usage.
   stop() {
     this.stopped = true;
     clearTimeout(this.timer);
@@ -693,12 +754,46 @@ export class ServiceHelper {
     changed = (await this.runChecks(services.filter((service) => service.kind === "script" && isDue(state.services[service.id], now)), state)) || changed;
     changed = remind(state, this.now()) || changed;
     changed = dropLateBlocked(state, this.now()) || changed;
+    if (this.planRead !== null) {
+      Object.assign(state, this.planRead);
+      this.planRead = null;
+      changed = true;
+    }
     if (changed) writeServiceState(this.dir, state);
     // Only after the state holds their tells: a round that fails before this point leaves the files for the next one.
     for (const { file } of blocked) rmSync(file);
     if (changed || this.reportPending || this.lastReportAt === null || this.now() - this.lastReportAt >= REPORT_EVERY_MS) {
       await this.report(services, state, true);
     }
+    if (state.takes_claude_usage) this.startPlanRead();
+  }
+
+  // Starts a read of the Claude plan's usage when none runs and the last one started 10 minutes ago or more. The round
+  // does not wait for it.
+  startPlanRead() {
+    if (this.planReadsOff || this.planReading !== null) return;
+    if (this.planReadAt !== null && this.now() - this.planReadAt < PLAN_READ_EVERY_MS) return;
+    this.planReadAt = this.now();
+    this.planReading = this.readPlan().finally(() => {
+      this.planReading = null;
+    });
+  }
+
+  // One read of the Claude plan's usage. The next round takes the windows that it gave, and reports them. After a read
+  // that failed, the last one stays, with its time, and service.log says why, once while the reason stays the same. A
+  // Claude Code that sent "/usage" to a model gets no more reads until the helper's next start. No line of service.log
+  // holds a text of the answer.
+  async readPlan() {
+    const read = await readPlanUsage({ claude: this.claude, folder: this.folder, env: { ...this.env, PATH: this.path }, running: this.running });
+    if (this.stopped) return;
+    if (read.limits !== undefined) this.planRead = { plan_limits: read.limits, plan_limits_read_at: iso(this.now()) };
+    else if (read.sentToModel) {
+      this.planReadsOff = true;
+      this.logLine(`this Claude Code (${this.claude}) sends "/usage" to a model: the helper does not read the Claude plan's usage again until its next start. Update Claude Code, then run stop and start (README, "Claude plan usage and tokens").`);
+    } else if (read.problem !== this.planProblem) {
+      this.logLine(`the read of the Claude plan's usage failed: ${read.problem}. The helper reads it again every 10 minutes (README, "Claude plan usage and tokens").`);
+    }
+    this.planProblem = read.problem ?? null;
   }
 
   // Runs the script checks of `services` at the same time, and records each one. Returns whether any ran.
@@ -725,22 +820,27 @@ export class ServiceHelper {
     appendFileSync(file, `${logTime(at)} ${service.id}: ${result.ok ? "OK" : result.note}. Its output: ${output}\n`, { mode: 0o600 });
   }
 
-  // Sends the report under the machine's name. On Doable's answer: drops the tells that it took, and keeps whether it
-  // takes blocked tells. When `withCheckNow`, runs the script checks that the answer names in `check_now` (a person's
-  // "Check again") at once and reports again. A report that fails is tried again at the next round, and service.log
-  // says why, at most once in 10 minutes.
+  // Sends the report under the machine's name, with the Claude plan usage and the tokens while Doable's last answer took
+  // them. On Doable's answer: drops the tells that it took, and keeps whether it takes blocked tells and that usage.
+  // When `withCheckNow`, runs the script checks that the answer names in `check_now` (a person's "Check again") at once
+  // and reports again. A report that fails is tried again at the next round, and service.log says why, at most once in
+  // 10 minutes.
   async report(services, state, withCheckNow) {
     this.lastReportAt = this.now();
     if (this.env.DOABLE_CODE_AGENT_NO_REPORT) return;
+    const body = reportBody(services, state);
+    if (state.takes_claude_usage) {
+      body.claude_usage = { limits: state.plan_limits, limits_read_at: state.plan_limits_read_at, tokens: tokensByTime(this.dir, this.now()) };
+    }
     let answer;
     try {
-      answer = await this.send(reportBody(services, state), this.machine);
+      answer = await this.send(body, this.machine);
     } catch (error) {
       if (!(error instanceof ReportFailed)) throw error;
       this.reportPending = true;
-      // Doable refused the report's form: an older Doable, or one rolled back, refuses a blocked tell so. The next
-      // report goes without the blocked tells, until an answer says that Doable takes them again.
-      if (error.status === 422) state.takes_blocked = false;
+      // Doable refused the report's form: an older Doable, or one rolled back, refuses a blocked tell and the Claude plan
+      // usage so. The next report goes without them, until an answer says that Doable takes them again.
+      if (error.status === 422) Object.assign(state, { takes_blocked: false, takes_claude_usage: false });
       state.report_problem = { at: iso(this.now()), words: this.mask(error.message) };
       writeServiceState(this.dir, state);
       this.problemLine(`the service report to Doable failed: ${error.message}. The helper sends it again at its next round, in 30 seconds (README, "Services").`);
@@ -751,6 +851,7 @@ export class ServiceHelper {
     state.tells = state.tells.filter((tell) => !told.has(tellKey(tell)));
     state.blocked_tells = state.blocked_tells.filter((tell) => !told.has(tellKey(tell)));
     state.takes_blocked = answer.takes_blocked;
+    state.takes_claude_usage = answer.takes_claude_usage;
     state.reported_at = iso(this.now());
     state.report_problem = null;
     writeServiceState(this.dir, state);
@@ -801,8 +902,13 @@ export class ServiceHelper {
     const now = this.now();
     if (this.lastProblemLineAt !== null && now - this.lastProblemLineAt < PROBLEM_LINE_EVERY_MS) return false;
     this.lastProblemLineAt = now;
-    appendFileSync(join(this.dir, SERVICE_LOG), `${logTime(now)} ${this.mask(words)}\n`);
+    this.logLine(words);
     return true;
+  }
+
+  // One masked line in service.log.
+  logLine(words) {
+    appendFileSync(join(this.dir, SERVICE_LOG), `${logTime(this.now())} ${this.mask(words)}\n`);
   }
 }
 
