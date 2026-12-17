@@ -99,10 +99,6 @@ const PERSON_WAIT_MS = 1800 * 1000;
 // short dark wake takes no new request.
 const LATE_TICK_MS = 30 * 1000;
 const AWAKE_BEFORE_WAIT_MS = 45 * 1000;
-// A 404 about a request counts only after 5 minutes of 404s (a qa-backend that just started loads its chats); the
-// dispatcher holds the request every 20 seconds meanwhile.
-const NOT_FOUND_HOLD_EVERY_MS = 20 * 1000;
-const NOT_FOUND_FINAL_MS = 300 * 1000;
 // The time limits of the calls to Doable MCP: the wait lasts up to 50 seconds at Doable.
 const WAIT_LIMIT_MS = 75 * 1000;
 const CALL_LIMIT_MS = 30 * 1000;
@@ -506,7 +502,6 @@ class Dispatcher {
     return {
       handle: null,
       nextHoldAt: 0,
-      notFoundSince: null,
       stoppingSince: null,
       ended: null,
       failing: false,
@@ -717,28 +712,26 @@ class Dispatcher {
   }
 
   holdInterval(entry) {
-    if (entry.notFoundSince !== null) return NOT_FOUND_HOLD_EVERY_MS;
     return entry.state === "waits_for_answer" ? ANSWER_HOLD_EVERY_MS : HOLD_EVERY_MS;
   }
 
   // One hold of the request, and what its answer means (one table for each state of the request): working and not
   // cancelled, go on; needs_answer, the request waits for its answer (while no session runs); cancelled or a 409, it is
-  // not this machine's any more; a 404 counts after 5 minutes of 404s. A failed call changes nothing: the hold comes
-  // again when calls go out again.
+  // not this machine's any more; a 404, Doable holds it no more. A failed call changes nothing: the hold comes again
+  // when calls go out again.
+  // A 404 is final at once. While a Doable server that just started loads its chats, it answers 503 for a request that no
+  // loaded chat holds (a failed call here), so a 404 comes only once it has loaded them: a direct request is gone after
+  // a restart, and a chat's request whose chat did not load comes back to the queue when its lease runs out, for this
+  // machine's next wait. Holding it longer keeps its slot, and no wait opens meanwhile: Doable then sees no session of
+  // the organization and refuses each new direct ask (409 no_session): 8 minutes of refused asks on 2026-12-16.
   async hold(entry) {
     const answer = await this.call(() => this.doable.hold(entry.request_id, { effort: this.headerEffort() }));
     if (answer.kind === "blocked" || answer.kind === "failed" || answer.kind === "refused") return;
     entry.last_hold_at = iso(this.now());
     if (answer.kind === "not_found") {
-      if (entry.notFoundSince === null) entry.notFoundSince = this.now();
-      if (this.now() - entry.notFoundSince >= NOT_FOUND_FINAL_MS) {
-        await this.notHeld(entry, `Doable has not found it for 5 minutes (${detailOf(answer.json)})`);
-        return;
-      }
-      entry.nextHoldAt = this.now() + NOT_FOUND_HOLD_EVERY_MS;
+      await this.notHeld(entry, `Doable does not hold it any more (${detailOf(answer.json)})`);
       return;
     }
-    entry.notFoundSince = null;
     if (answer.kind === "conflict") {
       await this.notHeld(entry, `Doable says: ${detailOf(answer.json)}`);
       return;
@@ -1064,7 +1057,7 @@ class Dispatcher {
   async startWaiting() {
     for (const entry of [...this.entries.values()]) {
       if (!this.mayStartSessions()) return;
-      if (!this.entries.has(entry.request_id) || entry.state !== "waits_for_slot" || entry.ended !== null || entry.failing || entry.notFoundSince !== null) continue;
+      if (!this.entries.has(entry.request_id) || entry.state !== "waits_for_slot" || entry.ended !== null || entry.failing) continue;
       if (this.freeSlot() === null) return;
       if (entry.workingTick !== this.tickNo) await this.hold(entry);
       if (!this.entries.has(entry.request_id) || entry.state !== "waits_for_slot" || entry.workingTick !== this.tickNo || entry.ended !== null || entry.failing) continue;
@@ -1279,17 +1272,14 @@ class Dispatcher {
   // ---- Sleep ----
 
   // A tick came late: the computer slept. Each request is held at once (which takes it back at Doable), no new wait
-  // opens for 45 seconds, and the time limits of the sessions and the 5 minutes of 404s start again from the wake.
+  // opens for 45 seconds, and the time limits of the sessions start again from the wake.
   woke(lateMs) {
     const now = this.now();
     this.line(`the computer slept (the dispatcher's tick came ${Math.round(lateMs / 1000)} seconds late): the dispatcher holds each request now, and waits 45 seconds before it waits for requests.`);
     this.sleepPauseUntil = now + AWAKE_BEFORE_WAIT_MS;
     const sessions = [...this.entries.values()].filter((entry) => entry.handle !== null);
     if (this.other !== null) sessions.push(this.other);
-    for (const entry of this.entries.values()) {
-      entry.nextHoldAt = now;
-      if (entry.notFoundSince !== null) entry.notFoundSince = now;
-    }
+    for (const entry of this.entries.values()) entry.nextHoldAt = now;
     for (const session of sessions) {
       session.lastOutputAt = now;
       session.limitFrom = now;
