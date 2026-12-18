@@ -293,13 +293,12 @@ by the first item that fits:
   agent routes. It is an older Doable, or Doable MCP points at another server. Tell the person to
   check Doable MCP's server address, and stop.
 - `404` from `update_code_agent_request` (or from `read_code_agent_mail`, when
-  `update_code_agent_request` answers `404` too) about one of your requests: after a restart, Doable
-  answers `404` for a chat's request until that request's chat loads again, and it no longer has a
-  request from a person's Claude Code. Keep the request, and make the same call again for up to 5
-  minutes after the first `404`. Between two tries, keep working on the request when you have
-  work for it, else wait with `sleep 20`. If it still answers `404` after 5 minutes, drop the
-  request: stop its work, stop any local server you started for it, write the line that step 5 of
-  "Serve one request" asks for, and go back to the loop.
+  `update_code_agent_request` answers `404` too) about one of your requests: Doable no longer holds
+  it (a restart drops a request from a person's Claude Code; while a restarted Doable still loads
+  its chats it answers `503`, not `404`). Drop the request at once: stop its work, stop any local
+  server you started for it, write the line that step 5 of "Serve one request" asks for, and go
+  back to the loop. Do not try it again: if Doable holds it again later, it comes back through the
+  loop.
 
 ## Serve one request
 

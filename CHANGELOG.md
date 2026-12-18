@@ -9,6 +9,22 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.8.6] - 2026-12-17
+
+A request that Doable no longer holds is dropped at once, and the machine takes new requests again right away.
+
+### Changed
+
+- A `404` with Doable's detail on a hold ends the request at once (`service.log`: "Doable does not hold it any
+  more"); a running session of the request stops. Before, the dispatcher held it every 20 seconds for 5 minutes. A
+  restarted Doable answers `503` while it loads its chats, so a `404` comes only after that: a direct request is gone
+  after a restart, and a chat's request whose chat did not load goes back to the queue when its lease runs out.
+  While the dispatcher held a lost request, it kept its slot and opened no wait, so Doable saw no session of the
+  organization and refused each new direct ask (`409 no_session`): on 2026-12-16 an asker was refused for 8
+  minutes after a deploy.
+- The `doable-code-agent` skill drops a request at its first `404` from `update_code_agent_request`, in place of
+  trying again for 5 minutes.
+
 ## [0.8.5] - 2026-12-15
 
 Doable's Settings > Code agent can now set how many sessions each machine of the organization runs at the same time (1

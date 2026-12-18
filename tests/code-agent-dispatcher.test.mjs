@@ -553,33 +553,39 @@ test("a cancel while the request waits for its answer, and one while it waits fo
   }
 });
 
-test("a 404 with Doable's detail counts only after 5 minutes of 404s, held every 20 s; a 200 in that time keeps the request", async (t) => {
+test("a 404 with Doable's detail ends the request at once, also after 503s, and the next wait opens", async (t) => {
   const { m, d } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
-  d.doable.answerHolds("CA-7K2M9Q", stateOf("CA-7K2M9Q", "needs_answer"));
+  // A Doable server that restarts answers 503 while it loads its chats: a failed call, the request stays and waits for its
+  // slot, and no wait opens.
+  d.doable.answerHolds("CA-7K2M9Q", refused(503, "doable_unavailable: Doable loads its chats"));
   await d.to(5 * MINUTE);
   d.sessions.started[0].end(0);
   await d.to(5 * MINUTE + 5 * SECOND);
-  const notFound = refused(404, "not_found: no request CA-7K2M9Q");
-  // The next hold (30 s later) says 404 for 2 minutes, then needs_answer again: the request stays.
-  d.doable.answerHolds("CA-7K2M9Q", notFound);
-  const first404 = 5 * MINUTE + 35 * SECOND;
-  await d.to(first404 + 2 * MINUTE);
-  assert.deepEqual(
-    d.doable.holdsOf("CA-7K2M9Q").slice(-7).map((call) => call.at - T0 - first404),
-    [0, 20, 40, 60, 80, 100, 120].map((seconds) => seconds * SECOND),
-  );
-  d.doable.answerHolds("CA-7K2M9Q", stateOf("CA-7K2M9Q", "needs_answer"));
-  await d.to(first404 + 2 * MINUTE + 20 * SECOND);
-  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_answer");
-  // The 404s start again: the 5 minutes count from the first of them.
-  d.doable.answerHolds("CA-7K2M9Q", notFound);
-  const again404 = first404 + 2 * MINUTE + 50 * SECOND;
-  await d.to(again404 + 5 * MINUTE - 20 * SECOND);
-  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_answer");
-  await d.to(again404 + 5 * MINUTE);
+  const waits = d.doable.waits().length;
+  await d.to(7 * MINUTE);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_slot");
+  assert.equal(d.doable.waits().length, waits);
+  // Then it has loaded them, and no chat holds the request: the first 404 ends it, and a wait opens.
+  d.doable.answerHolds("CA-7K2M9Q", refused(404, "not_found: no request CA-7K2M9Q"));
+  await d.to(8 * MINUTE + 30 * SECOND);
+  assert.equal(d.doable.holdsOf("CA-7K2M9Q").filter((call) => call.at - T0 > 7 * MINUTE).length, 1);
   assert.equal(saved(m).requests.length, 0);
   assert.equal(existsSync(join(m.dir, "requests", "CA-7K2M9Q")), false);
-  assert.equal(logLines(m.dir).at(-1), "CA-7K2M9Q: Doable has not found it for 5 minutes (not_found: no request CA-7K2M9Q).");
+  assert.equal(logLines(m.dir).filter((line) => line.startsWith("CA-7K2M9Q:")).at(-1), "CA-7K2M9Q: Doable does not hold it any more (not_found: no request CA-7K2M9Q).");
+  assert.ok(d.doable.waits().length > waits);
+  assert.equal(d.sessions.started.length, 1);
+  await d.stop();
+});
+
+test("a 404 on a request whose session runs stops that session", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
+  d.doable.answerHolds("CA-7K2M9Q", refused(404, "not_found: no request CA-7K2M9Q"));
+  await d.to(5 * MINUTE);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "stopping");
+  assert.equal(logLines(m.dir).filter((line) => line.startsWith("CA-7K2M9Q:")).at(-1), "CA-7K2M9Q: Doable does not hold it any more (not_found: no request CA-7K2M9Q). Its session stops.");
+  session.end(0);
+  await d.to(5 * MINUTE + 10 * SECOND);
+  assert.equal(saved(m).requests.length, 0);
   await d.stop();
 });
 
@@ -701,24 +707,6 @@ test("a sleep while a hold waits for Doable's answer is seen at the next tick: n
   assert.deepEqual(session.signals, []);
   assert.equal(saved(m).state, "paused_after_sleep");
   assert.equal(d.doable.holdsOf("CA-7K2M9Q").filter((call) => call.at === wokeAt).length, 1);
-  await d.stop();
-});
-
-test("the 5 minutes of 404s start again after a sleep", async (t) => {
-  const { m, d } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
-  d.doable.answerHolds("CA-7K2M9Q", stateOf("CA-7K2M9Q", "needs_answer"));
-  await d.to(5 * MINUTE);
-  d.sessions.started[0].end(0);
-  await d.to(5 * MINUTE + 5 * SECOND);
-  d.doable.answerHolds("CA-7K2M9Q", refused(404, "not_found: no request CA-7K2M9Q"));
-  // The first 404 comes at 5:35; the computer sleeps 10 minutes after the 404 at 6:35.
-  await d.to(6 * MINUTE + 35 * SECOND);
-  await d.late(10 * MINUTE);
-  const wokeAt = d.clock.now();
-  await d.to(wokeAt - T0 + 5 * MINUTE - 20 * SECOND);
-  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_answer");
-  await d.to(wokeAt - T0 + 5 * MINUTE + 20 * SECOND);
-  assert.equal(saved(m).requests.length, 0);
   await d.stop();
 });
 
