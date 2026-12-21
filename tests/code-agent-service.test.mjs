@@ -9,9 +9,13 @@ import { fileURLToPath } from "node:url";
 
 import { maskSecrets } from "../plugins/doable-code-context/scripts/code-agent-page.mjs";
 import { ServiceHelper } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
+import { hasSignInCheck, signInOf } from "../plugins/doable-code-context/scripts/code-agent-usage.mjs";
 import {
   ASKED_WAIT,
   DEFAULT_PAGE_PORT,
+  addSeat,
+  removeSeat,
+  seatsStatus,
   NEW_SESSION_AT_EFFORT,
   NEW_START_SCRIPT,
   PAGE_NOT_RUNNING,
@@ -73,12 +77,38 @@ const HELP_WITHOUT_EFFORT = `Options:
   --disallowedTools <tools...>          Comma or space-separated list of tool names to deny
   -p, --print                           Print response and exit (the effort level of a session is set with /effort)`;
 
+// What `claude auth status --help` and `claude auth status` of Claude Code 2.1.351 print: its help, and its JSON for a
+// folder with a sign-in (exit code 0) and for one with none (exit code 1).
+const AUTH_STATUS_HELP = `Usage: claude auth status [options]
+
+Show authentication status
+
+Options:
+  -h, --help  Display help for command
+  --json      Output as JSON (default)
+  --text      Output as plain text`;
+const AUTH_SIGNED_IN = JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" }, null, 2);
+const AUTH_NOT_SIGNED_IN = JSON.stringify({ loggedIn: false, authMethod: "none", apiProvider: "firstParty", loginExpiresAt: null }, null, 2);
+
 // A fake `claude` at `path`. `claude plugin list` runs the bash lines `list`, `claude plugin marketplace` the lines
 // `marketplace`, `claude plugin update` the lines `update`, `claude --help` the lines `help` (by default, it prints the
-// help of a Claude Code with --effort), and any other call is the serving session, which runs the lines `session`.
-// With `calls`, it writes the words of each plugin call to that file, and "session" for a session. It runs each
-// command by its full path: start can run it from a shell with another PATH.
-function fakeClaude(path, { list, marketplace = ":", update = ":", session = ":", help = `printf '%s\\n' ${q(HELP_WITH_EFFORT)}`, calls = null }) {
+// help of a Claude Code with --effort), `claude auth status --help` the lines `authHelp` (by default, the help of
+// Claude Code 2.1.351), `claude auth status` the lines `auth` (by default, a sign-in), and any other call is the serving
+// session, which runs the lines `session`. With `calls`, it writes the words of each plugin call to that file, and
+// "session" for a session. It runs each command by its full path: start can run it from a shell with another PATH.
+function fakeClaude(
+  path,
+  {
+    list,
+    marketplace = ":",
+    update = ":",
+    session = ":",
+    help = `printf '%s\\n' ${q(HELP_WITH_EFFORT)}`,
+    authHelp = `printf '%s\\n' ${q(AUTH_STATUS_HELP)}`,
+    auth = `printf '%s\\n' ${q(AUTH_SIGNED_IN)}`,
+    calls = null,
+  },
+) {
   mkdirSync(dirname(path), { recursive: true });
   const note = (words) => (calls === null ? "" : `printf '%s\\n' ${words} >> ${q(calls)}\n`);
   writeFileSync(
@@ -86,6 +116,14 @@ function fakeClaude(path, { list, marketplace = ":", update = ":", session = ":"
     `#!/bin/bash
 if [ "$1" = --help ]; then
 ${help}
+exit 0
+fi
+if [ "$1" = auth ] && [ "$2" = status ]; then
+if [ "$3" = --help ]; then
+${authHelp}
+exit 0
+fi
+${auth}
 exit 0
 fi
 if [ "$1" = plugin ]; then
@@ -2158,7 +2196,8 @@ test("status says whether the helper runs and lists the services with their stat
   assert.ok(lines().includes("Services: none is recorded."), lines().join("\n"));
   await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, m.env, () => {});
   await service("save", { machine: "mac-mini-1", id: "crm", label: "CRM", kind: "none" }, m.env, () => {});
-  assert.deepEqual(lines().slice(lines().indexOf("Services:")), [
+  // The seat lines after them have a test of their own.
+  assert.deepEqual(lines().slice(lines().indexOf("Services:")).filter((line) => !line.startsWith("Seat ")), [
     "Services:",
     "  vpn: Office VPN (script check); not checked yet, no check yet",
     "  crm: CRM (not on this machine); not here",
@@ -2820,4 +2859,368 @@ test("the service command of a session after the first finds the machine in DOAB
   assert.ok(listed.some((line) => line.includes("vpn")), listed.join("\n"));
   // Contrast: with its own name only, the command refuses it, as a session's name is no machine's.
   await assert.rejects(service("list", {}, { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-1.session-2" }, () => {}), /must not end with "\.session-" and a number/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Seats (README, "Seats")
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The answer of `claude -p /usage --output-format json`, as Claude Code 2.1.345 gives it: no turn and no cost.
+const USAGE_ANSWER = JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  num_turns: 0,
+  total_cost_usd: 0,
+  result:
+    "Current session: 12% used · 29m of 5h · resets Dec 21 at 4pm (America/Los_Angeles)\nCurrent week (all models): 40% used · day 2 of 7 · resets Dec 24 at 8am (America/Los_Angeles)",
+});
+
+// A Claude config folder of a seat at `base`/`name`, with its .claude.json: a sign-in of `account` (none when null), a
+// chosen Chrome (`chrome`) and the user MCP servers `servers`. With `text`, the file holds that text.
+function seatFolder(base, name, { account = `account-${name}`, chrome, servers = [], text } = {}) {
+  const folder = join(base, `seat-${name}`);
+  mkdirSync(folder, { recursive: true });
+  const config = { numStartups: 3, mcpServers: Object.fromEntries(servers.map((server) => [server, { env: { TOKEN: CONFIG_SECRET } }])), chromeExtension: chrome };
+  if (account !== null) config.oauthAccount = { accountUuid: account, emailAddress: `${name}@example.com` };
+  writeFileSync(join(folder, ".claude.json"), text ?? JSON.stringify(config));
+  return folder;
+}
+
+// A refusal of the service script (its `fail`), not a bug such as a TypeError.
+const seatRefusal = (error) => error.constructor === Error;
+
+// A machine set up for the seat tests: its default login (CLAUDE_CONFIG_DIR) is signed in as `account-default`, with the
+// user MCP servers tracker and wiki and a settings.json; its `claude` writes, for each call that is not a plugin's, the
+// folder of its login, whether it got a credential variable, and its words: a run of `claude auth status` to
+// `signInChecks`, after which it runs the lines `auth` (by default, a sign-in), and any other call to `reads`, after which
+// it runs the lines `session` (by default, it gives USAGE_ANSWER). `fake` writes the fake again with other lines, and
+// `authHelp` for the help of `claude auth status`.
+function seatMachine() {
+  const m = machine();
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
+  const dir = serviceDir(m.env, "mac-mini-1");
+  mkdirSync(m.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  const servers = { tracker: { env: { TOKEN: CONFIG_SECRET } }, wiki: { url: "https://wiki.example.com/mcp" } };
+  writeFileSync(join(m.env.CLAUDE_CONFIG_DIR, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-default" }, mcpServers: servers }));
+  writeFileSync(join(m.env.CLAUDE_CONFIG_DIR, "settings.json"), "{}\n");
+  const calls = join(m.base, "claude-calls");
+  const checks = join(m.base, "sign-in-checks");
+  const log = (file) => `printf '%s|%s|%s|%s\\n' "$CLAUDE_CONFIG_DIR" "\${ANTHROPIC_API_KEY-none}" "\${CLAUDE_CODE_OAUTH_TOKEN-none}" "$*" >> ${q(file)}\n`;
+  const fake = ({ auth = `printf '%s\\n' ${q(AUTH_SIGNED_IN)}`, authHelp, session = `printf '%s' ${q(USAGE_ANSWER)}` } = {}) =>
+    fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: `${log(calls)}${session}`, auth: `${log(checks)}${auth}`, authHelp });
+  fake();
+  // The person's terminal: credential variables that the read on an added seat must not get.
+  const env = { ...m.env, ANTHROPIC_API_KEY: "sk-ant-api-test", CLAUDE_CODE_OAUTH_TOKEN: "oauth-token-test" };
+  const lines = (file) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : []);
+  return { ...m, dir, env, fake, reads: () => lines(calls), signInChecks: () => lines(checks) };
+}
+
+test("add-seat refuses a name that is not a seat's, a folder that is not one, a folder with no Claude sign-in and one whose account is another seat's, and changes nothing then", async () => {
+  const m = seatMachine();
+  const before = readFileSync(join(m.dir, "config.json"), "utf8");
+  const add = (name, configDir) => addSeat({ machine: "mac-mini-1", name, configDir }, m.env, () => {});
+  const good = seatFolder(m.base, "good");
+  const refusals = [
+    ["default", good],
+    ["has space", good],
+    ["x".repeat(33), good],
+    [undefined, good],
+    ["b", undefined],
+    ["b", "relative/folder"],
+    ["b", `${good}/`],
+    ["b", join(m.base, "no-such-folder")],
+    // No sign-in: no .claude.json, or one with no account.
+    ["b", join(m.base, "empty-folder")],
+    ["b", seatFolder(m.base, "signed-out", { account: null })],
+    // The default login's account: two seats of one account share one limit.
+    ["b", seatFolder(m.base, "same-as-default", { account: "account-default" })],
+  ];
+  mkdirSync(join(m.base, "empty-folder"));
+  for (const [name, configDir] of refusals) await assert.rejects(add(name, configDir), seatRefusal, `${name} ${configDir}`);
+  // A folder with a "/" at its end: Claude Code keeps a sign-in under the path as typed, so the refusal gives the sign-in
+  // command with the path without it.
+  await assert.rejects(add("b", `${good}//`), (error) => seatRefusal(error) && error.message.includes(`CLAUDE_CONFIG_DIR=${q(good)} claude auth login`));
+  // A relative folder: the refusal gives the sign-in command with the absolute path that the folder has from here.
+  const absolute = resolve("relative/folder");
+  await assert.rejects(add("b", "relative/folder"), (error) => seatRefusal(error) && error.message.includes(`CLAUDE_CONFIG_DIR=${q(absolute)} claude auth login`));
+  // A config file that is not valid JSON is refused with no word of its text (it can hold keys of MCP servers).
+  const broken = seatFolder(m.base, "broken", { text: `{"mcpServers": {"tracker": {"env": {"TOKEN": "${CONFIG_SECRET}"` });
+  await assert.rejects(add("b", broken), (error) => seatRefusal(error) && !error.message.includes(CONFIG_SECRET));
+  assert.equal(readFileSync(join(m.dir, "config.json"), "utf8"), before);
+  assert.deepEqual(m.reads(), []);
+  assert.deepEqual(m.signInChecks(), []);
+
+  // A seat of its own; then its name, its folder and its account are taken.
+  await add("b", seatFolder(m.base, "b"));
+  const taken = [
+    ["b", seatFolder(m.base, "other")],
+    ["c", join(m.base, "seat-b")],
+    ["c", seatFolder(m.base, "same-as-b", { account: "account-b" })],
+  ];
+  for (const [name, configDir] of taken) await assert.rejects(add(name, configDir), seatRefusal, `${name} ${configDir}`);
+  assert.deepEqual(configOf(m.dir).seats, [{ name: "b", configDir: join(m.base, "seat-b") }]);
+  // 8 added seats are the most: a 9th is refused before any read.
+  const full = configOf(m.dir);
+  full.seats = Array.from({ length: 8 }, (_, i) => ({ name: `s${i}`, configDir: join(m.base, `full-${i}`) }));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify(full));
+  const readsBefore = m.reads().length;
+  await assert.rejects(add("ninth", seatFolder(m.base, "ninth")), seatRefusal);
+  assert.equal(m.reads().length, readsBefore);
+  assert.equal(configOf(m.dir).seats.length, 8);
+});
+
+test("add-seat checks the seat's sign-in and reads its plan usage on its own login with no credential variable, says what it lacks next to the default login, and adds it with every other key kept; remove-seat takes it out, and setup keeps the seats", async () => {
+  const m = seatMachine();
+  // The default login's user files besides settings.json: a CLAUDE.md and a skills folder (no rules, agents or commands).
+  writeFileSync(join(m.env.CLAUDE_CONFIG_DIR, "CLAUDE.md"), "Rules of the default login.\n");
+  mkdirSync(join(m.env.CLAUDE_CONFIG_DIR, "skills"));
+  const folder = seatFolder(m.base, "b", { servers: ["tracker"] });
+  const before = configOf(m.dir);
+  const printed = [];
+  await addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, (line) => printed.push(line));
+  // One /usage read on the seat's folder, without the credentials of the person's terminal; the same for the check of
+  // its sign-in, before the read and again before the write.
+  assert.equal(m.reads().length, 1);
+  const [loginFolder, apiKey, oauthToken, words] = m.reads()[0].split("|");
+  assert.deepEqual([loginFolder, apiKey, oauthToken], [folder, "none", "none"]);
+  assert.ok(words.startsWith("-p /usage --output-format json"), words);
+  assert.deepEqual(
+    m.signInChecks().map((line) => line.split("|")),
+    [
+      [folder, "none", "none", "auth status"],
+      [folder, "none", "none", "auth status"],
+    ],
+  );
+  const output = printed.join("\n");
+  // Its windows, and what it lacks: a chosen Chrome, the MCP server wiki (not tracker, which it has), the user files
+  // that the default login has.
+  assert.ok(output.includes("12% used") && output.includes("40% used"), output);
+  assert.ok(output.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude --chrome`), output);
+  const serversLine = printed.find((line) => line.includes("wiki"));
+  assert.ok(serversLine !== undefined && !serversLine.includes("tracker"), output);
+  assert.ok(serversLine.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude mcp add-json --scope user`), serversLine);
+  const filesLine = printed.find((line) => line.includes("CLAUDE.md"));
+  assert.ok(filesLine !== undefined, output);
+  for (const file of ["settings.json", "skills"]) assert.ok(filesLine.includes(file), file);
+  for (const file of ["rules", "agents", "commands"]) assert.ok(!filesLine.includes(file), file);
+  // Nothing of the accounts or of the config files' keys.
+  for (const secret of ["account-b", "account-default", "b@example.com", CONFIG_SECRET]) assert.ok(!output.includes(secret), secret);
+  assert.deepEqual(configOf(m.dir), { ...before, seats: [{ name: "b", configDir: folder }] });
+
+  // Contrast: a seat with a chosen Chrome, the default login's servers and its user files is told none of these.
+  const full = seatFolder(m.base, "c", { chrome: CHOSEN_CHROME, servers: ["tracker", "wiki"] });
+  writeFileSync(join(full, "settings.json"), "{}\n");
+  writeFileSync(join(full, "CLAUDE.md"), "Rules of the seat.\n");
+  mkdirSync(join(full, "skills"));
+  const told = [];
+  await addSeat({ machine: "mac-mini-1", name: "c", configDir: full }, m.env, (line) => told.push(line));
+  assert.ok(!told.join("\n").includes("claude --chrome") && !told.some((line) => line.includes("wiki")), told.join("\n"));
+  assert.ok(!told.some((line) => ["settings.json", "CLAUDE.md", "skills"].some((file) => line.includes(file))), told.join("\n"));
+  assert.deepEqual(configOf(m.dir).seats.map((seat) => seat.name), ["b", "c"]);
+
+  // setup again keeps the seats, as it keeps the sessions.
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
+  assert.deepEqual(configOf(m.dir).seats.map((seat) => seat.name), ["b", "c"]);
+
+  const remove = (name) => removeSeat({ machine: "mac-mini-1", name }, m.env, () => {});
+  assert.throws(() => remove("default"), seatRefusal);
+  assert.throws(() => remove("nobody"), seatRefusal);
+  remove("b");
+  assert.deepEqual(configOf(m.dir).seats, [{ name: "c", configDir: full }]);
+  remove("c");
+  assert.equal(Object.hasOwn(configOf(m.dir), "seats"), false);
+  assert.deepEqual(configOf(m.dir), { ...before, ...configOf(m.dir) });
+  assert.ok(existsSync(join(full, ".claude.json")));
+});
+
+test("add-seat refuses a folder whose .claude.json names an account but where claude auth status finds no sign-in (a sign-in under another spelling of the path), before any read of the plan usage, and changes nothing", async () => {
+  for (const answer of [
+    // Claude Code 2.1.351's JSON, and its text form.
+    `printf '%s\\n' ${q(AUTH_NOT_SIGNED_IN)}\nexit 1`,
+    `printf '%s\\n' 'Not logged in. Run claude auth login to authenticate.'\nexit 1`,
+  ]) {
+    const m = seatMachine();
+    m.fake({ auth: answer });
+    const folder = seatFolder(m.base, "b");
+    const before = readFileSync(join(m.dir, "config.json"), "utf8");
+    await assert.rejects(
+      addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, () => {}),
+      (error) => seatRefusal(error) && error.message.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude auth login`),
+    );
+    assert.equal(readFileSync(join(m.dir, "config.json"), "utf8"), before);
+    assert.deepEqual(m.reads(), []);
+    assert.deepEqual(
+      m.signInChecks().map((line) => line.split("|")),
+      [[folder, "none", "none", "auth status"]],
+    );
+  }
+});
+
+test("the check of a seat's sign-in reads claude auth status's JSON and its text form, and finds the command only in its own help", () => {
+  assert.deepEqual(signInOf(AUTH_SIGNED_IN), { signedIn: true });
+  assert.deepEqual(signInOf(AUTH_NOT_SIGNED_IN), { signedIn: false });
+  assert.deepEqual(signInOf("Login method: Claude Max account\n"), { signedIn: true });
+  assert.deepEqual(signInOf("Not logged in. Run claude auth login to authenticate.\n"), { signedIn: false });
+  for (const other of ["", "something else", JSON.stringify({ loggedIn: "yes" }), "null", "[]"]) assert.equal(typeof signInOf(other).problem, "string", other);
+  assert.equal(hasSignInCheck(AUTH_STATUS_HELP), true);
+  // The help of `claude`, and that of a `claude auth` with no `status`.
+  assert.equal(hasSignInCheck(HELP_WITH_EFFORT), false);
+  assert.equal(hasSignInCheck("Usage: claude auth [options] [command]\n\nCommands:\n  login\n  logout"), false);
+});
+
+test("add-seat adds the seat when its sign-in cannot be checked: an older Claude Code with no claude auth status (which it never runs then) or an answer that is not the command's", async () => {
+  for (const [what, lines] of [
+    // The help of `claude`, as an older Claude Code prints it for `claude auth status --help`: `auth status` would be a
+    // prompt for a model.
+    ["older Claude Code", { authHelp: `printf '%s\\n' ${q(HELP_WITH_EFFORT)}`, auth: `printf '%s\\n' ${q(AUTH_NOT_SIGNED_IN)}\nexit 1` }],
+    ["another answer", { auth: "printf '%s\\n' 'something else'\nexit 3" }],
+  ]) {
+    const m = seatMachine();
+    m.fake(lines);
+    const folder = seatFolder(m.base, "b");
+    const printed = [];
+    await addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, (line) => printed.push(line));
+    assert.deepEqual(configOf(m.dir).seats, [{ name: "b", configDir: folder }], what);
+    assert.equal(m.reads().length, 1, what);
+    // It gives the sign-in command with the folder as typed.
+    assert.ok(printed.some((line) => line.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude auth login`)), `${what}: ${printed.join("\n")}`);
+    assert.equal(m.signInChecks().length, what === "older Claude Code" ? 0 : 2, what);
+  }
+});
+
+test("add-seat checks the sign-in again right before its write: a sign-in that went during the read of the plan usage refuses the seat", async () => {
+  const m = seatMachine();
+  const gone = join(m.base, "sign-in-gone");
+  // The read of the plan usage: while it runs, the seat's sign-in goes.
+  m.fake({
+    auth: `if [ -e ${q(gone)} ]; then printf '%s\\n' ${q(AUTH_NOT_SIGNED_IN)}; exit 1; fi\nprintf '%s\\n' ${q(AUTH_SIGNED_IN)}`,
+    session: `: > ${q(gone)}\nprintf '%s' ${q(USAGE_ANSWER)}`,
+  });
+  const before = readFileSync(join(m.dir, "config.json"), "utf8");
+  await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir: seatFolder(m.base, "b") }, m.env, () => {}), seatRefusal);
+  assert.equal(readFileSync(join(m.dir, "config.json"), "utf8"), before);
+  assert.equal(m.signInChecks().length, 2);
+});
+
+test("add-seat checks the seat again right before its write: another add-seat that took the same name or the same account during the read of the plan usage keeps its seat, and this one is refused", async () => {
+  for (const other of [
+    // Another run added a seat of the same name, with another folder.
+    (m) => ({ name: "b", configDir: seatFolder(m.base, "other-b") }),
+    // Another run added a seat of the same account, with another name.
+    (m) => ({ name: "x", configDir: seatFolder(m.base, "same-account", { account: "account-b" }) }),
+  ]) {
+    const m = seatMachine();
+    const theirs = other(m);
+    const written = join(m.base, "config-of-the-other-run.json");
+    writeFileSync(written, JSON.stringify({ ...configOf(m.dir), seats: [theirs] }));
+    // The read of the plan usage: while it runs, the other add-seat writes config.json.
+    fakeClaude(m.claude, { list: `/bin/cat ${q(m.listFile)}`, session: `/bin/cp ${q(written)} ${q(join(m.dir, "config.json"))}\nprintf '%s' ${q(USAGE_ANSWER)}` });
+    await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir: seatFolder(m.base, "b") }, m.env, () => {}), seatRefusal, theirs.name);
+    assert.deepEqual(configOf(m.dir).seats, [theirs]);
+  }
+});
+
+test("add-seat and remove-seat take only their own options", () => {
+  assert.deepEqual(parseArgs(["add-seat", "--machine", "m", "--name", "b", "--config-dir", "/srv/seat-b"]), {
+    command: "add-seat",
+    options: { machine: "m", name: "b", configDir: "/srv/seat-b" },
+  });
+  assert.deepEqual(parseArgs(["remove-seat", "--machine", "m", "--name", "b"]), { command: "remove-seat", options: { machine: "m", name: "b" } });
+  assert.throws(() => parseArgs(["remove-seat", "--machine", "m", "--config-dir", "/srv/seat-b"]), /^Error: remove-seat does not take --config-dir/);
+  assert.throws(() => parseArgs(["status", "--machine", "m", "--name", "b"]), /^Error: status does not take --name/);
+});
+
+test("status gives each seat its folder, its Chrome, its state from dispatcher.json (a time that passed is none) and the sessions that run on it, and the slots name the seat of their session", () => {
+  const m = seatMachine();
+  const b = seatFolder(m.base, "b", { chrome: CHOSEN_CHROME });
+  const c = seatFolder(m.base, "c");
+  const config = { ...configOf(m.dir), seats: [{ name: "b", configDir: b }, { name: "c", configDir: c }, { name: "default", configDir: "/srv/x" }] };
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify(config));
+  // Times around this computer's clock: `status` reads dispatcher.json at its own time.
+  const now = Date.now();
+  const later = new Date(now + 4 * 3600_000).toISOString();
+  const passed = new Date(now - 3600_000).toISOString();
+  writeFileSync(
+    join(m.dir, "dispatcher.json"),
+    JSON.stringify({
+      format: 1,
+      plugin: RELEASE,
+      pid: 1,
+      started_at: "2026-12-21T10:00:00.000Z",
+      state: "all_slots_busy",
+      state_since: "2026-12-21T11:00:00.000Z",
+      state_detail: null,
+      last_wait: null,
+      requests: [
+        // A session that plugin 0.8.6 started, with no seat: it ran on default.
+        { request_id: "CA-AAAAAA", session: 1, state: "running", starts: 1, claimed_at: "2026-12-21T11:00:00.000Z", session_started_at: "2026-12-21T11:00:01.000Z" },
+        { request_id: "CA-BBBBBB", session: 2, state: "running", seat: "b", starts: 2, claimed_at: "2026-12-21T11:10:00.000Z", session_started_at: "2026-12-21T11:10:01.000Z" },
+        { request_id: "CA-CCCCCC", session: null, state: "waits_for_slot", seat: null, starts: 1, claimed_at: "2026-12-21T11:20:00.000Z", session_started_at: null },
+      ],
+      other_work: null,
+      seats: [
+        { name: "default", plan_limit_until: later, plan_limit_type: "five_hour", sign_in_until: null },
+        { name: "b", plan_limit_until: passed, plan_limit_type: "seven_day", sign_in_until: null },
+        { name: "c", plan_limit_until: null, plan_limit_type: null, sign_in_until: later },
+      ],
+      takes_plan_limit: true,
+    }),
+  );
+  assert.deepEqual(seatsStatus(m.dir, configOf(m.dir), m.env, now), [
+    { name: "default", configDir: null, browser: false, planLimitUntil: Date.parse(later), planLimitType: "five_hour", signInUntil: null, sessions: 1 },
+    { name: "b", configDir: b, browser: true, planLimitUntil: null, planLimitType: null, signInUntil: null, sessions: 1 },
+    { name: "c", configDir: c, browser: false, planLimitUntil: null, planLimitType: null, signInUntil: Date.parse(later), sessions: 0 },
+  ]);
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  // One line for each seat, default first, and one for the entry of config.json that is not a seat.
+  const local = new Date(later).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("Seat ")),
+    [
+      `Seat default (the machine's own Claude login, no browser): at its plan limit until ${local} (5 hours); 1 session runs on it.`,
+      `Seat b (${b}): has room; 1 session runs on it.`,
+      `Seat c (${c}, no browser): needs a sign-in, tried again at ${local}; no session runs on it.`,
+    ],
+  );
+  assert.equal(lines.filter((line) => line.startsWith("A seat of config.json is left out: ")).length, 1, lines.join("\n"));
+  // The slots name the seat of their session: the one of 0.8.6 ran on default.
+  const slots = lines.filter((line) => line.startsWith("Slot "));
+  assert.ok(slots[0].includes("CA-AAAAAA") && slots[0].includes("default"), slots.join("\n"));
+  assert.ok(slots[1].includes("CA-BBBBBB") && / b\)\.$/.test(slots[1]), slots.join("\n"));
+});
+
+test("setup and start say when every seat is at its plan limit, at once, with the time when the first one has room again, and say nothing of a first session", async (t) => {
+  const m = await servedMachine(t);
+  setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
+  // The dispatcher before this one wrote that default is at its plan limit for 2 hours.
+  const until = new Date(Math.ceil((Date.now() + 2 * 3600_000) / 1000) * 1000).toISOString();
+  writeFileSync(
+    join(m.dir, "dispatcher.json"),
+    JSON.stringify({
+      format: 1,
+      plugin: RELEASE,
+      pid: 1,
+      started_at: "2026-12-21T10:00:00.000Z",
+      state: "plan_limit",
+      state_since: "2026-12-21T10:00:00.000Z",
+      state_detail: `until ${until}`,
+      last_wait: null,
+      requests: [],
+      other_work: null,
+      seats: [{ name: "default", plan_limit_until: until, plan_limit_type: "five_hour", sign_in_until: null }],
+      takes_plan_limit: true,
+    }),
+  );
+  const startedAt = Date.now();
+  const printed = m.launched((print) => start("mac-mini-1", m.launching, print));
+  assert.ok(Date.now() - startedAt < 20_000, `start waited ${Date.now() - startedAt} ms`);
+  assert.equal(printed[0], STARTED, printed.join("\n"));
+  const limitLine = printed[printed.indexOf(CHROME_NOTE) + 1];
+  const local = new Date(until).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+  assert.ok(limitLine.includes(local), printed.join("\n"));
+  assert.ok(!printed.includes(CONNECTED), printed.join("\n"));
+  assert.ok(!printed.some((line) => line.startsWith("The first session")), printed.join("\n"));
+  // No session started: the capability summary waits for default's room.
+  assert.equal(existsSync(join(m.base, "argv")), false);
 });

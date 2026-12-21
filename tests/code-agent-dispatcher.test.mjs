@@ -8,7 +8,9 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { runDispatcher, sessionArgs } from "../plugins/doable-code-context/scripts/code-agent-dispatcher.mjs";
+import { doableClient, runDispatcher, sessionArgs } from "../plugins/doable-code-context/scripts/code-agent-dispatcher.mjs";
+import { addedSeatsOf } from "../plugins/doable-code-context/scripts/code-agent-seats.mjs";
+import { sessionEndOf } from "../plugins/doable-code-context/scripts/code-agent-usage.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pluginRoot = join(root, "plugins", "doable-code-context");
@@ -88,8 +90,9 @@ ${session}
 
 // A machine that setup set up, with no start script: its folder (config.json, prompt.md and, unless `capabilities` is
 // null, capabilities.txt), a fake `claude` and the dispatcher's environment (the start script's, with the env file). The
-// environment holds the machine's own effort level and an Anthropic key, which a session must not get.
-function machine(t, { sessions = 2, effort = "xhigh", capabilities = CAPABILITIES, autoUpdate = true, pluginDir = null, ...claude } = {}) {
+// environment holds the machine's own effort level and an Anthropic key, which a session must not get. `seats` names
+// the added seats of config.json: each gets a config folder in the machine's base folder.
+function machine(t, { sessions = 2, effort = "xhigh", capabilities = CAPABILITIES, autoUpdate = true, pluginDir = null, seats = [], ...claude } = {}) {
   const base = mkdtempSync(join(tmpdir(), "code-agent-dispatcher-"));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const folder = join(base, "repos");
@@ -99,6 +102,7 @@ function machine(t, { sessions = 2, effort = "xhigh", capabilities = CAPABILITIE
   const claudePath = join(base, "bin", "claude");
   writeClaude(claudePath, claude);
   const config = { folder, machine: MACHINE, claude: claudePath, path: "/usr/bin:/bin", wake: false, pluginDir, autoUpdate, page: false, pagePort: 47615, effort, sessions };
+  if (seats.length > 0) config.seats = seats.map((name) => ({ name, configDir: join(base, `claude-${name}`) }));
   writeFileSync(join(dir, "config.json"), `${JSON.stringify(config, null, 2)}\n`);
   writeFileSync(join(dir, "prompt.md"), PROMPT);
   if (capabilities !== null) writeFileSync(join(dir, "capabilities.txt"), `${capabilities}\n`);
@@ -135,15 +139,15 @@ function fakeDoable(clock) {
         done(answer);
       }
     },
-    wait({ waitSeconds, capabilities, effort, sessions }) {
-      calls.push({ route: "wait", at: clock.now(), waitSeconds, capabilities, effort, sessions });
+    wait({ waitSeconds, capabilities, effort, sessions, planLimitUntil }) {
+      calls.push({ route: "wait", at: clock.now(), waitSeconds, capabilities, effort, sessions, planLimitUntil });
       if (queued.length > 0) return Promise.resolve(queued.shift());
       return new Promise((done) => {
         open = done;
       });
     },
-    hold(id, { effort }) {
-      calls.push({ route: "hold", at: clock.now(), id, effort });
+    hold(id, { effort, planLimitUntil }) {
+      calls.push({ route: "hold", at: clock.now(), id, effort, planLimitUntil });
       const answer = holds.get(id) ?? working(id);
       return Promise.resolve(typeof answer === "function" ? answer() : answer);
     },
@@ -282,6 +286,65 @@ function resultEvent(sessionId, models) {
 }
 const usageLines = (m) => readFileSync(join(m.dir, "usage.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 
+const jsonLines = (events) => events.map((event) => `${JSON.stringify(event)}\n`).join("");
+const WEEKLY_TEXT = "You've hit your weekly limit · resets Nov 10 at 5am (America/Los_Angeles)";
+
+// The output with which a session ends at its seat's plan limit, in the three events that Claude Code 2.1.316 writes
+// (`-p --output-format stream-json`, a session that starts over its weekly limit): the plan's refusal, the API's error
+// message with the reset, then the result, which holds no reset. With `limitKind`, the error message has Claude Code
+// 2.1.353's `limit_kind`.
+function planLimitOutput(sessionId, { resetsAt, rateLimitType = "seven_day", limitKind, text = WEEKLY_TEXT } = {}) {
+  const info = { status: "rejected", resetsAt, rateLimitType, overageStatus: "rejected", overageDisabledReason: "out_of_credits", isUsingOverage: false };
+  const windows = { five_hour: { utilization: 0.27, resetsAt: resetsAt - 3600, status: "allowed" }, seven_day: { utilization: 1, resetsAt, status: "rejected", surpassedThreshold: 1 } };
+  return jsonLines([
+    { type: "rate_limit_event", rate_limit_info: { ...info, unifiedWindows: windows }, uuid: "637c2c30", session_id: sessionId },
+    {
+      type: "assistant",
+      message: { model: "<synthetic>", role: "assistant", stop_reason: "stop_sequence", type: "message", content: [{ type: "text", text }] },
+      parent_tool_use_id: null,
+      session_id: sessionId,
+      error: "rate_limit",
+      is_api_error_message: true,
+      api_error_status: 429,
+      api_error: "usage_limit_reached",
+      api_error_params: limitKind === undefined ? { rate_limit_info: info } : { rate_limit_info: info, limit_kind: limitKind },
+      api_error_origin: "first_party",
+    },
+    {
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      num_turns: 1,
+      total_cost_usd: 0,
+      modelUsage: {},
+      terminal_reason: "api_error",
+      api_error_status: 429,
+      api_error_origin: "first_party",
+      api_error: "usage_limit_reached",
+      result: text,
+      session_id: sessionId,
+    },
+  ]);
+}
+
+// The output with which a session ends when its seat's sign-in does not work: the API's error message, then the result.
+function signInOutput(sessionId, text = "Failed to authenticate: OAuth session expired and could not be refreshed") {
+  return jsonLines([
+    { type: "assistant", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text }] }, parent_tool_use_id: null, session_id: sessionId, error: "authentication_failed", is_api_error_message: true, api_error_status: 401 },
+    { type: "result", subtype: "success", is_error: true, num_turns: 1, total_cost_usd: 0, modelUsage: {}, api_error_status: 401, result: text, session_id: sessionId },
+  ]);
+}
+
+// Ends the fake session `session` after it wrote `output`.
+function endWith(session, output, code = 1) {
+  appendFileSync(session.logFile, output);
+  session.end(code);
+}
+
+const epochOf = (ms) => Math.floor(ms / 1000);
+const isoOf = (ms) => new Date(ms).toISOString();
+const seatOf = (m, name) => saved(m).seats.find((seat) => seat.name === name);
+
 function requestPrompt(m, id, why) {
   const part1 = [
     `The dispatcher of the code agent "${MACHINE}" started this session for one Doable request.`,
@@ -310,8 +373,8 @@ test("a new request: the dispatcher writes its entry, holds it, and starts a ses
   d.doable.give(requestGiven("CA-7K2M9Q"));
   await d.to(5 * SECOND);
   // The first wait returns at once and carries the capability summary, the effort and the number of slots.
-  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 1 }]);
-  assert.deepEqual(d.doable.holdsOf("CA-7K2M9Q"), [{ route: "hold", at: T0 + 5 * SECOND, id: "CA-7K2M9Q", effort: "xhigh" }]);
+  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 1, planLimitUntil: null }]);
+  assert.deepEqual(d.doable.holdsOf("CA-7K2M9Q"), [{ route: "hold", at: T0 + 5 * SECOND, id: "CA-7K2M9Q", effort: "xhigh", planLimitUntil: null }]);
   const [session] = d.sessions.started;
   const sessionId = sessionIdOf(session);
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -322,7 +385,7 @@ test("a new request: the dispatcher writes its entry, holds it, and starts a ses
   assert.equal(session.promptFile, join(m.dir, "session-prompt.md"));
   assert.equal(session.logFile, join(m.dir, "session.jsonl"));
   assert.deepEqual(markers(m.dir), [
-    { type: "doable_dispatch", session: 1, session_id: sessionId, work: "request", request_id: "CA-7K2M9Q", why: "new", start: 1, at: new Date(T0 + 5 * SECOND).toISOString() },
+    { type: "doable_dispatch", session: 1, session_id: sessionId, work: "request", request_id: "CA-7K2M9Q", why: "new", start: 1, seat: "default", at: new Date(T0 + 5 * SECOND).toISOString() },
   ]);
   assert.deepEqual(logLines(m.dir).slice(-3), ["CA-7K2M9Q: Doable gave it to this machine.", "the serving session starts", "the session runs at the effort xhigh"]);
   assert.ok(existsSync(join(m.dir, "requests", "CA-7K2M9Q")));
@@ -331,6 +394,7 @@ test("a new request: the dispatcher writes its entry, holds it, and starts a ses
     state: "running",
     session: 1,
     session_id: sessionId,
+    seat: "default",
     pid: session.pid,
     starts: 1,
     why: "new",
@@ -921,7 +985,7 @@ test("the tokens of each session that ended go to usage.jsonl: the newest result
   await d.to(2 * MINUTE);
   session.end(0);
   await d.to(2 * MINUTE + 5 * SECOND);
-  const expected = [line(7 * day, "kept"), { at: new Date(T0 + 2 * MINUTE + 5 * SECOND).toISOString(), session_id: id, input: 112, output: 32, cache_read: 5000, cache_write: 650 }];
+  const expected = [line(7 * day, "kept"), { at: new Date(T0 + 2 * MINUTE + 5 * SECOND).toISOString(), session_id: id, seat: "default", input: 112, output: 32, cache_read: 5000, cache_write: 650 }];
   assert.deepEqual(usageLines(m), expected);
   assert.equal(statSync(join(m.dir, "usage.jsonl")).mode & 0o777, 0o600);
   // The next session is stopped before its end: its output has no result event.
@@ -952,8 +1016,8 @@ test("service work: the file as it came and one service session; no second one w
       PROMPT,
     ].join("\n\n"),
   );
-  assert.deepEqual(markers(m.dir), [{ type: "doable_dispatch", session: 1, session_id: sessionIdOf(session), work: "service_work", at: new Date(T0 + 5 * SECOND).toISOString() }]);
-  assert.deepEqual(saved(m).other_work, { work: "service_work", session: 1, session_id: sessionIdOf(session), pid: session.pid });
+  assert.deepEqual(markers(m.dir), [{ type: "doable_dispatch", session: 1, session_id: sessionIdOf(session), work: "service_work", seat: "default", at: new Date(T0 + 5 * SECOND).toISOString() }]);
+  assert.deepEqual(saved(m).other_work, { work: "service_work", session: 1, session_id: sessionIdOf(session), pid: session.pid, seat: "default" });
   d.doable.give(waitAnswer({ service_work: work }));
   await d.to(10 * SECOND);
   assert.equal(d.sessions.started.length, 1);
@@ -978,7 +1042,7 @@ test("with no capability summary, a summary session starts with the first wait; 
     ].join("\n\n"),
   );
   assert.equal(markers(m.dir)[0].work, "capability_summary");
-  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2 }]);
+  assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2, planLimitUntil: null }]);
   writeFileSync(join(m.dir, "capabilities.txt"), `${CAPABILITIES}\n`);
   session.end(0);
   await d.to(5 * SECOND);
@@ -1092,7 +1156,8 @@ test("a dispatcher's start takes over the sessions that still run, by pid or by 
   assert.deepEqual(logLines(join(m.dir, "sessions", "2"))[0], "the serving session ended, exit code not known");
   assert.equal(d.sessions.started[0].prompt, requestPrompt(m, "CA-BBBBB2", whyAgain(2)));
   assert.equal(entryOf(m, "CA-BBBBB2").session, 2);
-  const deadTokens = { at: new Date(T0).toISOString(), session_id: deadId, input: 1, output: 2, cache_read: 3, cache_write: 4 };
+  // The entries that plugin 0.8.6 wrote have no seat: their sessions ran on `default`.
+  const deadTokens = { at: new Date(T0).toISOString(), session_id: deadId, seat: "default", input: 1, output: 2, cache_read: 3, cache_write: 4 };
   assert.deepEqual(usageLines(m), [deadTokens]);
   // A notes folder of a request that left dispatcher.json is deleted.
   assert.equal(existsSync(join(m.dir, "requests", "CA-GONE99")), false);
@@ -1269,7 +1334,7 @@ test("a dispatcher whose config.json an older release wrote (no effort, sessions
   const d = dispatcherOf(m);
   d.doable.give(requestGiven("CA-7K2M9Q"));
   await d.to(5 * SECOND);
-  assert.deepEqual(d.doable.waits()[0], { route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 2 });
+  assert.deepEqual(d.doable.waits()[0], { route: "wait", at: T0, waitSeconds: 0, capabilities: CAPABILITIES, effort: "xhigh", sessions: 2, planLimitUntil: null });
   const [session] = d.sessions.started;
   assert.deepEqual(session.args, sessionLine(["--effort", "xhigh"], sessionIdOf(session)));
   assert.equal(logLines(m.dir).at(-1), "the session runs at the effort xhigh");
@@ -1287,7 +1352,7 @@ test("dispatcher.json is readable only by its owner and holds no request text an
   const text = readFileSync(join(m.dir, "dispatcher.json"), "utf8");
   assert.ok(!text.includes("sign-up flow"), text);
   assert.ok(!text.includes(KEY), text);
-  assert.deepEqual(Object.keys(saved(m)), ["format", "plugin", "pid", "started_at", "state", "state_since", "state_detail", "last_wait", "requests", "other_work"]);
+  assert.deepEqual(Object.keys(saved(m)), ["format", "plugin", "pid", "started_at", "state", "state_since", "state_detail", "last_wait", "requests", "other_work", "seats", "takes_plan_limit"]);
   assert.deepEqual(saved(m).last_wait, { at: new Date(T0 + 5 * SECOND).toISOString(), status: 200, code_word: null });
   await d.stop();
 });
@@ -1310,6 +1375,717 @@ test("a slot with a live session loop of plugin 0.7.0 is busy until that loop en
   assert.equal(d.doable.waits().length, 2);
   assert.equal(existsSync(join(slot2, "loop.pid")), false);
   await d.stop();
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// How a session ended (sessionEndOf) and the seats of config.json
+// ---------------------------------------------------------------------------------------------------------------------
+
+const S = "c29c9b22-1120-4963-b777-c501ab1210e3";
+const OTHER = "5f1d0e7a-2b8c-4d6e-9f30-a1b2c3d4e5f6";
+const R1 = 1794315600;
+const R2 = 1794733200;
+// An event of the API's error message, as the main thread (or with `parent`, a subagent) of the session `id` writes it.
+const apiError = (id, { text = WEEKLY_TEXT, parent = null, ...fields }) => ({
+  type: "assistant",
+  message: { model: "<synthetic>", content: [{ type: "text", text }] },
+  parent_tool_use_id: parent,
+  session_id: id,
+  is_api_error_message: true,
+  ...fields,
+});
+const limitInfo = (resetsAt, rateLimitType) => ({ status: "rejected", resetsAt, rateLimitType, overageStatus: "rejected" });
+const errorResult = (id, text, fields = {}) => ({ type: "result", subtype: "success", is_error: true, num_turns: 1, result: text, session_id: id, ...fields });
+const ordinary = (id) => ({ type: "assistant", message: { model: "claude-opus-5-5", content: [{ type: "text", text: "Working on it." }] }, parent_tool_use_id: null, session_id: id });
+
+for (const { what, output, end } of [
+  { what: "Claude Code's real end at the plan limit: the reset and the window of the API's error message", output: planLimitOutput(S, { resetsAt: R1 }), end: { kind: "plan_limit", resetsAt: R1, limitType: "seven_day" } },
+  {
+    what: "a subagent's limit message is not the session's: the main thread's reset and window",
+    output: jsonLines([
+      apiError(S, { parent: "toolu_01", api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R2, "seven_day_sonnet") } }),
+      apiError(S, { text: "You've hit your session limit · resets 4pm", api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R1, "five_hour") } }),
+      errorResult(S, "You've hit your session limit · resets 4pm", { api_error: "usage_limit_reached", api_error_status: 429 }),
+    ]),
+    end: { kind: "plan_limit", resetsAt: R1, limitType: "five_hour" },
+  },
+  {
+    what: "a subagent at its limit while the main thread ends with its result: an ordinary end",
+    output: jsonLines([apiError(S, { parent: "toolu_01", api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R2, "seven_day_sonnet") } }), resultEvent(S, { opus: [1, 1, 1, 1] }).trim()].map((one) => (typeof one === "string" ? JSON.parse(one) : one))),
+    end: null,
+  },
+  {
+    what: "a session that was stopped while a subagent was at its limit: an ordinary end",
+    output: jsonLines([ordinary(S), apiError(S, { parent: "toolu_01", api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R2, "seven_day_sonnet") } })]),
+    end: null,
+  },
+  { what: "another session's end at the limit in the same output", output: planLimitOutput(OTHER, { resetsAt: R1 }) + resultEvent(S, { opus: [1, 1, 1, 1] }), end: null },
+  { what: "limit_kind of the seat's own window", output: planLimitOutput(S, { resetsAt: R1, limitKind: "weekly" }), end: { kind: "plan_limit", resetsAt: R1, limitType: "seven_day" } },
+  { what: "limit_kind of an organization's spend cap", output: planLimitOutput(S, { resetsAt: R1, limitKind: "org_spend_cap" }), end: null },
+  { what: "limit_kind of an organization's daily cap", output: planLimitOutput(S, { resetsAt: R1, limitKind: "daily_cap" }), end: null },
+  { what: "limit_kind of a seat whose account cannot run sessions", output: planLimitOutput(S, { resetsAt: R1, limitKind: "member_disabled", text: "Your usage allocation has been disabled" }), end: { kind: "seat_needs_admin", text: "Your usage allocation has been disabled" } },
+  { what: "an organization's text with no limit_kind", output: planLimitOutput(S, { resetsAt: R1, text: "You've hit your monthly spend limit · resets Jan 1" }), end: null },
+  {
+    what: "an older Claude Code's result with the reset in its text",
+    output: jsonLines([{ type: "rate_limit_event", rate_limit_info: limitInfo(R2, "seven_day"), session_id: S }, errorResult(S, `Claude AI usage limit reached|${R1}`)]),
+    end: { kind: "plan_limit", resetsAt: R1, limitType: "seven_day" },
+  },
+  {
+    what: "a result with a seat's limit text and no api_error: the reset of the plan's refusal",
+    output: jsonLines([{ type: "rate_limit_event", rate_limit_info: limitInfo(R1, "five_hour"), session_id: S }, errorResult(S, "You’ve hit your 5-hour limit · resets 4pm (America/Los_Angeles)")]),
+    end: { kind: "plan_limit", resetsAt: R1, limitType: "five_hour" },
+  },
+  { what: "a result with an organization's limit text and no api_error", output: jsonLines([errorResult(S, "You've hit your team's shared budget")]), end: null },
+  {
+    what: "a 429 result with no api_error after the API's limit message",
+    output: jsonLines([apiError(S, { api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R1, "seven_day") } }), errorResult(S, WEEKLY_TEXT, { api_error_status: 429 })]),
+    end: { kind: "plan_limit", resetsAt: R1, limitType: "seven_day" },
+  },
+  { what: "a session that was stopped after the API's limit message", output: jsonLines([apiError(S, { api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R1, "seven_day") } })]), end: { kind: "plan_limit", resetsAt: R1, limitType: "seven_day" } },
+  {
+    what: "a session that was stopped after it went on past an error message of the API",
+    output: jsonLines([apiError(S, { api_error: "usage_limit_reached", api_error_params: { rate_limit_info: limitInfo(R1, "seven_day") } }), ordinary(S)]),
+    end: null,
+  },
+  { what: "an ordinary result after an earlier limit message", output: planLimitOutput(S, { resetsAt: R1 }) + resultEvent(S, { opus: [1, 1, 1, 1] }), end: null },
+  {
+    what: "an ordinary end whose plan events say rejected only for extra usage",
+    output: jsonLines([{ type: "rate_limit_event", rate_limit_info: { status: "allowed", resetsAt: R1, rateLimitType: "five_hour", overageStatus: "rejected" }, session_id: S }]) + resultEvent(S, { opus: [1, 1, 1, 1] }),
+    end: null,
+  },
+  { what: "the API's sign-in error", output: signInOutput(S), end: { kind: "sign_in", text: "Failed to authenticate: OAuth session expired and could not be refreshed" } },
+  ...["Not logged in · Please run /login", "Login reached its time limit · Please run /login", "Invalid API key · Please run /login"].map((text) => ({
+    what: `a result that starts "${text.split(" ·")[0]}"`,
+    output: jsonLines([errorResult(S, text)]),
+    end: { kind: "sign_in", text },
+  })),
+]) {
+  test(`sessionEndOf: ${what}`, () => {
+    assert.deepEqual(sessionEndOf(output, S), end);
+  });
+}
+
+test("the added seats of config.json: an entry that cannot be a seat is left out with its words, and the others keep their order, at most 8", () => {
+  const seat = (name, configDir = `/var/qa/.claude-${name}`) => ({ name, configDir });
+  const left = [seat("default"), seat("bad name"), seat("bot2", "/var/qa/.claude-again"), seat("rel", "claude-rel"), seat("slash", "/var/qa/.claude-slash/"), seat("same", "/var/qa/.claude-bot2"), "bot9", { name: "nodir" }];
+  const kept = ["bot2", "bot3", "bot4", "bot5", "bot6", "bot7", "bot8", "bot9"].map((name) => seat(name));
+  const { seats, problems } = addedSeatsOf({ seats: [kept[0], ...left, ...kept.slice(1), seat("bot10")] });
+  assert.deepEqual(seats, kept);
+  assert.equal(problems.length, left.length + 1);
+  assert.deepEqual(addedSeatsOf({}), { seats: [], problems: [] });
+  assert.deepEqual(addedSeatsOf({ seats: "bot2" }).seats, []);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Seats and the plan limit
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The dispatcher.json of the dispatcher before this one, at a plan limit: `seats`, `takes_plan_limit` and `requests`.
+function writeSaved(m, { seats = [], takes = false, requests = [] } = {}) {
+  const earlier = isoOf(T0 - 10 * MINUTE);
+  writeFileSync(
+    join(m.dir, "dispatcher.json"),
+    JSON.stringify({ format: 1, plugin: RELEASE, pid: 1, started_at: earlier, state: "plan_limit", state_since: earlier, state_detail: null, last_wait: null, requests, other_work: null, seats, takes_plan_limit: takes }),
+  );
+}
+const limited = (name, until, type = "seven_day") => ({ name, plan_limit_until: isoOf(until), plan_limit_type: type, sign_in_until: null });
+const picked = (object, keys) => Object.fromEntries(keys.map((key) => [key, object[key]]));
+
+test("a session that ends at its seat's plan limit does not count as a start and pauses nothing: the seat waits until its reset and one minute, then the request gets a session", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
+  const reset = T0 + 10 * MINUTE;
+  endWith(session, planLimitOutput(sessionIdOf(session), { resetsAt: epochOf(reset), rateLimitType: "five_hour" }));
+  await d.to(10 * SECOND);
+  const until = reset + MINUTE;
+  assert.deepEqual(seatOf(m, "default"), { name: "default", plan_limit_until: isoOf(until), plan_limit_type: "five_hour", sign_in_until: null });
+  assert.deepEqual([saved(m).state, saved(m).state_detail], ["plan_limit", `until ${isoOf(until)}`]);
+  assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "starts", "why", "seat"]), { state: "waits_for_slot", starts: 0, why: "again", seat: null });
+  // No Doable answer said that it takes the plan-limit time: no wait opens, and no hold carries it.
+  await d.to(until - T0 - 5 * SECOND);
+  assert.equal(d.sessions.started.length, 1);
+  assert.equal(d.doable.waits().length, 1);
+  assert.ok(d.doable.holdsOf("CA-7K2M9Q").length > 1);
+  assert.ok(d.doable.holdsOf("CA-7K2M9Q").every((call) => call.planLimitUntil === null));
+  await d.to(until - T0);
+  assert.equal(d.sessions.started.length, 2);
+  assert.deepEqual(picked(markers(m.dir).at(-1), ["why", "start", "seat"]), { why: "again", start: 1, seat: "default" });
+  assert.equal(seatOf(m, "default").plan_limit_until, null);
+  await d.stop();
+});
+
+test("while no seat has room and Doable takes the plan-limit time: a wait at most every 30 s with the time and 0 s, and each hold of a request that waits for a seat carries it; a hold of a request whose session runs does not", async (t) => {
+  const m = machine(t, { sessions: 2 });
+  const d = dispatcherOf(m);
+  const [a, b] = ["CA-AAAAA1", "CA-BBBBB2"];
+  const given = (id) => waitAnswer({ takes_plan_limit: true, request: { id, status: "working", machine: MACHINE, cancel_requested: false } });
+  d.doable.give(given(a));
+  await d.to(5 * SECOND);
+  d.doable.give(given(b));
+  await d.to(10 * SECOND);
+  const [, sessionB] = d.sessions.started;
+  endWith(sessionB, planLimitOutput(sessionIdOf(sessionB), { resetsAt: epochOf(T0 + 2 * 60 * MINUTE) }));
+  // At a plan limit, Doable answers each wait at once.
+  for (let i = 0; i < 10; i += 1) d.doable.give(waitAnswer({ takes_plan_limit: true }));
+  await d.to(5 * MINUTE);
+  const header = "2026-12-09T12:01:00Z";
+  assert.equal(saved(m).state, "plan_limit");
+  assert.equal(saved(m).takes_plan_limit, true);
+  const waits = d.doable.waits().slice(2);
+  assert.deepEqual(
+    waits.map((call) => (call.at - T0) / SECOND),
+    [15, 45, 75, 105, 135, 165, 195, 225, 255, 285],
+  );
+  assert.ok(waits.every((call) => call.waitSeconds === 0 && call.planLimitUntil === header));
+  assert.deepEqual(
+    d.doable.holdsOf(b).map((call) => [(call.at - T0) / SECOND, call.planLimitUntil]),
+    [
+      [10, null],
+      [15, header],
+      [255, header],
+    ],
+  );
+  assert.deepEqual(
+    d.doable.holdsOf(a).map((call) => [(call.at - T0) / SECOND, call.planLimitUntil]),
+    [
+      [5, null],
+      [245, null],
+    ],
+  );
+  assert.equal(d.sessions.started.length, 2);
+  await d.stop();
+});
+
+test("a 422 that refuses the plan-limit time: the holds go without it, one wait carries it again 30 minutes later, and the call goes again after 5 seconds without counting as a failed call, with no wait for a person and no refusal of the capability summary", async (t) => {
+  const until = T0 + 2 * 60 * MINUTE;
+  const header = "2026-12-09T12:00:00Z";
+  {
+    // A start at a plan limit with no request: the first wait carries the capability summary and the time, and Doable
+    // MCP refuses the time.
+    const m = machine(t);
+    writeSaved(m, { seats: [limited("default", until)], takes: true });
+    const d = dispatcherOf(m);
+    d.doable.give(refused(422, "plan_limit_invalid: not a time"));
+    await d.to(5 * SECOND);
+    assert.deepEqual(picked(d.doable.waits()[0], ["waitSeconds", "capabilities", "planLimitUntil"]), { waitSeconds: 0, capabilities: CAPABILITIES, planLimitUntil: header });
+    assert.ok(existsSync(join(m.dir, "capabilities.txt")));
+    assert.equal(saved(m).takes_plan_limit, null);
+    // Doable answered: the state stays the plan limit, and no line says that calls fail.
+    assert.deepEqual([saved(m).state, saved(m).state_detail], ["plan_limit", `until ${header.replace("Z", ".000Z")}`]);
+    assert.equal(logLines(m.dir).some((line) => line.startsWith("Doable calls fail")), false);
+    // No wait for 30 minutes; then one wait of 0 seconds carries the time again, with the summary: refused again, and
+    // again 30 minutes later, when Doable takes it: the waits go every 30 seconds again, until the next refusal.
+    d.doable.give(refused(422, "plan_limit_invalid: not a time"));
+    d.doable.give(waitAnswer({ takes_plan_limit: true }));
+    d.doable.give(refused(422, "plan_limit_invalid: not a time"));
+    await d.to(30 * MINUTE - 5 * SECOND);
+    assert.equal(d.doable.waits().length, 1);
+    await d.to(60 * MINUTE + 5 * SECOND);
+    assert.deepEqual([saved(m).takes_plan_limit, saved(m).state], [true, "plan_limit"]);
+    await d.to(60 * MINUTE + 35 * SECOND);
+    assert.deepEqual(
+      d.doable.waits().map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.capabilities, call.planLimitUntil]),
+      [
+        [0, 0, CAPABILITIES, header],
+        [1800, 0, CAPABILITIES, header],
+        [3600, 0, CAPABILITIES, header],
+        [3630, 0, null, header],
+      ],
+    );
+    assert.equal(saved(m).takes_plan_limit, null);
+    // One line for each series of refusals.
+    assert.equal(logLines(m.dir).filter((line) => line.startsWith("Doable did not take the plan-limit time (422 plan_limit_invalid)")).length, 2);
+    await d.stop();
+  }
+  {
+    // A start at a plan limit with a request that waits for a seat: its holds carry the time until a hold gets the 422
+    // of a Doable from before the time (Doable MCP gives its refusal of the field), and that hold goes again without it.
+    const m = machine(t);
+    const earlier = isoOf(T0 - 10 * MINUTE);
+    const entry = { request_id: "CA-7K2M9Q", state: "waits_for_slot", session: null, session_id: null, seat: null, pid: null, starts: 1, why: "again", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier };
+    writeSaved(m, { seats: [limited("default", until)], takes: true, requests: [entry] });
+    const d = dispatcherOf(m);
+    await d.to(0);
+    const older = refused(422, "doable_error: plan_limit_until: Extra inputs are not permitted");
+    d.doable.answerHolds("CA-7K2M9Q", () => (d.doable.holdsOf("CA-7K2M9Q").length === 2 ? older : working("CA-7K2M9Q")));
+    await d.to(4 * MINUTE + 10 * SECOND);
+    assert.deepEqual(
+      d.doable.holdsOf("CA-7K2M9Q").map((call) => [(call.at - T0) / SECOND, call.planLimitUntil]),
+      [
+        [0, header],
+        [240, header],
+        [245, null],
+      ],
+    );
+    assert.equal(saved(m).takes_plan_limit, null);
+    assert.equal(saved(m).state, "plan_limit");
+    assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "starts"]), { state: "waits_for_slot", starts: 1 });
+    await d.stop();
+  }
+});
+
+test("a 422 to a wait that carried the plan-limit time and the capability summary, for the summary: the summary is refused and the time is not", async (t) => {
+  const m = machine(t);
+  writeSaved(m, { seats: [limited("default", T0 + 2 * 60 * MINUTE)], takes: true });
+  const d = dispatcherOf(m);
+  d.doable.give(refused(422, "doable_error: capabilities: Value error, it holds a Doable API key: send it again without the key"));
+  d.doable.give(waitAnswer({ takes_plan_limit: true }));
+  await d.to(5 * SECOND);
+  assert.equal(d.doable.waits()[0].capabilities, CAPABILITIES);
+  assert.equal(existsSync(join(m.dir, "capabilities.txt")), false);
+  assert.deepEqual([saved(m).takes_plan_limit, saved(m).state], [true, "plan_limit"]);
+  // The next wait comes 30 seconds later, with the time and with no summary.
+  await d.to(30 * SECOND);
+  assert.deepEqual(picked(d.doable.waits()[1], ["at", "capabilities", "planLimitUntil"]), { at: T0 + 30 * SECOND, capabilities: null, planLimitUntil: "2026-12-09T12:00:00Z" });
+  await d.stop();
+});
+
+test("while it is not known whether Doable takes the plan-limit time (a first start, or a dispatcher.json of plugin 0.8.6), a plan limit opens one wait of 0 seconds with the time; its answer says whether more follow", async (t) => {
+  for (const { takes, waitsAfter } of [
+    // Doable takes it: a wait every 30 seconds, with the time and 0 seconds.
+    { takes: true, waitsAfter: [35, 65, 95] },
+    // An older Doable: its answer does not say so, and no wait follows.
+    { takes: undefined, waitsAfter: [] },
+  ]) {
+    // One slot: the capability summary session holds it, so no wait opened before the plan limit.
+    const m = machine(t, { sessions: 1, capabilities: null });
+    const d = dispatcherOf(m);
+    for (let i = 0; i < 100; i += 1) d.doable.give(waitAnswer(takes === undefined ? {} : { takes_plan_limit: takes }));
+    await d.to(0);
+    assert.equal(d.doable.waits().length, 0);
+    const [summary] = d.sessions.started;
+    endWith(summary, planLimitOutput(sessionIdOf(summary), { resetsAt: epochOf(T0 + 3 * 24 * 60 * MINUTE) }), 0);
+    await d.to(100 * SECOND);
+    const header = "2026-12-12T10:01:00Z";
+    assert.deepEqual(picked(d.doable.waits()[0], ["at", "waitSeconds", "planLimitUntil"]), { at: T0 + 5 * SECOND, waitSeconds: 0, planLimitUntil: header });
+    assert.deepEqual(
+      d.doable.waits().slice(1).map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      waitsAfter.map((at) => [at, 0, header]),
+    );
+    assert.deepEqual([saved(m).takes_plan_limit, saved(m).state], [takes === true, "plan_limit"]);
+    await d.to(30 * MINUTE);
+    assert.equal(d.doable.waits().length, takes === true ? 60 : 1);
+    await d.stop();
+  }
+});
+
+test("an answer that does not say that Doable takes the plan-limit time, after one that did: no wait at the plan limit, and the holds go without the time", async (t) => {
+  const m = machine(t);
+  const earlier = isoOf(T0 - 10 * MINUTE);
+  const entry = { request_id: "CA-7K2M9Q", state: "waits_for_slot", session: null, session_id: null, seat: null, pid: null, starts: 1, why: "again", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier };
+  writeSaved(m, { seats: [limited("default", T0 + 2 * 60 * MINUTE)], takes: true, requests: [entry] });
+  const d = dispatcherOf(m);
+  // A Doable rolled back to a release from before the time: its answer has no takes_plan_limit. The one wait that
+  // carried the time lasted 0 seconds, so an older Doable MCP, which drops the header, gave it only a request that was
+  // queued already.
+  d.doable.give(waitAnswer());
+  await d.to(30 * MINUTE);
+  assert.equal(d.doable.waits().length, 1);
+  assert.deepEqual(picked(d.doable.waits()[0], ["waitSeconds", "planLimitUntil"]), { waitSeconds: 0, planLimitUntil: "2026-12-09T12:00:00Z" });
+  assert.equal(saved(m).takes_plan_limit, false);
+  assert.deepEqual(
+    d.doable.holdsOf("CA-7K2M9Q").map((call) => call.planLimitUntil),
+    ["2026-12-09T12:00:00Z", ...Array(7).fill(null)],
+  );
+  await d.stop();
+});
+
+test("a seat that has room before the plan-limit time that Doable holds (add-seat, a sign-in hold that ended, or a start that finds one): one wait of 0 seconds with no time clears it, also with no free slot", async (t) => {
+  const earlier = isoOf(T0 - 10 * MINUTE);
+  const entry = { request_id: "CA-7K2M9Q", state: "waits_for_slot", session: null, session_id: null, seat: null, pid: null, starts: 1, why: "again", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier };
+  const weekly = T0 + 3 * 24 * 60 * MINUTE;
+  const header = "2026-12-12T10:00:00Z";
+  {
+    // add-seat while every seat is at its plan limit, with one slot and a request that waits for a seat.
+    const m = machine(t, { sessions: 1 });
+    writeSaved(m, { seats: [limited("default", weekly)], takes: true, requests: [entry] });
+    const d = dispatcherOf(m);
+    for (let i = 0; i < 20; i += 1) d.doable.give(waitAnswer({ takes_plan_limit: true }));
+    await d.to(2 * MINUTE);
+    assert.deepEqual(
+      d.doable.waits().map((call) => [(call.at - T0) / SECOND, call.planLimitUntil]),
+      [0, 30, 60, 90, 120].map((at) => [at, header]),
+    );
+    const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+    mkdirSync(join(m.base, "claude-bot2"));
+    writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, seats: [{ name: "bot2", configDir: join(m.base, "claude-bot2") }] }));
+    await d.to(60 * MINUTE);
+    // The request starts on bot2 at the next tick, and fills the slot; the wait goes once the 30 seconds after the last
+    // one passed.
+    assert.deepEqual(picked(markers(m.dir).at(-1), ["seat", "at"]), { seat: "bot2", at: isoOf(T0 + 125 * SECOND) });
+    assert.deepEqual(
+      d.doable.waits().slice(5).map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[150, 0, null]],
+    );
+    assert.ok(d.doable.holdsOf("CA-7K2M9Q").filter((call) => call.at > T0 + 2 * MINUTE).every((call) => call.planLimitUntil === null));
+    await d.stop();
+  }
+  {
+    // A sign-in hold that ends before the plan limit of the other seat.
+    const m = machine(t, { sessions: 1, seats: ["bot2"] });
+    const held = { name: "bot2", plan_limit_until: null, plan_limit_type: null, sign_in_until: isoOf(T0 + 10 * MINUTE) };
+    writeSaved(m, { seats: [limited("default", weekly), held], takes: true, requests: [entry] });
+    const d = dispatcherOf(m);
+    for (let i = 0; i < 40; i += 1) d.doable.give(waitAnswer({ takes_plan_limit: true }));
+    await d.to(60 * MINUTE);
+    const after = d.doable.waits().filter((call) => call.at >= T0 + 10 * MINUTE);
+    assert.deepEqual(
+      after.map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[600, 0, null]],
+    );
+    assert.equal(d.sessions.started.length, 1);
+    await d.stop();
+  }
+  {
+    // A start that finds a seat with room and default at its plan limit: the dispatcher before this one could have
+    // sent default's time.
+    const m = machine(t, { sessions: 1, seats: ["bot2"] });
+    writeSaved(m, { seats: [limited("default", weekly)], takes: true, requests: [entry] });
+    const d = dispatcherOf(m);
+    for (let i = 0; i < 5; i += 1) d.doable.give(waitAnswer({ takes_plan_limit: true }));
+    await d.to(30 * MINUTE);
+    assert.deepEqual(
+      d.doable.waits().map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[0, 0, null]],
+    );
+    assert.equal(markers(m.dir).at(-1).seat, "bot2");
+    await d.stop();
+  }
+});
+
+test("fill first: a session starts on the first seat with room in the order default, then the added seats; on an added seat it runs in that seat's config folder, with no Claude credential variable, and loads the plugin from the dispatcher's folder", async (t) => {
+  const m = machine(t, { sessions: 1, seats: ["bot2", "bot3"] });
+  const credentials = {
+    ANTHROPIC_AUTH_TOKEN: "auth-token-not-used",
+    CLAUDE_CODE_OAUTH_TOKEN: "oauth-token-not-used",
+    CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "refresh-token-not-used",
+    CLAUDE_CODE_OAUTH_SCOPES: "user:inference",
+    CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3",
+  };
+  const ownFolder = join(m.base, "claude-own");
+  Object.assign(m.env, { CLAUDE_CONFIG_DIR: ownFolder, ...credentials });
+  const d = dispatcherOf(m);
+  d.doable.give(requestGiven("CA-7K2M9Q"));
+  await d.to(5 * SECOND);
+  // `default`: the start script's environment, as with no seat.
+  const [first] = d.sessions.started;
+  assert.equal(first.env.CLAUDE_CONFIG_DIR, ownFolder);
+  assert.equal(first.env.ANTHROPIC_AUTH_TOKEN, credentials.ANTHROPIC_AUTH_TOKEN);
+  assert.deepEqual(first.args, sessionLine(["--effort", "xhigh"], sessionIdOf(first)));
+  assert.equal(entryOf(m, "CA-7K2M9Q").seat, "default");
+  endWith(first, planLimitOutput(sessionIdOf(first), { resetsAt: epochOf(T0 + 60 * MINUTE) }));
+  await d.to(10 * SECOND);
+  // `default` is at its limit: the request gets bot2 at once, as its start 1.
+  assert.equal(d.sessions.started.length, 2);
+  const second = d.sessions.started[1];
+  assert.equal(second.env.CLAUDE_CONFIG_DIR, join(m.base, "claude-bot2"));
+  for (const name of [...Object.keys(credentials), "ANTHROPIC_API_KEY"]) assert.equal(second.env[name], undefined, name);
+  assert.equal(second.env.DOABLE_API_KEY, KEY);
+  assert.equal(second.env.DOABLE_CODE_AGENT_SESSION, "1");
+  assert.deepEqual(second.args, ["-p", "--plugin-dir", pluginRoot, ...sessionLine(["--effort", "xhigh"], sessionIdOf(second)).slice(1)]);
+  assert.deepEqual(picked(markers(m.dir).at(-1), ["why", "start", "seat"]), { why: "again", start: 1, seat: "bot2" });
+  assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "seat", "starts"]), { state: "running", seat: "bot2", starts: 1 });
+  assert.deepEqual(
+    saved(m).seats.map((seat) => [seat.name, seat.plan_limit_until]),
+    [
+      ["default", isoOf(T0 + 61 * MINUTE)],
+      ["bot2", null],
+      ["bot3", null],
+    ],
+  );
+  // The session's tokens are counted for its seat.
+  appendFileSync(second.logFile, resultEvent(sessionIdOf(second), { opus: [1, 2, 3, 4] }));
+  d.doable.answerHolds("CA-7K2M9Q", stateOf("CA-7K2M9Q", "done"));
+  second.end(0);
+  await d.to(15 * SECOND);
+  assert.deepEqual(
+    usageLines(m).map((line) => [line.session_id, line.seat]),
+    [[sessionIdOf(second), "bot2"]],
+  );
+  // A seat that leaves config.json leaves dispatcher.json at the next write.
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, seats: config.seats.slice(0, 1) }));
+  await d.to(20 * SECOND);
+  assert.deepEqual(
+    saved(m).seats.map((seat) => seat.name),
+    ["default", "bot2"],
+  );
+  await d.stop();
+});
+
+test("the plan-limit time that Doable holds comes from a hold that carried it, or from a wait that carried it: either one makes a seat that has room before it send one wait with no time", async (t) => {
+  const addBot2 = (m) => {
+    const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+    writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, seats: [{ name: "bot2", configDir: join(m.base, "claude-bot2") }] }));
+  };
+  const header = "2026-12-12T10:01:00Z";
+  const weekly = { resetsAt: epochOf(T0 + 3 * 24 * 60 * MINUTE) };
+  {
+    // Only a hold: the wait that carried the time got no answer.
+    const m = machine(t, { sessions: 1 });
+    const d = dispatcherOf(m);
+    d.doable.give(waitAnswer({ takes_plan_limit: true, request: { id: "CA-7K2M9Q", status: "working", machine: MACHINE, cancel_requested: false } }));
+    await d.to(5 * SECOND);
+    endWith(d.sessions.started[0], planLimitOutput(sessionIdOf(d.sessions.started[0]), weekly));
+    await d.to(10 * SECOND);
+    assert.deepEqual(d.doable.holdsOf("CA-7K2M9Q").at(-1).planLimitUntil, header);
+    assert.deepEqual(d.doable.waits().at(-1).planLimitUntil, header);
+    addBot2(m);
+    d.doable.give({ status: 502, json: null, why: null });
+    await d.to(60 * SECOND);
+    assert.equal(markers(m.dir).at(-1).seat, "bot2");
+    assert.deepEqual(
+      d.doable.waits().slice(2).map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[40, 0, null]],
+    );
+    await d.stop();
+  }
+  {
+    // Only a wait: the dispatcher.json of plugin 0.8.6 does not say whether Doable takes the time, so the hold of the
+    // request that waits for a seat goes without it, and the wait that finds out carries it.
+    const m = machine(t, { sessions: 1 });
+    const earlier = isoOf(T0 - 10 * MINUTE);
+    const entry = { request_id: "CA-7K2M9Q", state: "waits_for_slot", session: null, session_id: null, pid: null, starts: 1, why: "again", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier };
+    writeFileSync(
+      join(m.dir, "dispatcher.json"),
+      JSON.stringify({ format: 1, plugin: "0.8.6", pid: 1, started_at: earlier, state: "all_slots_busy", state_since: earlier, state_detail: null, last_wait: null, requests: [entry], other_work: null }),
+    );
+    const d = dispatcherOf(m);
+    for (let i = 0; i < 10; i += 1) d.doable.give(waitAnswer({ takes_plan_limit: true }));
+    await d.to(0);
+    endWith(d.sessions.started[0], planLimitOutput(sessionIdOf(d.sessions.started[0]), weekly));
+    await d.to(20 * SECOND);
+    assert.ok(d.doable.holdsOf("CA-7K2M9Q").every((call) => call.planLimitUntil === null));
+    assert.deepEqual(
+      d.doable.waits().map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[5, 0, header]],
+    );
+    addBot2(m);
+    await d.to(60 * SECOND);
+    assert.equal(markers(m.dir).at(-1).seat, "bot2");
+    assert.deepEqual(
+      d.doable.waits().slice(1).map((call) => [(call.at - T0) / SECOND, call.waitSeconds, call.planLimitUntil]),
+      [[35, 0, null]],
+    );
+    await d.stop();
+  }
+});
+
+test("a remove-seat of the only seat with room just before a request's session starts: no session starts, and the dispatcher goes on", async (t) => {
+  const m = machine(t, { sessions: 1, seats: ["bot2"] });
+  writeSaved(m, { seats: [limited("default", T0 + 2 * 60 * MINUTE)] });
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  const removed = { ...config, effort: "high" };
+  delete removed.seats;
+  const without = join(m.base, "config-with-no-seat.json");
+  writeFileSync(without, JSON.stringify(removed));
+  // session-effort runs `claude --help` after the dispatcher found a seat with room, when the effort of config.json
+  // changed: from its second run on, this one writes config.json with no seat, as a remove-seat at that moment does.
+  const ran = join(m.base, "help-ran");
+  writeFileSync(
+    m.claude,
+    `#!/bin/bash\nif [ "$1" = --help ]; then\n[ -e ${q(ran)} ] && /bin/cp ${q(without)} ${q(join(m.dir, "config.json"))}\n: > ${q(ran)}\nprintf '%s\\n' ${q(HELP_WITH_EFFORT)}\nexit 0\nfi\n`,
+    { mode: 0o700 },
+  );
+  const d = dispatcherOf(m);
+  await d.to(0);
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, effort: "high" }));
+  d.doable.give(requestGiven("CA-7K2M9Q"));
+  await d.to(30 * SECOND);
+  assert.equal(d.outcome(), null);
+  assert.equal(d.sessions.started.length, 0);
+  assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "seat"]), { state: "waits_for_slot", seat: null });
+  assert.deepEqual([saved(m).state, saved(m).seats.map((seat) => seat.name)], ["plan_limit", ["default"]]);
+  await d.stop();
+});
+
+test("a sign-in that does not work, on a machine with added seats: the seat gets no session for 30 minutes, and the end does not count while another seat has no sign-in hold; when every seat waits for a sign-in, it counts and the dispatcher waits for a person until the first hold ends", async (t) => {
+  const m = machine(t, { sessions: 1, seats: ["bot2"] });
+  const d = dispatcherOf(m);
+  d.doable.give(requestGiven("CA-7K2M9Q"));
+  await d.to(5 * SECOND);
+  const [first] = d.sessions.started;
+  endWith(first, signInOutput(sessionIdOf(first)));
+  await d.to(10 * SECOND);
+  assert.equal(seatOf(m, "default").sign_in_until, isoOf(T0 + 10 * SECOND + 30 * MINUTE));
+  assert.equal(d.sessions.started.length, 2);
+  assert.deepEqual(picked(markers(m.dir).at(-1), ["why", "start", "seat"]), { why: "again", start: 1, seat: "bot2" });
+  assert.equal(saved(m).state, "all_slots_busy");
+  // bot2's sign-in does not work either: no other seat can take the request, so the end counts, as a failed start.
+  const second = d.sessions.started[1];
+  endWith(second, signInOutput(sessionIdOf(second), "Not logged in · Please run /login"));
+  await d.to(15 * SECOND);
+  assert.equal(seatOf(m, "bot2").sign_in_until, isoOf(T0 + 15 * SECOND + 30 * MINUTE));
+  assert.equal(entryOf(m, "CA-7K2M9Q").starts, 1);
+  assert.deepEqual([saved(m).state, saved(m).state_detail], ["waits_for_person", "every seat needs a sign-in"]);
+  const waits = d.doable.waits().length;
+  await d.to(10 * SECOND + 30 * MINUTE - 5 * SECOND);
+  assert.equal(d.sessions.started.length, 2);
+  assert.equal(d.doable.waits().length, waits);
+  // `default`'s hold ends first: the request gets it, as its start 2.
+  await d.to(10 * SECOND + 30 * MINUTE);
+  assert.equal(d.sessions.started.length, 3);
+  assert.deepEqual(picked(markers(m.dir).at(-1), ["why", "start", "seat"]), { why: "again", start: 2, seat: "default" });
+  await d.stop();
+});
+
+for (const { what, seats, output } of [
+  {
+    what: "an organization's limit (its limit_kind)",
+    seats: ["bot2"],
+    output: (id) => planLimitOutput(id, { resetsAt: epochOf(T0 + 60 * MINUTE), limitKind: "org_spend_cap", text: "You've hit your monthly spend limit · resets Jan 1" }),
+  },
+  { what: "an organization's limit (its text)", seats: ["bot2"], output: (id) => planLimitOutput(id, { resetsAt: epochOf(T0 + 60 * MINUTE), text: "Your org is out of usage · resets Jan 1" }) },
+  { what: "a sign-in that does not work, on a machine with no added seat", seats: [], output: (id) => signInOutput(id) },
+]) {
+  test(`${what} ends a session as any other end: it counts, a short one is a failed start, and no seat gets a mark`, async (t) => {
+    const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1, seats });
+    endWith(session, output(sessionIdOf(session)));
+    await d.to(10 * SECOND);
+    assert.equal(saved(m).state, "paused_after_failed_start");
+    assert.equal(entryOf(m, "CA-7K2M9Q").starts, 1);
+    assert.ok(saved(m).seats.every((seat) => seat.plan_limit_until === null && seat.sign_in_until === null));
+    await d.stop();
+  });
+}
+
+test("the capability summary and service work run only on the seat default: while it has no room, the summary waits and service work does not start, and requests go to the added seats", async (t) => {
+  const m = machine(t, { capabilities: null, seats: ["bot2"] });
+  writeSaved(m, { seats: [limited("default", T0 + 10 * MINUTE, "five_hour")] });
+  const d = dispatcherOf(m);
+  d.doable.give(requestGiven("CA-7K2M9Q"));
+  await d.to(5 * SECOND);
+  d.doable.give(waitAnswer({ service_work: { services: [{ id: "vpn", label: "Office VPN" }], note: "Check the VPN." } }));
+  await d.to(10 * MINUTE - 5 * SECOND);
+  assert.deepEqual(
+    markers(m.dir).map((marker) => [marker.work, marker.seat]),
+    [["request", "bot2"]],
+  );
+  assert.equal(existsSync(join(m.dir, "service-work.json")), false);
+  // `default` has room again: the summary starts on it, in the free slot.
+  await d.to(10 * MINUTE);
+  assert.deepEqual(
+    markers(join(m.dir, "sessions", "2")).map((marker) => [marker.work, marker.seat]),
+    [["capability_summary", "default"]],
+  );
+  assert.equal(saved(m).other_work.seat, "default");
+  await d.stop();
+});
+
+test("a capability summary session that ends at the plan limit starts again once default has room", async (t) => {
+  const m = machine(t, { capabilities: null });
+  const d = dispatcherOf(m);
+  await d.to(0);
+  const [summary] = d.sessions.started;
+  endWith(summary, planLimitOutput(sessionIdOf(summary), { resetsAt: epochOf(T0 + 10 * MINUTE) }), 0);
+  const summaries = () => markers(m.dir).filter((marker) => marker.work === "capability_summary").length;
+  await d.to(11 * MINUTE - 5 * SECOND);
+  assert.equal(summaries(), 1);
+  await d.to(11 * MINUTE);
+  assert.equal(summaries(), 2);
+  await d.stop();
+});
+
+test("at a plan limit, the self-update does not wait for the requests that wait for a seat", async (t) => {
+  const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { autoUpdate: false });
+  d.doable.give(waitAnswer({ takes_plan_limit: true, update: { version: "9.0.0" } }));
+  await d.to(10 * SECOND);
+  // While the request's session runs, the dispatcher drains.
+  assert.equal(saved(m).state, "drains_for_update");
+  endWith(session, planLimitOutput(sessionIdOf(session), { resetsAt: epochOf(T0 + 60 * MINUTE) }));
+  await d.to(15 * SECOND);
+  assert.equal(entryOf(m, "CA-7K2M9Q").state, "waits_for_slot");
+  assert.deepEqual([saved(m).state, saved(m).state_detail], ["waits_for_person", "a person must update the plugin to 9.0.0"]);
+  await d.stop();
+});
+
+test("a dispatcher's start restores the seats before it judges a session that ended while no dispatcher ran: its plan-limit end makes the seat's mark later, never earlier, and does not count; a session that was still starting gives back no start", async (t) => {
+  const m = machine(t, { seats: ["bot2"] });
+  const [sessionId, startingId] = [randomUUID(), randomUUID()];
+  const earlier = isoOf(T0 - 10 * MINUTE);
+  writeSaved(m, {
+    seats: [limited("default", T0 + 5 * MINUTE, "five_hour"), { name: "bot2", plan_limit_until: null, plan_limit_type: null, sign_in_until: isoOf(T0 + 20 * MINUTE) }],
+    takes: true,
+    requests: [
+      { request_id: "CA-7K2M9Q", state: "running", session: 1, session_id: sessionId, seat: "default", pid: null, starts: 1, why: "new", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier },
+      // Its start 2 was not counted yet: the dispatcher before this one ended right after the session's start.
+      { request_id: "CA-BBBBB2", state: "starting", session: 2, session_id: startingId, seat: "default", pid: null, starts: 1, why: "again", claimed_at: earlier, session_started_at: earlier, last_hold_at: earlier },
+    ],
+  });
+  writeFileSync(join(m.dir, "session.jsonl"), planLimitOutput(sessionId, { resetsAt: epochOf(T0 + 30 * MINUTE) }));
+  // The second end, judged after the first, gives an earlier reset: the mark stays the first one's.
+  mkdirSync(join(m.dir, "sessions", "2"), { recursive: true });
+  writeFileSync(join(m.dir, "sessions", "2", "session.jsonl"), planLimitOutput(startingId, { resetsAt: epochOf(T0 + 15 * MINUTE), rateLimitType: "five_hour" }));
+  const d = dispatcherOf(m);
+  await d.to(0);
+  assert.deepEqual(seatOf(m, "default"), limited("default", T0 + 31 * MINUTE));
+  assert.equal(seatOf(m, "bot2").sign_in_until, isoOf(T0 + 20 * MINUTE));
+  assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "starts", "seat"]), { state: "waits_for_slot", starts: 0, seat: null });
+  assert.deepEqual(picked(entryOf(m, "CA-BBBBB2"), ["state", "starts", "seat"]), { state: "waits_for_slot", starts: 1, seat: null });
+  // No seat has room, and Doable takes the plan-limit time: the hold of the request carries `default`'s.
+  assert.equal(saved(m).state, "plan_limit");
+  assert.deepEqual(
+    d.doable.holdsOf("CA-7K2M9Q").map((call) => call.planLimitUntil),
+    ["2026-12-09T10:31:00Z"],
+  );
+  // bot2's sign-in hold ends first: the requests get bot2, as their starts 1 and 2.
+  await d.to(20 * MINUTE - 5 * SECOND);
+  assert.equal(d.sessions.started.length, 0);
+  await d.to(20 * MINUTE);
+  assert.deepEqual(
+    markers(m.dir).concat(markers(join(m.dir, "sessions", "2"))).filter((marker) => marker.at === isoOf(T0 + 20 * MINUTE)).map((marker) => picked(marker, ["request_id", "start", "seat"])),
+    [
+      { request_id: "CA-7K2M9Q", start: 1, seat: "bot2" },
+      { request_id: "CA-BBBBB2", start: 2, seat: "bot2" },
+    ],
+  );
+  await d.stop();
+});
+
+for (const { what, resetsAt } of [
+  { what: "a reset that passed", resetsAt: epochOf(T0 - 10 * MINUTE) },
+  { what: "no reset", resetsAt: undefined },
+  { what: "a reset in milliseconds", resetsAt: epochOf(T0 + 3 * 24 * 60 * MINUTE) * 1000 },
+  { what: "a reset past the last time that a date can hold", resetsAt: 1e13 },
+]) {
+  test(`a plan-limit end with ${what}: the seat waits one hour from the end, and no session starts on it before`, async (t) => {
+    const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q", { sessions: 1 });
+    endWith(session, planLimitOutput(sessionIdOf(session), { resetsAt }));
+    await d.to(10 * SECOND);
+    assert.equal(seatOf(m, "default").plan_limit_until, isoOf(T0 + 10 * SECOND + 60 * MINUTE));
+    assert.equal(entryOf(m, "CA-7K2M9Q").starts, 0);
+    await d.to(10 * SECOND + 60 * MINUTE - 5 * SECOND);
+    assert.equal(d.sessions.started.length, 1);
+    await d.to(10 * SECOND + 60 * MINUTE);
+    assert.equal(d.sessions.started.length, 2);
+    await d.stop();
+  });
+}
+
+test("Doable MCP's client sends the plan-limit time in its header only on a call that carries it", async (t) => {
+  const pluginDir = mkdtempSync(join(tmpdir(), "code-agent-dispatcher-plugin-"));
+  t.after(() => rmSync(pluginDir, { recursive: true, force: true }));
+  const doable = await httpDoable(t, "CA-7K2M9Q");
+  writeFileSync(
+    join(pluginDir, ".mcp.json"),
+    JSON.stringify({ mcpServers: { doable: { type: "http", url: doable.url, headers: { Authorization: "Bearer ${DOABLE_API_KEY}", "X-Doable-Plugin-Version": RELEASE } } } }),
+  );
+  const m = machine(t, { pluginDir });
+  const client = doableClient({ dir: m.dir, env: m.env });
+  const header = "2026-12-09T12:01:00Z";
+  const hold = "/code-agent/requests/CA-7K2M9Q/hold";
+  await client.wait({ waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2, planLimitUntil: header });
+  await client.hold("CA-7K2M9Q", { effort: "xhigh", planLimitUntil: header });
+  await client.hold("CA-7K2M9Q", { effort: "xhigh" });
+  await client.failed("CA-7K2M9Q", "Two sessions ended with no result.", { effort: "xhigh" });
+  assert.deepEqual(
+    doable.calls.map((call) => [call.path, call.headers["x-doable-code-agent-plan-limit-until"]]),
+    [
+      ["/code-agent/wait", header],
+      [hold, header],
+      [hold, undefined],
+      ["/code-agent/requests/CA-7K2M9Q/failed", undefined],
+    ],
+  );
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

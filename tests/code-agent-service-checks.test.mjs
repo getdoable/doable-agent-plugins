@@ -1058,6 +1058,145 @@ test("a read of the Claude plan's usage that fails keeps the last one with its t
   assert.equal(claude.runs(), 5);
 });
 
+// A fake `claude` of the machine `m` for its seats `seats` (config.json gets them): it writes, for each run, the folder
+// of its login ("default" for the machine's own) and two credential variables (or "none") to the file that `runs()`
+// reads, then gives the answer of `/usage` with `percent` used of the 5 hours for that login (`percents`, by folder).
+function seatClaude(m, seats, percents) {
+  const calls = join(m.base, "seat-calls");
+  const claude = join(m.base, "claude");
+  writeFileSync(
+    claude,
+    `#!/bin/sh\nlogin="\${CLAUDE_CONFIG_DIR:-default}"\necho "$login|\${CLAUDE_CODE_OAUTH_TOKEN:-none}|\${ANTHROPIC_AUTH_TOKEN:-none}" >> '${calls}'\ncat "${join(m.base, "answers")}/$(echo "$login" | tr / _).json"\n`,
+    { mode: 0o755 },
+  );
+  mkdirSync(join(m.base, "answers"));
+  for (const [login, percent] of Object.entries(percents)) {
+    const result = `Current session: ${percent}% used · resets Dec 15 at 4pm (America/Los_Angeles)`;
+    writeFileSync(join(m.base, "answers", `${login.replaceAll("/", "_")}.json`), JSON.stringify({ type: "result", is_error: false, num_turns: 0, total_cost_usd: 0, result }));
+  }
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, claude, path: "/usr/bin:/bin", seats }));
+  return { runs: () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []) };
+}
+
+// The windows of the fake's answer with `percent` used.
+const sessionWindow = (percent) => [{ window: "five_hours", model: null, used_percent: percent, resets: "Dec 15 at 4pm (America/Los_Angeles)" }];
+
+// dispatcher.json with these states of the seats.
+function writeSeatStates(m, seats) {
+  writeFileSync(join(m.dir, "dispatcher.json"), JSON.stringify({ format: 1, state: "waits_for_requests", requests: [], other_work: null, seats, takes_plan_limit: true }));
+}
+
+test("with added seats, the helper reads each seat's plan usage on its own login, one after the other and each every 10 minutes; while Doable takes them, the report has each seat's windows, its plan limit and its sign-in, default first", async (t) => {
+  let takesSeats = true;
+  const doable = await fakeDoable(t, () => ({ status: 200, json: { told: [], check_now: [], takes_claude_usage: true, ...(takesSeats === undefined ? {} : { takes_claude_usage_seats: takesSeats }) } }));
+  const m = machine(t, doable.url);
+  // Credential variables of the start script's environment: they win over a folder's own sign-in.
+  m.env = { ...m.env, CLAUDE_CODE_OAUTH_TOKEN: "oauth-token-test", ANTHROPIC_AUTH_TOKEN: "auth-token-test" };
+  const b = join(m.base, "seat-b");
+  const c = join(m.base, "seat-c");
+  const claude = seatClaude(m, [{ name: "b", configDir: b }, { name: "c", configDir: c }], { default: 10, [b]: 50, [c]: 70 });
+  const helper = helperOf(m);
+  // The first answer says that Doable takes the usage and the seats: the reads start after it.
+  await roundAndRead(m, helper, 0);
+  assert.deepEqual(claude.runs(), ["default|oauth-token-test|auth-token-test", `${b}|none|none`, `${c}|none|none`]);
+  writeSeatStates(m, [
+    { name: "default", plan_limit_until: null, plan_limit_type: null, sign_in_until: null },
+    { name: "b", plan_limit_until: at(T0 + 2 * HOUR), plan_limit_type: "five_hour", sign_in_until: null },
+    // A sign-in hold that ended counts as none.
+    { name: "c", plan_limit_until: null, plan_limit_type: null, sign_in_until: at(T0 + 10 * MINUTE) },
+  ]);
+  await roundAndRead(m, helper, 30 * 1000);
+  const usage = doable.requests.at(-1).body.claude_usage;
+  assert.deepEqual(usage.limits, sessionWindow(10));
+  assert.deepEqual(usage.seats, [
+    { name: "default", limits: sessionWindow(10), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: false },
+    { name: "b", limits: sessionWindow(50), limits_read_at: at(T0), plan_limit_until: at(T0 + 2 * HOUR), needs_sign_in: false },
+    { name: "c", limits: sessionWindow(70), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: true },
+  ]);
+  assert.deepEqual(readServiceState(m.dir).plan_limits_by_seat, { b: { limits: sessionWindow(50), read_at: at(T0) }, c: { limits: sessionWindow(70), read_at: at(T0) } });
+  // Each seat again 10 minutes after its last read.
+  await roundAndRead(m, helper, 9 * MINUTE);
+  assert.equal(claude.runs().length, 3);
+  await roundAndRead(m, helper, 10 * MINUTE);
+  assert.equal(claude.runs().length, 6);
+  await roundAndRead(m, helper, 10 * MINUTE + 30 * 1000);
+  assert.deepEqual(doable.requests.at(-1).body.claude_usage.seats.map((seat) => [seat.name, seat.limits_read_at, seat.needs_sign_in]), [
+    ["default", at(T0 + 10 * MINUTE), false],
+    ["b", at(T0 + 10 * MINUTE), false],
+    ["c", at(T0 + 10 * MINUTE), false],
+  ]);
+
+  // remove-seat took c out: its windows leave the state and the report, and it is read no more.
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, seats: [{ name: "b", configDir: b }] }));
+  await roundAndRead(m, helper, 11 * MINUTE);
+  assert.deepEqual(Object.keys(readServiceState(m.dir).plan_limits_by_seat), ["b"]);
+  assert.deepEqual(doable.requests.at(-1).body.claude_usage.seats.map((seat) => seat.name), ["default", "b"]);
+  await roundAndRead(m, helper, 20 * MINUTE);
+  assert.deepEqual(claude.runs().slice(6), ["default|oauth-token-test|auth-token-test", `${b}|none|none`]);
+
+  // A Doable that does not say that it takes the seats: no `seats` in the report, and only default is read.
+  takesSeats = undefined;
+  await roundAndRead(m, helper, 21 * MINUTE);
+  await roundAndRead(m, helper, 22 * MINUTE);
+  assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
+  await roundAndRead(m, helper, 30 * MINUTE);
+  assert.deepEqual(claude.runs().slice(8), ["default|oauth-token-test|auth-token-test"]);
+
+  // Contrast: a Doable that takes the seats, on a machine with no added seat, gets no `seats`.
+  takesSeats = true;
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, seats: [] }));
+  await roundAndRead(m, helper, 31 * MINUTE);
+  await roundAndRead(m, helper, 32 * MINUTE);
+  assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
+  assert.deepEqual(readServiceState(m.dir).plan_limits_by_seat, {});
+});
+
+test("a report with the seats that Doable refuses with 422 turns them off, until an answer takes them again; service.log names the seat whose read failed", async (t) => {
+  let status = 200;
+  const doable = await fakeDoable(t, () => (status === 200 ? { status, json: { told: [], check_now: [], takes_blocked: true, takes_claude_usage: true, takes_claude_usage_seats: true } } : { status, json: { detail: "refused" } }));
+  const m = machine(t, doable.url);
+  const b = join(m.base, "seat-b");
+  // No answer for b: its read fails.
+  seatClaude(m, [{ name: "b", configDir: b }], { default: 10 });
+  const helper = helperOf(m);
+  await roundAndRead(m, helper, 0);
+  await roundAndRead(m, helper, 30 * 1000);
+  assert.ok(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"));
+  // The default seat's read keeps its line; the line of b's read names b.
+  const log = readFileSync(join(m.dir, "service.log"), "utf8").trim().split("\n");
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes('"b"'), log[0]);
+  status = 422;
+  await roundAndRead(m, helper, 2 * MINUTE);
+  // Only the seats go: a Doable from before them takes the usage and the blocked tells.
+  const kept = readServiceState(m.dir);
+  assert.deepEqual([kept.takes_blocked, kept.takes_claude_usage, kept.takes_claude_usage_seats], [true, true, false]);
+  // Doable takes the next report, which has the usage without the seats, and its answer says that it takes them again.
+  status = 200;
+  await roundAndRead(m, helper, 2 * MINUTE + 30 * 1000);
+  assert.ok(Object.hasOwn(doable.requests.at(-1).body, "claude_usage"));
+  assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
+  await roundAndRead(m, helper, 3 * MINUTE + 30 * 1000);
+  assert.ok(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"));
+});
+
+test("a report with no seats that Doable refuses with 422 still turns off the blocked tells, the Claude plan usage and the seats", async (t) => {
+  let status = 200;
+  const doable = await fakeDoable(t, () => (status === 200 ? { status, json: { told: [], check_now: [], takes_blocked: true, takes_claude_usage: true, takes_claude_usage_seats: true } } : { status, json: { detail: "refused" } }));
+  const m = machine(t, doable.url);
+  fakeClaude(m);
+  const helper = helperOf(m);
+  await roundAndRead(m, helper, 0);
+  await roundAndRead(m, helper, 30 * 1000);
+  assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
+  status = 422;
+  await roundAndRead(m, helper, 2 * MINUTE);
+  const kept = readServiceState(m.dir);
+  assert.deepEqual([kept.takes_blocked, kept.takes_claude_usage, kept.takes_claude_usage_seats], [false, false, false]);
+});
+
 // A port of this computer on which nothing listens.
 async function closedPort() {
   const server = createServer();

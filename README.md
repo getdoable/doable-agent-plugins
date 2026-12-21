@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.8.6` | Resolve context requests and serve code agent requests | Doable MCP |
+| `doable-code-context` | `0.9.0` | Resolve context requests and serve code agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the code agent requests that the machine serves. The C
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.8.6`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.9.0`). Doable MCP gives it to Doable with each wait
 of a code agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -162,7 +162,9 @@ value of the environment variable `DOABLE_CODE_AGENT_EFFORT`, which only the Alw
 sets, to the effort of each session that it starts (see [Effort](#effort)). The dispatcher sends the
 same three headers with its own calls to Doable MCP, and with each wait for a request also the
 number of sessions that it runs at the same time (`X-Doable-Code-Agent-Sessions`, see
-[Sessions](#sessions)). In any other session, the effort header is empty
+[Sessions](#sessions)). While every seat is at its Claude plan limit, its waits and its holds of a
+request with no session also send the time when the first seat has room again
+(`X-Doable-Code-Agent-Plan-Limit-Until`, see [Seats](#seats)). In any other session, the effort header is empty
 (Cursor can send the variable's reference as written), and Doable MCP sends Doable no effort. The
 Codex manifest does not send this header either.
 
@@ -368,8 +370,10 @@ command of [With nobody at the terminal](#with-nobody-at-the-terminal) (the bypa
 mode, Claude in Chrome, and no `ask_code_agent`), and with no tool to wait for requests: the
 session serves that one request and ends. While the session works, the dispatcher tells Doable
 every 4 minutes that the machine still has the request, so that a long step does not lose it. When
-a session ends with no result (for example at a plan limit), the dispatcher starts a new session
-for the request, which reads the notes that the session before it wrote (see [Sessions](#sessions)).
+a session ends with no result, the dispatcher starts a new session for the request, which reads the
+notes that the session before it wrote (see [Sessions](#sessions)). When a session ends at its
+Claude plan limit, that start does not count: the request waits for a seat with room, the machine's
+own Claude login or another login of the plan that you added (see [Seats](#seats)).
 When the dispatcher stops, the start script starts it again 5 seconds later when it ran for a
 minute or more; else it starts it again 5 minutes after it stops. The setup keeps a Mac awake while
 the service runs, and on a Mac starts the service at each login. Next to the dispatcher, the start
@@ -413,7 +417,8 @@ the path that `claude plugin list --json` names at that time.
 `status` shows whether it is on, whether self-update is on, whether the page is on, its address and
 whether it runs now, whether the helper runs, its last report to Doable and the services with their
 states, the effort of its sessions, the number of sessions, the dispatcher's state (since when and
-why), its last wait for a request, what each slot runs ("Slot 1: the session of CA-…"), the
+why), its last wait for a request, what each slot runs ("Slot 1: the session of CA-…", with its
+seat on a machine with added seats), one line for each seat (see [Seats](#seats)), the
 requests that it holds with no session (for example while a question waits for its answer), the
 version that Doable asked for (while the machine runs a lower one), the last activity of each slot,
 and the end of its log; the output of slot 1's sessions is in
@@ -454,7 +459,10 @@ the last three lines of the output that are not events, with secrets masked and 
 characters. For example:
 
 - "Not logged in · Please run /login": Claude Code is not signed in for the user that runs the
-  session. As that user, run `claude auth login` on the Claude plan, then `stop` and `start`.
+  session. As that user, run `claude auth login` on the Claude plan, then `stop` and `start`. On a
+  machine with added seats, `service.log` names the seat: for `default`, run `claude auth login`; for
+  an added seat, sign it in again as [Seats](#seats) says. The seat gets no session until its
+  30-minute hold ends, also after `stop` and `start`.
 - "--dangerously-skip-permissions cannot be used with root/sudo privileges": the session ran as
   root. This line is in `session.jsonl` only when a person ran the start script itself as root,
   for example from a system service that the person wrote: the setup and `start` refuse to run as
@@ -472,6 +480,13 @@ failed start: it starts no session and takes no new request for 5 minutes, or fo
 it ended a request after three such starts. The `service.log` of each slot holds the exit code of
 each session ("the serving session ended with code N", or "the serving session ended, exit code not
 known" for a session that ran while the dispatcher started again), and the page shows it.
+
+A session that ends at its seat's Claude plan limit is not a failed start: the dispatcher starts no
+session on that seat until the limit's reset, and the request waits for another seat with room (see
+[Seats](#seats)). When every seat is at its limit, the setup and `start` say so, with the time when
+the first seat has room again, and they do not wait 2 minutes for a session. On a machine with added
+seats, a session that ends because its seat's sign-in does not work holds that seat for 30 minutes,
+and `service.log` says to sign in again as that seat's account.
 
 The dispatcher reads the init line of each session (its `system` `init` event) for the plugin's
 Doable MCP server. When that line shows that another Doable MCP server of your settings took the
@@ -670,8 +685,9 @@ node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --se
   the capability summary. `status` gives the last activity of each slot, and the page shows one slot at a time
   ("Session 1", "Session 2"), with a switch between them.
 - The dispatcher keeps its state in `~/.doable/code-agent/<machine>/dispatcher.json`: its state, its last wait for
-  a request, and for each request that it holds, its slot, its state, how many sessions started for it and why. The
-  file holds no request text and no key. `status` and the page show it.
+  a request, for each request that it holds, its slot, its seat, its state, how many sessions started for it and why,
+  and for each seat, until when it is at its plan limit or waits for a sign-in (see [Seats](#seats)). The file holds no
+  request text and no key. `status` and the page show it.
 - Each request has a notes file, `~/.doable/code-agent/<machine>/requests/<request id>/notes.md`, which only you can
   read. Its session keeps it current: what it found, what it made, changed or deleted in the app (a login by its
   username, never a password), and what is left to do. A session can end at any moment, and the next session of the
@@ -680,11 +696,12 @@ node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --se
 - A session ends when its request ends, or when it asked the asker a question and no answer came in about 4 minutes.
   While the question waits for its answer (up to 24 hours), the dispatcher tells Doable every 30 seconds that it
   still has the request, and when the answer comes, it starts a new session for it before it takes a new request.
-- When a session ends with no result and no open question (it stopped, crashed or hit a plan limit), the dispatcher
-  starts a new session for the request, which reads the notes and the request: 3 sessions for a request at most, also
-  across a `stop` and `start`. After the third one, the dispatcher ends the request as failed, with a fixed summary
-  that says so and that the sessions' output is on this machine. A session that writes no output for 60 minutes is
-  stopped, and counts as such a session.
+- When a session ends with no result and no open question (it stopped or crashed), the dispatcher starts a new
+  session for the request, which reads the notes and the request: 3 sessions for a request at most, also across a
+  `stop` and `start`. After the third one, the dispatcher ends the request as failed, with a fixed summary that says so
+  and that the sessions' output is on this machine. A session that writes no output for 60 minutes is stopped, and
+  counts as such a session. A session that ends at its seat's Claude plan limit does not count: the request waits for
+  a seat with room, and its next session starts there (see [Seats](#seats)).
 - When Doable says that a request was cancelled or that another machine has it, the dispatcher stops its session:
   the session learns it at its next call to Doable, and the dispatcher ends it after 10 minutes.
 - When Doable asks for service work (see [Services](#services)), the dispatcher starts one session for it in a free
@@ -694,7 +711,8 @@ node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --se
 - All sessions share this machine: the checkouts, the local ports, the Chrome that you chose in Claude Code, and your
   Claude plan. The skill tells each session to work in a worktree of its own, to start a local server only on a free
   port, and to use only the browser tabs that it opened. When all sessions work, they use the Claude plan about as
-  fast as that many machines.
+  fast as that many machines. A session on an added seat uses that seat's Chrome profile and that seat's limits of
+  the plan (see [Seats](#seats)).
 - A machine that a release before 0.7.0 set up runs 2 sessions after its next self-update or `start`, and a machine
   of 0.7.0 keeps its number. To keep one session, set 1 in Doable's Settings > Code agent, or while it has no number,
   run `stop`, then `start --machine <machine> --sessions 1`.
@@ -756,8 +774,9 @@ seconds. Its process, the helper, also sends the service report to Doable (see
   Service work, Capability summary, Cannot start, Plan limit reached, Free (no session runs in the
   slot now: the normal state of a slot with no work), Stopped or Not running), the dispatcher's
   state and why (Waits for requests, All sessions busy, Paused after a sleep, Paused after a failed
-  start, Calls to Doable fail, Waits to update, Needs a person, or Not running; only while the
-  service is on, from `dispatcher.json`), when the page read the logs last,
+  start, Calls to Doable fail, Waits to update, Plan limit (no seat has room until the time shown;
+  see [Seats](#seats)), Needs a person, or Not running; only while the service is on, from
+  `dispatcher.json`), when the page read the logs last,
   when the session started, its last activity, the
   effort at which the service started the newest session (from `service.log`; it is set in Doable's
   Settings > Code agent, and the page only shows it), whether
@@ -793,7 +812,8 @@ seconds. Its process, the helper, also sends the service report to Doable (see
   in pages, with its number (`#1` for the slot's first) and how it ended (for example with its exit
   code); a line opens its facts (the work that the dispatcher started it for, start, end, Doable MCP
   at its start, model, permission
-  mode, Claude Code, plan limit), the calls to Doable that failed and what it did outside a request.
+  mode, Claude Code, plan limit, and its seat when it is not `default`), the calls to Doable that
+  failed and what it did outside a request.
   **Service log**: the lines of `service.log` (their times are UTC), newest at the bottom, in pages
   of 200 lines, and the last lines of the session's output that are not events (for example an
   error of Claude Code when the session cannot start).
@@ -936,17 +956,20 @@ team. Doable keeps them in memory only, with the machine's last report.
   counts all use of this Claude account, also yours and that of other computers. The helper reads it
   at its start and every 10 minutes, with Claude Code's local command `/usage`
   (`claude -p "/usage" --output-format json`) on the Claude login of the machine's sessions. The read
-  makes no model request and uses nothing of the plan.
+  makes no model request and uses nothing of the plan. On a machine with added seats (see
+  [Seats](#seats)), it reads each seat the same way, one read at a time, with that seat's folder in
+  `CLAUDE_CONFIG_DIR`. Settings > Code agent then shows each seat by its name: its windows, until when
+  it is at its plan limit, and whether it needs a sign-in.
 - **The tokens**: how many tokens the code agent's own sessions on this machine used in the last 24
   hours and the last 7 days, with their subagents: input, output, read from the cache and written to
   the cache, and the number of sessions. A session counts when it ends. A session that was stopped
   before its end gives no count.
 
 `/usage` also prints a part about your skills, agents and habits. Only the window lines above leave
-the machine: the rest goes to no report and to no log. The helper never sends the Claude account, its
-email, or any text of a session. `service-state.json` in `~/.doable/code-agent/<machine>/` holds the
-last read, and `usage.jsonl` there one line for each ended session (the end time, the session's id
-and the four numbers) for 8 days. Only you can read both files.
+the machine: the rest goes to no report and to no log. The helper never sends the Claude account of
+a seat, its email, or any text of a session. `service-state.json` in `~/.doable/code-agent/<machine>/`
+holds the last read of each seat, and `usage.jsonl` there one line for each ended session (the end
+time, the session's id, its seat and the four numbers) for 8 days. Only you can read both files.
 
 When a read fails, or takes more than 90 seconds, Doable keeps the last one with its time,
 `service.log` says why once, and the helper reads again 10 minutes later. A Claude login with no
@@ -954,6 +977,87 @@ plan has no windows. A Claude Code that sends `/usage` to a model in place of it
 more reads until the helper's next start: `service.log` says so. Update Claude Code, then run `stop`
 and `start`. The helper reads and sends nothing of this to a Doable that does not say that it takes
 it.
+
+#### Seats
+
+A seat is one Claude login of your organization's Claude plan on this machine. The machine's own
+login, the one of `claude auth login` for the user that runs the service, is always the seat
+`default`. You can add up to 8 more, each with its own Claude config folder. Use only seats that your
+organization's plan gives to this work.
+
+- **Fill first.** The dispatcher starts each session on the first seat with room: `default`, then
+  the added seats in the order that you added them. So while `default` has room, the machine works as
+  it does with no added seat, with one Chrome profile and its sign-ins.
+- **At a plan limit.** When a session ends at its seat's Claude plan limit, that start does not count
+  among the 3 of its request (see [Sessions](#sessions)). No session starts on that seat until the
+  limit's reset, and the request waits for the next seat with room. When no seat has room, the
+  dispatcher takes no request and starts no session until the first seat has room again: Doable shows
+  that time, and the page and `status` show it too. Doable ends a request that would wait more than 6
+  hours, except one that a Jira or Zoom result waits for: that one waits.
+- **A sign-in that does not work.** On a machine with added seats, a session that ends because its
+  seat's Claude sign-in does not work holds that seat for 30 minutes, and `service.log` says to sign in
+  again as that seat's account.
+- The capability summary and the service work always run on `default`.
+- Doable shows each seat's name to your organization's members and to the Doable team (Settings >
+  Code agent), never its account or its email.
+
+For each seat that you add:
+
+1. Have a Claude account that is a seat of your organization's plan, for this work, and a person who
+   can sign in as it (with its SSO and MFA) at this machine about every 30 days.
+2. Make a Chrome profile for that account. In it, sign in to claude.ai and to the Claude in Chrome
+   extension as that account, and to the sites that the sessions use: those sign-ins are per Chrome
+   profile.
+3. In a terminal of the user that runs the service, run `CLAUDE_CONFIG_DIR=<folder> claude auth login`
+   with a new folder, and open its sign-in page in that profile's window: claude.ai signs in the
+   account of the browser. Use the folder's absolute path with no "/" at its end (for example
+   `$HOME/claude-seats/bot2`). Type it the same way in steps 4 and 6 and at each later sign-in: Claude
+   Code keeps the sign-in under the path exactly as typed, so another form of the path has no
+   sign-in.
+4. Run `CLAUDE_CONFIG_DIR=<folder> claude --chrome`, with the same path, then `/chrome`, "Choose
+   browser", and choose that profile's Chrome.
+5. Give the seat the same user files, MCP servers and settings as the default login. A session on the
+   seat reads them only from its own folder, not from the default login's folder (`~/.claude`, or its
+   `CLAUDE_CONFIG_DIR`):
+   - Link or copy each of `settings.json`, `CLAUDE.md`, `rules/`, `skills/`, `agents/` and
+     `commands/` that the default login has, for example
+     `ln -s ~/.claude/CLAUDE.md <folder>/CLAUDE.md`.
+   - For each user MCP server, see it with `claude mcp get <name>`, and add it with
+     `CLAUDE_CONFIG_DIR=<folder> claude mcp add-json --scope user <name> '<json>'`. Then run
+     `CLAUDE_CONFIG_DIR=<folder> claude`, open `/mcp`, and sign in to each server that needs it.
+   - Turn on the connectors that the work needs on that account.
+6. Add the seat, with the same path:
+
+   ```bash
+   node <installPath>/scripts/code-agent-service.mjs add-seat --machine <machine> --name <name> --config-dir <folder>
+   ```
+
+The name is 1 to 32 letters, digits, `.`, `_` or `-`, and not `default`. `add-seat` refuses a path
+that is not absolute or that ends with "/", and a folder whose account is the account of another
+seat: two seats of one account share one limit. It runs `claude auth status` on the folder, as typed,
+and refuses it when Claude Code finds no sign-in there (an older Claude Code with no
+`claude auth status` cannot check it: `add-seat` says so, and goes on). It reads the seat's plan usage
+once, and says what the seat lacks next to the default login: a chosen Chrome, user MCP servers (by
+name) and the user files above. The dispatcher and the helper take the new seat at once, with no
+`stop` and `start`.
+
+To sign a seat in again, open a terminal of the user that runs the service and run
+`CLAUDE_CONFIG_DIR=<folder> claude auth login`, with the seat's folder exactly as `status` shows it.
+Open its sign-in page in that seat's Chrome profile window. For `default`, run `claude auth login`
+with no `CLAUDE_CONFIG_DIR`. No `add-seat` is needed. On a machine with added seats, the seat gets
+sessions again when its 30-minute hold ends; `stop` and `start` do not end the hold. When
+`service.log` says that a seat's account cannot run sessions, a plan admin must turn the account on
+again, or give it a seat type that includes Claude Code.
+
+To take a seat out:
+
+```bash
+node <installPath>/scripts/code-agent-service.mjs remove-seat --machine <machine> --name <name>
+```
+
+A session that runs on it goes on to its end. The seat's folder and its sign-in stay. `status` shows
+one line for each seat: its folder, "no browser" when its folder has no chosen Chrome, whether it has
+room, is at its plan limit until a time, or needs a sign-in, and how many of its sessions run.
 
 ### By hand
 
@@ -1026,7 +1130,9 @@ Your own Claude Code settings apply to this session too: your user settings
 (`~/.claude/settings.json`) and the features they turn on, your user-level plugins and MCP
 servers, and the connectors of your Claude login. In the bypass mode the session can use each of
 their tools with no prompt, for example a connector that writes to a work tool, or the Workflow
-tool when your settings turn on multi-agent workflows.
+tool when your settings turn on multi-agent workflows. A session on an added seat (see
+[Seats](#seats)) gets the settings, plugins and MCP servers of that seat's folder and the connectors
+of that seat's Claude account in their place: give each seat the ones that the work needs.
 
 ### A browser for a mail's link
 
@@ -1327,10 +1433,16 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   restart. A session whose plugin Doable MCP server stays "pending" or "failed" (for example behind
   a proxy that blocks only Claude Code's connection) gets no 30-minute pause: each request uses its
   3 sessions and ends failed, while Doable shows the machine as connected. Each session start counts toward
-  the 3 sessions of a request, also a start after `stop` and `start`. The capability summary is
+  the 3 sessions of a request, also a start after `stop` and `start`, but not a session that ended at its
+  seat's Claude plan limit. The capability summary is
   written only at the setup and at `start`: when that session writes no usable file, Doable holds no
   summary until the dispatcher's next start, and after a restart of the Doable server, a dispatcher
   whose slots are all busy sends the summary only when a slot is free.
+- Seats: the dispatcher learns of a seat's plan limit only when a session ends at it, so a session
+  can start on a seat that is near its limit. A limit of the whole organization (a spend limit, used up
+  credits) is no seat's limit: such an end counts as any other end. Nothing signs a seat in again: a
+  person must, about every 30 days (see [Seats](#seats)). On a machine with no added seat, a sign-in
+  that does not work ends the session as any other end.
 - The code agent's page is on by default: any account or program on this computer can open it at
   any time while the service runs. The start script checks the page only before each start of the
   dispatcher, so a page that ended stays down until the dispatcher starts again. Each code agent

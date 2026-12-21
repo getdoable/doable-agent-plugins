@@ -9,6 +9,44 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.9.0] - 2026-12-21
+
+An Always on machine no longer fails a request at a Claude plan limit, and it can run its sessions on more than one
+Claude login of the organization's plan (seats).
+
+### Added
+
+- Seats (README, "Seats"): `add-seat --machine M --name N --config-dir D` adds the Claude login of the folder D, where
+  a person signed in with `CLAUDE_CONFIG_DIR=D claude auth login`. The machine's own login is the seat `default`; up
+  to 8 more. `add-seat` refuses a folder with no sign-in and a folder whose account is another seat's (two seats of
+  one account share one limit). It runs `claude auth status` on the folder as typed and refuses it when Claude Code
+  finds no sign-in there: Claude Code keeps a sign-in under the folder's path exactly as typed, so a sign-in made with
+  another form of the path (a "/" at its end, a relative path) does not count. An older Claude Code with no
+  `claude auth status` cannot check it: `add-seat` says so and goes on. It reads the seat's plan usage once, and says
+  when the seat has no chosen Chrome, and which user MCP servers and user files (`settings.json`, `CLAUDE.md`,
+  `rules`, `skills`, `agents`, `commands`) of the default login it lacks. `remove-seat` takes a seat out. Both work
+  while the service runs. `setup` keeps the seats.
+- The dispatcher starts each session on the first seat with room (`default` first). A session that ends at its
+  seat's plan limit does not count among the 3 of its request: no session starts on that seat until the limit's
+  reset, and the request waits for another seat. When no seat has room, the dispatcher's state is `plan_limit`: it
+  takes no request and starts no session until the first seat has room, and its waits and holds send that time to
+  Doable (`X-Doable-Code-Agent-Plan-Limit-Until`) while Doable says that it takes it; until a wait's answer says
+  whether it does, one wait carries it to find out (again 30 minutes after Doable refused it). When a seat has room
+  again before that time, one wait tells Doable within 30 seconds, also while every slot is busy. On a machine with added
+  seats, a seat whose sign-in does not work is held for 30 minutes.
+- The capability summary and the service work run only on `default`.
+- `status` shows one line for each seat (its folder, "no browser", its state, its sessions), and the seat of each
+  slot's session on a machine with added seats. The page shows the `plan_limit` state with its time, and the seat of
+  a session on an added seat. `setup` and `start` say when every seat is at its limit.
+- The helper reads the plan usage of each seat, and its report adds `claude_usage.seats` (each seat's name, windows,
+  plan-limit time and whether it needs a sign-in, never its account) while Doable says that it takes it.
+  `usage.jsonl` lines hold the seat.
+
+### Known limits
+
+- The dispatcher learns of a seat's plan limit only when a session ends at it. A limit of the whole organization (a
+  spend limit, credits) holds no seat. Nothing signs a seat in again: a person must, about every 30 days.
+
 ## [0.8.6] - 2026-12-17
 
 A request that Doable no longer holds is dropped at once, and the machine takes new requests again right away.

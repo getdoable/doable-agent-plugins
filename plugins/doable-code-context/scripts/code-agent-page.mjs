@@ -43,6 +43,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
+import { DEFAULT_SEAT, SEAT_NAME } from "./code-agent-seats.mjs";
 import { ServiceHelper, servicesKey, servicesView } from "./code-agent-service-checks.mjs";
 import {
   ANY_DOABLE_KEY,
@@ -576,6 +577,9 @@ function dispatchOf(event) {
     why: textOf(event.why),
     start: Number.isInteger(event.start) ? event.start : null,
     at: textOf(event.at),
+    // The seat that the session runs on (README, "Seats"): a marker of plugin 0.8.6 or older has none, and its session
+    // ran on `default`.
+    seat: typeof event.seat === "string" && SEAT_NAME.test(event.seat) ? event.seat : null,
   };
 }
 
@@ -984,6 +988,8 @@ function sessionView(session, pair, ended, fileTime, mask, n, ref, withSteps) {
     restartAsked: session.restartAsked,
     requests: session.requestIds.length,
     work: workWords(session.dispatch),
+    // Only an added seat: on `default`, the machine's own Claude login, as before seats.
+    seat: session.dispatch !== null && session.dispatch.seat !== DEFAULT_SEAT ? session.dispatch.seat : null,
     failedCalls: session.failedCalls.map((call) => ({ at: call.at, what: call.what, text: cut(mask(call.text ?? ""), REASON_CHARS) })),
     stepCount: session.steps.length + session.stepsLeftOut,
   };
@@ -1964,6 +1970,7 @@ const DISPATCHER = {
   doable_calls_fail: ["Calls to Doable fail", "bad", "Its calls to Doable MCP fail: it tries again, and the sessions go on."],
   drains_for_update: ["Waits to update", "info", "Doable asked for a newer plugin: it takes no new request, and updates when no session runs."],
   waits_for_person: ["Needs a person", "bad", "It cannot go on until a person acts: the Service log tab says what to do. It tries again every 30 minutes."],
+  plan_limit: ["Plan limit", "warn", "No seat of this machine has room. The dispatcher takes no request and starts no session until the time below."],
 };
 // Each status of a request: its pill, its color, and its group of the filter.
 const STATUS = {
@@ -2425,7 +2432,10 @@ function dispatcherRow(data) {
     return add(row, pill("Not running", "bad"), el("span", "state-words", "The start script starts it again, 5 seconds after it ended, or 5 minutes after a run of less than a minute. The Service log tab says why it ended."));
   }
   const [label, tone, words] = DISPATCHER[dispatcher.state] || [dispatcher.state, "muted", ""];
-  add(row, pill(label, tone), el("span", "state-words", words + (dispatcher.detail ? " (" + dispatcher.detail + ")" : "")));
+  // At a plan limit, the detail is the time until which no seat has room: the row shows it as a time.
+  const until = dispatcher.state === "plan_limit" ? /^until (\S+)$/.exec(dispatcher.detail || "") : null;
+  add(row, pill(label, tone), el("span", "state-words", words + (dispatcher.detail && !until ? " (" + dispatcher.detail + ")" : "")));
+  if (until) add(row, add(el("span", "state-words"), el("span", null, "Until "), timeOf(until[1]), el("span", null, ", "), liveTime(until[1], ago)));
   if (dispatcher.since) add(row, add(el("span", "state-words"), el("span", null, "Since "), liveTime(dispatcher.since, ago)));
   return row;
 }
@@ -2885,6 +2895,7 @@ function sessionFacts(session) {
   return facts([
     ["Started", session.startKnown ? when(session.startedAt) : when(session.startedAt) + " (its start is not in the logs)"],
     ["Work", session.work],
+    ["Seat", session.seat],
     ["Last activity", when(session.lastActivity)],
     ["Doable MCP at its start", doableWords(session.doableServers)],
     ["Model", session.model],

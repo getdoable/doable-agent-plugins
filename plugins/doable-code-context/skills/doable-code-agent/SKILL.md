@@ -127,8 +127,9 @@ waits. Its first message names the work. Below that, it holds the person's stand
   request. When its status is not `working`, or another machine holds it, end the session. Else
   serve it as "Serve one request" says.
 - **The notes file.** The first message names a notes file for the request. This session can end
-  at any moment (the machine sleeps, the process stops), and the next session knows only what the
-  notes say. So when the file exists, read it first: an earlier session of this machine worked on
+  at any moment (the machine sleeps, the process stops, the Claude plan reaches its limit), and the
+  next session knows only what the notes say. The next session can run on another seat of the
+  machine (another Claude login of the plan), with its own Chrome profile and its own sign-ins. So when the file exists, read it first: an earlier session of this machine worked on
   the request. Check each thing that it names before you use it. Keep the file current while you
   work: what you found, what you made, changed or deleted in the app (a login by its username,
   never a password), and what is left to do.
@@ -426,11 +427,13 @@ last 60 seconds, or while it holds a `working` request and called Doable in the 
 30 minutes in total with no session of the organization connected. When Doable put a request back
 in the queue because its machine stopped calling (for example, the machine sleeps), the request
 waits up to 60 minutes for that machine or for another machine of the organization, then ends.
-Doable ends any request 4 hours after it was asked (time that waits for an answer does not count).
+Doable ends any request 4 hours after it was asked; the time that it waits for an answer, or for a
+seat while the Claude plan is at its limit, does not count.
 
 Other sessions of this machine can serve other requests at the same time. Your session's number is
 in the environment variable `DOABLE_CODE_AGENT_SESSION` (1 when it is not set). The sessions share
-the checkouts, the local ports, the browser and the person's Claude plan. So:
+the checkouts, the local ports, the browser and the person's Claude plan (a session on another seat
+of the machine uses that seat's Chrome profile). So:
 
 - Never change a main checkout: read with `git show` or `git grep`, or work in a worktree of your
   own (see "What a request can ask").
