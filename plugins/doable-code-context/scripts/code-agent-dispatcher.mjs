@@ -12,18 +12,22 @@
 // request's state: its id, its status, the machine that holds it and whether a person cancelled it. The request's text
 // never reaches the dispatcher: each session reads it with update_code_agent_request.
 //
-// The seats (code-agent-seats.mjs, README "Seats"): each session runs on one Claude login of the plan, the first in the
-// order `default`, then the added seats of config.json, that has room. A session that ends at its seat's plan limit
-// marks that seat until its reset and does not count as one of its request's starts; the request gets the next seat
-// with room. While no seat has room and one is at its plan limit, no session starts and no request is taken, and the
-// waits and the holds of the requests that wait for a seat tell Doable until when (when Doable says that it takes it;
-// while that is not known, one wait carries the time and its answer says). When a seat has room again before that time,
-// one wait with no time tells Doable.
+// The seats (code-agent-seats.mjs, README "Seats"): each session runs on one Claude login of the plan, spread over the
+// seats with room (chooseSeat): a seat that the helper's last read of its usage (service-state.json) shows used up
+// comes after the others; then the seat with the fewest sessions that run now, then the one with the most room left by
+// that read, then the one with the longest time since a session last started on it (so the seats take turns), then the
+// first in the order `default`, then the added seats of config.json. A session that ends at its seat's plan limit marks
+// that seat until its reset and does not count as one of its request's starts; the request gets another seat with room.
+// While no seat has room and one is at its plan limit, no session starts and no request is taken, and the waits and the
+// holds of the requests that wait for a seat tell Doable until when (when Doable says that it takes it; while that is
+// not known, one wait carries the time and its answer says). When a seat has room again before that time, one wait with
+// no time tells Doable.
 //
 // The files in the machine's folder:
 // - dispatcher.json: what the dispatcher does now, for `status`, setup, start and the page, and for the next dispatcher
 //   (it takes over the sessions that still run). Format 1, written by a rename, readable only by its owner. It never
-//   holds a request's text or the key.
+//   holds a request's text or the key. For each seat, it also keeps the digest of the init line of the seat's last
+//   session (initDigest), which `status`, the page and the helper compare with `default`'s.
 // - requests/<id>/notes.md: written by the sessions of the request; the next session of the request reads it. The
 //   dispatcher makes the folder and deletes it when the request leaves dispatcher.json.
 // - service-work.json: Doable's service work, as it came, for the service session.
@@ -70,7 +74,7 @@ import {
   sessionsOf,
   writeConfig,
 } from "./code-agent-service.mjs";
-import { DEFAULT_SEAT, addedSeatsOf, seatEnv, windowWords } from "./code-agent-seats.mjs";
+import { DEFAULT_SEAT, DIFFER_WORDS, addedSeatsOf, chooseSeat, initDifferences, initDigest, mergedDifferences, seatEnv, seatUse, windowWords } from "./code-agent-seats.mjs";
 import { USAGE_FILE, sessionEndOf, sessionTokens, usageWith } from "./code-agent-usage.mjs";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -138,6 +142,8 @@ const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
 const PLUGIN_UPDATE_TOOL = `${PLUGIN_TOOLS}update_code_agent_request`;
 const FORMAT = 1;
 const DISPATCHER_FILE = "dispatcher.json";
+// The helper's file (code-agent-service-checks.mjs): its last read of each seat's plan usage.
+const SERVICE_STATE_FILE = "service-state.json";
 const CAPABILITIES_FILE = "capabilities.txt";
 const SERVICE_WORK_FILE = "service-work.json";
 const REQUESTS_DIR = "requests";
@@ -382,9 +388,16 @@ class Dispatcher {
     // The effort of config.json, and what session-effort made of it (a level, the machine's own setting, or a Claude
     // Code with no --effort).
     this.effortCache = null;
-    // Each seat's state, by its name: { planLimitUntil, planLimitType, signInUntil } (times in ms, or null). Only the
-    // seats of config.json keep one.
+    // Each seat's state, by its name: { planLimitUntil, planLimitType, signInUntil } (times in ms, or null), `init`,
+    // the digest of the init line of its last session with its time ({ at, digest }, or null), and `lastStartAt`, the
+    // time of the last session start on it since this dispatcher's start (ms, or null; kept in memory only, for the
+    // seat choice's turns). Only the seats of config.json keep one.
     this.seatStates = new Map();
+    // What differs between the init line of each added seat's last session and `default`'s, by the seat's name, as
+    // service.log said it last (the words, "" when nothing differs).
+    this.initDiffers = new Map();
+    // Whether service.log said that service-state.json is not valid JSON, since its last read that worked.
+    this.useProblem = false;
     // The words of the seats of config.json that the dispatcher leaves out, as service.log has them.
     this.seatProblems = "";
     // Whether Doable takes the plan-limit time: true or false as its last wait answer said, or null while that is not
@@ -474,6 +487,8 @@ class Dispatcher {
     const saved = this.readFile();
     // The seats' states first: an end found below can only make a seat's mark later.
     this.restoreSeats(saved?.seats ?? []);
+    // What differs from `default` in the restored init lines was said already: service.log says only a change.
+    this.initDiffersChanged({ quiet: true });
     // A dispatcher.json of plugin 0.8.6, or none, does not say whether Doable takes the plan-limit time: not known.
     const takes = saved?.takes_plan_limit;
     this.takesPlanLimit = typeof takes === "boolean" ? takes : null;
@@ -728,6 +743,7 @@ class Dispatcher {
       const event = parseJson(line);
       if (event?.type !== "system" || event.subtype !== "init") continue;
       session.initSeen = true;
+      this.keepInit(session.seat, event);
       const state = pluginServerState(event);
       if (state === "failed") {
         this.line(`${name} in slot ${session.session} could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.`);
@@ -841,7 +857,7 @@ class Dispatcher {
   // A session of the request ended, and Doable says that the request is still working: the request gets a new session,
   // or after its last start it ends as failed. A session that ran less than a minute is a failed start: no wait and no
   // session start for 5 minutes (30 after a request failed on three). An end that does not count (sessionEnded) is
-  // neither: the request waits for the next seat with room.
+  // neither: the request waits for another seat with room.
   async endJudged(entry) {
     const { failedStart, uncounted = false } = entry.ended;
     entry.ended = null;
@@ -979,7 +995,7 @@ class Dispatcher {
       now >= this.sleepPauseUntil &&
       now >= this.nextWaitAt;
     if (!mayCall) return false;
-    if (this.seatForSession() === null) return this.planLimitToSend({ forWait: true }) !== null;
+    if (!this.seatHasRoom()) return this.planLimitToSend({ forWait: true }) !== null;
     if (this.clearsPlanLimit()) return true;
     return this.freeSlot() !== null && ![...this.entries.values()].some((entry) => entry.state === "waits_for_slot");
   }
@@ -1180,7 +1196,7 @@ class Dispatcher {
   // ---- Sessions ----
 
   // Requests that wait for a slot get the free slots, before any new wait: a hold first (unless one said working in
-  // this tick), then the session, on the first seat with room.
+  // this tick), then the session, on the seat that seatForSession chooses.
   async startWaiting() {
     for (const entry of [...this.entries.values()]) {
       if (!this.mayStartSessions()) return;
@@ -1203,7 +1219,7 @@ class Dispatcher {
   // Whether a session may start now: no pause, no person to wait for, and a seat with room.
   mayStartSessions() {
     const now = this.now();
-    return this.exitCode === null && this.person === null && now >= this.failedStartUntil && now >= this.sleepPauseUntil && this.seatForSession() !== null;
+    return this.exitCode === null && this.person === null && now >= this.failedStartUntil && now >= this.sleepPauseUntil && this.seatHasRoom();
   }
 
   // The capability summary session, when capabilities.txt was missing at the dispatcher's start: in a free slot, at the
@@ -1299,8 +1315,11 @@ class Dispatcher {
   // Starts one session in `slot` on `seat`: the 0.7.0 size rule of its session.jsonl, the marker line, the lines of
   // service.log, then the process with the session's command line and environment. Returns the session's handle, with
   // the size of session.jsonl after the marker (its output starts there). A session on an added seat loads this plugin
-  // from the dispatcher's own folder: the seat's config folder has its own plugins.
+  // from the dispatcher's own folder: the seat's config folder can have plugins of its own. Where `add-seat` linked the
+  // default login's plugins, the plugin of --plugin-dir takes the place of the installed one of the same name, so the
+  // session loads it once. The start's time goes to the seat's state, for the seat choice's turns (seatForSession).
   startProcess({ slot, sessionId, effort, prompt, seat, marker }) {
+    this.seatState(seat.name).lastStartAt = this.now();
     const folder = this.slotDir(slot);
     const log = join(folder, "session.jsonl");
     if (sizeOf(log) > LOG_MAX_BYTES) renameSync(log, join(folder, "session.1.jsonl"));
@@ -1431,7 +1450,7 @@ class Dispatcher {
   }
 
   seatState(name) {
-    if (!this.seatStates.has(name)) this.seatStates.set(name, { planLimitUntil: null, planLimitType: null, signInUntil: null });
+    if (!this.seatStates.has(name)) this.seatStates.set(name, { planLimitUntil: null, planLimitType: null, signInUntil: null, init: null, lastStartAt: null });
     return this.seatStates.get(name);
   }
 
@@ -1442,11 +1461,86 @@ class Dispatcher {
     return (state?.planLimitUntil ?? 0) <= now && (state?.signInUntil ?? 0) <= now;
   }
 
-  // The seat of the next session, fill first: the first seat with room in the order `default`, then the added seats in
-  // the order of config.json. So one Chrome profile, with its sign-ins to the sites, does the work while `default` has
-  // room. Null when no seat has room.
+  // The seat of the next session (chooseSeat): among the seats with room, a seat that the helper's last read (30
+  // minutes at most) shows used up comes after the others; then the one with the fewest sessions that run now, then the
+  // one with the lowest use by that read, then the one with the longest time since a session last started on it (a seat
+  // with no start since the dispatcher's start first), then the first in the order `default`, then the added seats of
+  // config.json. So the sessions spread over the seats, and take turns while the use is the same or not known: each
+  // seat's Chrome profile is signed in to the sites that they use. Null when no seat has room. The helper's file is
+  // read only when more than one seat has room.
   seatForSession() {
-    return this.seatList().find((seat) => this.hasRoom(seat.name)) ?? null;
+    const seats = this.seatList().filter((seat) => this.hasRoom(seat.name));
+    if (seats.length <= 1) return seats[0] ?? null;
+    const state = this.serviceState();
+    const now = this.now();
+    return chooseSeat(seats, {
+      hasRoom: () => true,
+      sessions: (name) => this.sessionsOn(name),
+      use: (name) => seatUse(state, name, now),
+      lastStart: (name) => this.seatStates.get(name)?.lastStartAt ?? null,
+    });
+  }
+
+  // Whether a seat of config.json has room.
+  seatHasRoom() {
+    return this.seatList().some((seat) => this.hasRoom(seat.name));
+  }
+
+  // How many sessions run on the seat `name` now: the requests' sessions that start, run or stop on it, and the other
+  // work's.
+  sessionsOn(name) {
+    const requests = [...this.entries.values()].filter((entry) => ["starting", "running", "stopping"].includes(entry.state) && entry.seat === name).length;
+    return requests + (this.other?.seat === name ? 1 : 0);
+  }
+
+  // The helper's service-state.json, as parsed, or null when there is none. The helper writes it by a rename; a file
+  // that is not valid JSON (a person changed it by hand) gives no read of any seat, and service.log says so once: the
+  // seat choice then goes by the sessions, the last starts and the order (README, "Seats").
+  serviceState() {
+    const file = join(this.dir, SERVICE_STATE_FILE);
+    if (!existsSync(file)) return null;
+    let state;
+    try {
+      state = JSON.parse(readFileSync(file, "utf8"));
+    } catch (error) {
+      // The seat choice's own degraded way: no use of any seat (chooseSeat). The error quotes the file's text: it goes
+      // nowhere.
+      if (!(error instanceof SyntaxError)) throw error;
+      if (!this.useProblem) this.line(`${file} is not valid JSON: the dispatcher chooses each session's seat with no plan usage until the helper writes it again.`);
+      this.useProblem = true;
+      return null;
+    }
+    this.useProblem = false;
+    return state;
+  }
+
+  // Keeps the digest of a session's init line (initDigest) for its seat `name`, when that seat is in config.json, and
+  // says in service.log what differs from `default` now.
+  keepInit(name, event) {
+    if (!this.seatList().some((seat) => seat.name === name)) return;
+    this.seatState(name).init = { at: iso(this.now()), digest: initDigest(event) };
+    this.initDiffersChanged({ quiet: false });
+  }
+
+  // What differs between the init line of each added seat's last session and `default`'s, when both are known: one line
+  // of service.log for each seat whose differences changed (unless `quiet`), with what differs and that the seat must
+  // match (README, "Seats").
+  initDiffersChanged({ quiet }) {
+    const base = this.seatStates.get(DEFAULT_SEAT)?.init ?? null;
+    for (const seat of this.seatList().slice(1)) {
+      const own = this.seatStates.get(seat.name)?.init ?? null;
+      if (base === null || own === null) continue;
+      const differences = mergedDifferences(initDifferences(own.digest, base.digest));
+      const words = differences.map((one) => `${DIFFER_WORDS[one.kind]}: ${one.words}`).join("; ");
+      const before = this.initDiffers.get(seat.name);
+      this.initDiffers.set(seat.name, words);
+      if (quiet || words === (before ?? "")) continue;
+      this.line(
+        words === ""
+          ? `The seat ${seat.name}: its last session started as default's last session did.`
+          : `The seat ${seat.name} differs from default at its last session's start (${words}): make the seat match default (README, "Seats"). status shows what differs.`,
+      );
+    }
   }
 
   // The time (ms) until which no seat has room because of a plan limit: the earliest plan limit of the seats. Null while
@@ -1504,8 +1598,8 @@ class Dispatcher {
     return { held: listed, uncounted: otherSeatCanTakeIt };
   }
 
-  // The seats' states that the dispatcher before this one wrote (dispatcher.json `seats`). A time that is not one counts
-  // as none.
+  // The seats' states that the dispatcher before this one wrote (dispatcher.json `seats`), with the init digest of each
+  // seat's last session. A time that is not one counts as none.
   restoreSeats(saved) {
     if (!Array.isArray(saved)) return;
     const time = (value) => {
@@ -1516,11 +1610,14 @@ class Dispatcher {
       if (typeof seat?.name !== "string") continue;
       const planLimitUntil = time(seat.plan_limit_until);
       const planLimitType = planLimitUntil !== null && typeof seat.plan_limit_type === "string" ? seat.plan_limit_type : null;
-      this.seatStates.set(seat.name, { planLimitUntil, planLimitType, signInUntil: time(seat.sign_in_until) });
+      // An init digest of a dispatcher.json of 0.9.0 before the digests, or in another form, is none.
+      const at = time(seat.init?.at);
+      const init = at !== null && seat.init.digest !== null && typeof seat.init.digest === "object" ? { at: iso(at), digest: initDigest(seat.init.digest) } : null;
+      this.seatStates.set(seat.name, { planLimitUntil, planLimitType, signInUntil: time(seat.sign_in_until), init, lastStartAt: null });
     }
   }
 
-  // A seat's state as dispatcher.json has it: a time that passed is none.
+  // A seat's state as dispatcher.json has it: a time that passed is none; the init digest of its last session stays.
   seatRecord(name) {
     const now = this.now();
     const state = this.seatStates.get(name);
@@ -1531,6 +1628,7 @@ class Dispatcher {
       plan_limit_until: limit ? iso(state.planLimitUntil) : null,
       plan_limit_type: limit ? state.planLimitType : null,
       sign_in_until: signIn ? iso(state.signInUntil) : null,
+      init: state?.init ?? null,
     };
   }
 
@@ -1566,7 +1664,7 @@ class Dispatcher {
     if (this.person !== null) {
       state = "waits_for_person";
       detail = this.person.detail;
-    } else if (planLimitUntil === null && this.seatForSession() === null) {
+    } else if (planLimitUntil === null && !this.seatHasRoom()) {
       // The first sign-in hold that ends gives a seat with room again.
       state = "waits_for_person";
       detail = "every seat needs a sign-in";

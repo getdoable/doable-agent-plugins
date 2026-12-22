@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { maskSecrets } from "../plugins/doable-code-context/scripts/code-agent-page.mjs";
+import { DIFFER_WORDS, addedSeatsOf, folderTrusted, importLine, seatItemStates, settingsCredentials } from "../plugins/doable-code-context/scripts/code-agent-seats.mjs";
 import { ServiceHelper } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
 import { hasSignInCheck, signInOf } from "../plugins/doable-code-context/scripts/code-agent-usage.mjs";
 import {
@@ -15,6 +16,8 @@ import {
   DEFAULT_PAGE_PORT,
   addSeat,
   removeSeat,
+  seatDifferKinds,
+  seatMatchWays,
   seatsStatus,
   NEW_SESSION_AT_EFFORT,
   NEW_START_SCRIPT,
@@ -2938,6 +2941,27 @@ test("add-seat refuses a name that is not a seat's, a folder that is not one, a 
   ];
   mkdirSync(join(m.base, "empty-folder"));
   for (const [name, configDir] of refusals) await assert.rejects(add(name, configDir), seatRefusal, `${name} ${configDir}`);
+  // The default login's own folder, as typed or through a link: add-seat would make its files links to themselves. With
+  // no CLAUDE_CONFIG_DIR, the default login's account is in ~/.claude.json, out of that folder, so the folder can hold
+  // a sign-in of another account: only the check of the folder refuses it. ~ is a folder of the test (HOME).
+  const home = join(m.base, "home-folder");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  writeFileSync(join(home, ".claude", ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-of-the-folder" } }));
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-default" } }));
+  writeFileSync(join(home, ".claude", "settings.json"), "{}\n");
+  symlinkSync(join(home, ".claude"), join(m.base, "link-to-default"));
+  const noConfigDir = { ...m.env };
+  delete noConfigDir.CLAUDE_CONFIG_DIR;
+  const homeBefore = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    for (const configDir of [join(home, ".claude"), join(m.base, "link-to-default")]) {
+      await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir }, noConfigDir, () => {}), seatRefusal, configDir);
+    }
+  } finally {
+    process.env.HOME = homeBefore;
+  }
+  assert.deepEqual(readdirSync(join(home, ".claude")).sort(), [".claude.json", "settings.json"]);
   // A folder with a "/" at its end: Claude Code keeps a sign-in under the path as typed, so the refusal gives the sign-in
   // command with the path without it.
   await assert.rejects(add("b", `${good}//`), (error) => seatRefusal(error) && error.message.includes(`CLAUDE_CONFIG_DIR=${q(good)} claude auth login`));
@@ -2970,11 +2994,38 @@ test("add-seat refuses a name that is not a seat's, a folder that is not one, a 
   assert.equal(configOf(m.dir).seats.length, 8);
 });
 
-test("add-seat checks the seat's sign-in and reads its plan usage on its own login with no credential variable, says what it lacks next to the default login, and adds it with every other key kept; remove-seat takes it out, and setup keeps the seats", async () => {
+// Every file and folder under `folder` (links not followed), each with its kind and its content or target (for a link
+// that leads nowhere, its own target): a snapshot to tell whether anything in it changed.
+function treeOf(folder) {
+  const entries = {};
+  const walk = (path, name) => {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) entries[name] = existsSync(path) ? `link ${realpathSync(path)}` : `link to nothing at ${readlinkSync(path)}`;
+    else if (stat.isDirectory()) {
+      entries[name] = `folder ${stat.mode}`;
+      for (const child of readdirSync(path)) walk(join(path, child), `${name}/${child}`);
+    } else entries[name] = `file ${stat.mode} ${readFileSync(path, "utf8")}`;
+  };
+  walk(folder, ".");
+  return entries;
+}
+
+test("add-seat checks the seat's sign-in and reads its plan usage on its own login with no credential variable, says what it lacks next to the default login, makes its files match the default login's, and adds it with every other key kept; remove-seat takes it out, and setup keeps the seats", async () => {
   const m = seatMachine();
-  // The default login's user files besides settings.json: a CLAUDE.md and a skills folder (no rules, agents or commands).
-  writeFileSync(join(m.env.CLAUDE_CONFIG_DIR, "CLAUDE.md"), "Rules of the default login.\n");
-  mkdirSync(join(m.env.CLAUDE_CONFIG_DIR, "skills"));
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  // The default login's items besides settings.json: a CLAUDE.md, a skills folder and a projects folder (no rules,
+  // agents, commands, output styles or plugins). Its Claude Code trusts the workspace folder.
+  writeFileSync(join(defaultDir, "CLAUDE.md"), "Rules of the default login.\n");
+  mkdirSync(join(defaultDir, "skills", "review"), { recursive: true });
+  writeFileSync(join(defaultDir, "skills", "review", "SKILL.md"), "A skill.\n");
+  mkdirSync(join(defaultDir, "projects"));
+  // The workspace folder of config.json is a link, so that its real path differs from it on every system.
+  const workspace = join(m.base, "workspace-link");
+  symlinkSync(m.folder, workspace);
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...configOf(m.dir), folder: workspace }));
+  const defaultConfig = JSON.parse(readFileSync(join(defaultDir, ".claude.json"), "utf8"));
+  writeFileSync(join(defaultDir, ".claude.json"), JSON.stringify({ ...defaultConfig, projects: { [workspace]: { hasTrustDialogAccepted: true } } }));
+  const defaultBefore = treeOf(defaultDir);
   const folder = seatFolder(m.base, "b", { servers: ["tracker"] });
   const before = configOf(m.dir);
   const printed = [];
@@ -2993,31 +3044,67 @@ test("add-seat checks the seat's sign-in and reads its plan usage on its own log
     ],
   );
   const output = printed.join("\n");
-  // Its windows, and what it lacks: a chosen Chrome, the MCP server wiki (not tracker, which it has), the user files
-  // that the default login has.
+  // Its windows, and what it lacks: a chosen Chrome, the MCP server wiki (not tracker, which it has).
   assert.ok(output.includes("12% used") && output.includes("40% used"), output);
-  assert.ok(output.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude --chrome`), output);
   const serversLine = printed.find((line) => line.includes("wiki"));
   assert.ok(serversLine !== undefined && !serversLine.includes("tracker"), output);
   assert.ok(serversLine.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude mcp add-json --scope user`), serversLine);
-  const filesLine = printed.find((line) => line.includes("CLAUDE.md"));
-  assert.ok(filesLine !== undefined, output);
-  for (const file of ["settings.json", "skills"]) assert.ok(filesLine.includes(file), file);
-  for (const file of ["rules", "agents", "commands"]) assert.ok(!filesLine.includes(file), file);
+  // Its files now match the default login's: CLAUDE.md is the one import line, only for the seat's user, and
+  // settings.json, skills and projects are links to the default login's; nothing for the items that the default login
+  // lacks. One line lists what it linked; the default login's folder is as it was.
+  assert.equal(readFileSync(join(folder, "CLAUDE.md"), "utf8"), `@${join(defaultDir, "CLAUDE.md")}\n`);
+  assert.equal(statSync(join(folder, "CLAUDE.md")).mode & 0o777, 0o600);
+  for (const item of ["settings.json", "skills", "projects"]) {
+    assert.ok(lstatSync(join(folder, item)).isSymbolicLink(), item);
+    assert.equal(realpathSync(join(folder, item)), realpathSync(join(defaultDir, item)), item);
+  }
+  for (const item of ["rules", "agents", "commands", "output-styles", "plugins"]) assert.equal(existsSync(join(folder, item)), false, item);
+  const linkedLine = printed.find((line) => line.includes("skills"));
+  assert.ok(linkedLine !== undefined && ["settings.json", "projects"].every((item) => linkedLine.includes(item)), output);
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  // The trust of the workspace folder: the default login's Claude Code trusts it and the seat's does not, so one line
+  // gives the command to run in it (the Chrome line gives another --chrome command, with no folder).
+  const trustLine = printed.find((line) => line.includes(workspace));
+  assert.ok(trustLine !== undefined && trustLine.includes(`CLAUDE_CONFIG_DIR=${q(folder)} claude --chrome`), output);
   // Nothing of the accounts or of the config files' keys.
   for (const secret of ["account-b", "account-default", "b@example.com", CONFIG_SECRET]) assert.ok(!output.includes(secret), secret);
   assert.deepEqual(configOf(m.dir), { ...before, seats: [{ name: "b", configDir: folder }] });
 
-  // Contrast: a seat with a chosen Chrome, the default login's servers and its user files is told none of these.
+  // Contrast: a seat with a chosen Chrome, the default login's servers, a trust of the workspace folder under its real
+  // path, and items of its own (a settings.json whose first new name is taken, a CLAUDE.md, a skills folder, and a link
+  // to another projects folder) is told none of the first three, and its own items move aside, each with one line.
   const full = seatFolder(m.base, "c", { chrome: CHOSEN_CHROME, servers: ["tracker", "wiki"] });
-  writeFileSync(join(full, "settings.json"), "{}\n");
+  const fullConfig = JSON.parse(readFileSync(join(full, ".claude.json"), "utf8"));
+  writeFileSync(join(full, ".claude.json"), JSON.stringify({ ...fullConfig, projects: { [realpathSync(workspace)]: { hasTrustDialogAccepted: true } } }));
+  writeFileSync(join(full, "settings.json"), '{"model": "own"}\n');
+  writeFileSync(join(full, "settings.json.before-seat"), "taken\n");
   writeFileSync(join(full, "CLAUDE.md"), "Rules of the seat.\n");
   mkdirSync(join(full, "skills"));
+  mkdirSync(join(m.base, "other-projects"));
+  symlinkSync(join(m.base, "other-projects"), join(full, "projects"));
   const told = [];
   await addSeat({ machine: "mac-mini-1", name: "c", configDir: full }, m.env, (line) => told.push(line));
-  assert.ok(!told.join("\n").includes("claude --chrome") && !told.some((line) => line.includes("wiki")), told.join("\n"));
-  assert.ok(!told.some((line) => ["settings.json", "CLAUDE.md", "skills"].some((file) => line.includes(file))), told.join("\n"));
+  assert.ok(!told.some((line) => line.includes("claude --chrome") || line.includes("wiki")), told.join("\n"));
+  assert.equal(readFileSync(join(full, "settings.json.before-seat"), "utf8"), "taken\n");
+  assert.equal(readFileSync(join(full, "settings.json.before-seat-2"), "utf8"), '{"model": "own"}\n');
+  assert.equal(readFileSync(join(full, "CLAUDE.md.before-seat"), "utf8"), "Rules of the seat.\n");
+  assert.ok(statSync(join(full, "skills.before-seat")).isDirectory());
+  assert.equal(realpathSync(join(full, "projects.before-seat")), realpathSync(join(m.base, "other-projects")));
+  const moved = ["settings.json.before-seat-2", "CLAUDE.md.before-seat", "skills.before-seat", "projects.before-seat"];
+  for (const name of moved) assert.equal(told.filter((line) => line.includes(join(full, name))).length, 1, `${name}: ${told.join("\n")}`);
+  assert.equal(readFileSync(join(full, "CLAUDE.md"), "utf8"), `@${join(defaultDir, "CLAUDE.md")}\n`);
+  for (const item of ["settings.json", "skills", "projects"]) assert.equal(realpathSync(join(full, item)), realpathSync(join(defaultDir, item)), item);
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
   assert.deepEqual(configOf(m.dir).seats.map((seat) => seat.name), ["b", "c"]);
+
+  // A second add-seat of the same seat (remove-seat, then add-seat) changes nothing in its folder, and moves nothing.
+  const matched = treeOf(full);
+  removeSeat({ machine: "mac-mini-1", name: "c" }, m.env, () => {});
+  const again = [];
+  await addSeat({ machine: "mac-mini-1", name: "c", configDir: full }, m.env, (line) => again.push(line));
+  assert.deepEqual(treeOf(full), matched);
+  assert.ok(!again.some((line) => line.includes(".before-seat")), again.join("\n"));
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
 
   // setup again keeps the seats, as it keeps the sessions.
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
@@ -3031,7 +3118,431 @@ test("add-seat checks the seat's sign-in and reads its plan usage on its own log
   remove("c");
   assert.equal(Object.hasOwn(configOf(m.dir), "seats"), false);
   assert.deepEqual(configOf(m.dir), { ...before, ...configOf(m.dir) });
-  assert.ok(existsSync(join(full, ".claude.json")));
+  // remove-seat leaves the folder as it is.
+  assert.deepEqual(treeOf(full), matched);
+});
+
+test("add-seat makes nothing when the default login has none of the items, and says nothing of the trust when the default login does not trust the workspace folder either", async () => {
+  const m = seatMachine();
+  rmSync(join(m.env.CLAUDE_CONFIG_DIR, "settings.json"));
+  const folder = seatFolder(m.base, "b", { chrome: CHOSEN_CHROME, servers: ["tracker", "wiki"] });
+  const before = treeOf(folder);
+  const printed = [];
+  await addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, (line) => printed.push(line));
+  assert.deepEqual(treeOf(folder), before);
+  assert.ok(!printed.some((line) => line.includes(m.folder) || line.includes("claude --chrome")), printed.join("\n"));
+  assert.deepEqual(configOf(m.dir).seats, [{ name: "b", configDir: folder }]);
+});
+
+test("add-seat leaves the seat's items that the default login's are links to or into, and a default login's link that leads nowhere: the default login reads all as before, only the item that it links into differs, and a second add-seat changes nothing", async () => {
+  const m = seatMachine();
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  const folder = seatFolder(m.base, "b");
+  // The default login reads these from the seat's folder: its CLAUDE.md, settings.json and skills are links to the
+  // seat's own, and its agents is a link to a folder inside the seat's agents.
+  writeFileSync(join(folder, "CLAUDE.md"), "Rules of both.\n");
+  symlinkSync(join(folder, "CLAUDE.md"), join(defaultDir, "CLAUDE.md"));
+  rmSync(join(defaultDir, "settings.json"));
+  writeFileSync(join(folder, "settings.json"), '{"model": "opus"}\n');
+  symlinkSync(join(folder, "settings.json"), join(defaultDir, "settings.json"));
+  mkdirSync(join(folder, "skills", "review"), { recursive: true });
+  symlinkSync(join(folder, "skills"), join(defaultDir, "skills"));
+  mkdirSync(join(folder, "agents", "team"), { recursive: true });
+  writeFileSync(join(folder, "agents", "team", "reviewer.md"), "An agent.\n");
+  symlinkSync(join(folder, "agents", "team"), join(defaultDir, "agents"));
+  // The default login's rules is a link whose target is gone, and the seat's a link to it, as an earlier add-seat made.
+  symlinkSync(join(m.base, "gone"), join(defaultDir, "rules"));
+  symlinkSync(join(defaultDir, "rules"), join(folder, "rules"));
+  assert.deepEqual(Object.fromEntries(seatItemStates(defaultDir, folder).map(({ item, state }) => [item, state])), {
+    "CLAUDE.md": "shared",
+    rules: "absent",
+    "settings.json": "shared",
+    skills: "shared",
+    agents: "inside",
+    commands: "absent",
+    "output-styles": "absent",
+    plugins: "absent",
+    projects: "absent",
+  });
+  const defaultBefore = treeOf(defaultDir);
+  const seatBefore = treeOf(folder);
+  const reads = () => [readFileSync(join(defaultDir, "CLAUDE.md"), "utf8"), readFileSync(join(defaultDir, "settings.json"), "utf8"), readdirSync(join(defaultDir, "skills")), readdirSync(join(defaultDir, "agents"))];
+  const readBefore = reads();
+  const printed = [];
+  await addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, (line) => printed.push(line));
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  assert.deepEqual(treeOf(folder), seatBefore);
+  assert.deepEqual(reads(), readBefore);
+  // One line for each item that stays, which names it in the seat's folder.
+  for (const item of ["CLAUDE.md", "settings.json", "skills", "agents"]) assert.equal(printed.filter((line) => line.includes(join(folder, item))).length, 1, `${item}: ${printed.join("\n")}`);
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [{ name: "b", differs: ["agents"] }]);
+
+  removeSeat({ machine: "mac-mini-1", name: "b" }, m.env, () => {});
+  await addSeat({ machine: "mac-mini-1", name: "b", configDir: folder }, m.env, () => {});
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  assert.deepEqual(treeOf(folder), seatBefore);
+});
+
+test("add-seat refuses a folder inside the default login's folder and one that holds it, and changes nothing then", async () => {
+  const m = seatMachine();
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  writeFileSync(join(defaultDir, "CLAUDE.md"), "Rules of the default login.\n");
+  // A folder inside the default login's, signed in as an account of its own.
+  const inside = join(defaultDir, "seat-inside");
+  mkdirSync(inside);
+  writeFileSync(join(inside, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-inside" } }));
+  // A default login whose folder is inside the seat's: the seat's items would be next to it.
+  const outer = join(m.base, "outer");
+  const nested = join(outer, "default-login");
+  mkdirSync(nested, { recursive: true });
+  writeFileSync(join(nested, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-default" } }));
+  writeFileSync(join(nested, "settings.json"), "{}\n");
+  writeFileSync(join(outer, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-outer" } }));
+  const before = readFileSync(join(m.dir, "config.json"), "utf8");
+  const trees = () => [treeOf(defaultDir), treeOf(outer)];
+  const treesBefore = trees();
+  await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir: inside }, m.env, () => {}), seatRefusal);
+  await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir: outer }, { ...m.env, CLAUDE_CONFIG_DIR: nested }, () => {}), seatRefusal);
+  assert.deepEqual(trees(), treesBefore);
+  assert.equal(readFileSync(join(m.dir, "config.json"), "utf8"), before);
+  assert.deepEqual(m.reads(), []);
+  // Contrast: a folder next to the default login's is added.
+  await addSeat({ machine: "mac-mini-1", name: "b", configDir: seatFolder(m.base, "b") }, m.env, () => {});
+  assert.deepEqual(configOf(m.dir).seats, [{ name: "b", configDir: join(m.base, "seat-b") }]);
+});
+
+test("on a file system that ignores case, add-seat refuses the default login's own folder in another case, and its files stay; each of its items is the same as the seat's", async (t) => {
+  // With no CLAUDE_CONFIG_DIR, the default login's account is in ~/.claude.json, out of its folder, so the folder can
+  // hold a sign-in of another account: only the check of the folder refuses it. ~ is a folder of the test (HOME).
+  const m = seatMachine();
+  const home = join(m.base, "home-folder");
+  const defaultDir = join(home, ".claude");
+  mkdirSync(join(defaultDir, "skills"), { recursive: true });
+  writeFileSync(join(defaultDir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-of-the-folder" } }));
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "account-default" } }));
+  // Its settings.json is a link to a file of its own elsewhere, with a credential: no add-seat may take that link away.
+  mkdirSync(join(home, "dotfiles"));
+  writeFileSync(join(home, "dotfiles", "settings.json"), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } }));
+  symlinkSync(join(home, "dotfiles", "settings.json"), join(defaultDir, "settings.json"));
+  writeFileSync(join(defaultDir, "CLAUDE.md"), "Rules of the default login.\n");
+  const otherCase = join(home, ".CLAUDE");
+  if (!existsSync(otherCase)) {
+    t.skip("this file system tells cases apart");
+    return;
+  }
+  const noConfigDir = { ...m.env };
+  delete noConfigDir.CLAUDE_CONFIG_DIR;
+  const defaultBefore = treeOf(defaultDir);
+  const homeBefore = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.deepEqual(
+      seatItemStates(defaultDir, otherCase)
+        .filter(({ state }) => state !== "absent")
+        .map(({ item, state }) => [item, state]),
+      [
+        ["CLAUDE.md", "shared"],
+        ["settings.json", "shared"],
+        ["skills", "shared"],
+      ],
+    );
+    await assert.rejects(addSeat({ machine: "mac-mini-1", name: "b", configDir: otherCase }, noConfigDir, () => {}), seatRefusal);
+  } finally {
+    process.env.HOME = homeBefore;
+  }
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  assert.deepEqual(m.reads(), []);
+  // Another pair of folders: the default login's agents is a link to the seat's own agents, by a path in another case.
+  const otherDefault = join(m.base, "default-two");
+  const seat = join(m.base, "seat-two");
+  mkdirSync(join(seat, "agents"), { recursive: true });
+  mkdirSync(otherDefault);
+  symlinkSync(join(m.base, "SEAT-TWO", "agents"), join(otherDefault, "agents"));
+  assert.deepEqual(seatItemStates(otherDefault, seat).find(({ item }) => item === "agents").state, "shared");
+});
+
+test("the Claude credential of the default login's settings.json: each credential variable of its env and its apiKeyHelper, with a value, by name only; none for a file that is not a JSON object", () => {
+  const dir = mkdtempSync(join(tmpdir(), "code-agent-settings-"));
+  const of = (text) => {
+    writeFileSync(join(dir, "settings.json"), text);
+    return settingsCredentials(dir);
+  };
+  assert.deepEqual(of(JSON.stringify({ apiKeyHelper: "/bin/key", env: { OTHER: "o", CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" } })), [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "apiKeyHelper",
+  ]);
+  // Contrast: no value, or only other variables.
+  assert.deepEqual(of(JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "", OTHER: "o" }, apiKeyHelper: null, model: "opus" })), []);
+  for (const text of ["{not json", "[]", "null", '"x"']) assert.deepEqual(of(text), [], text);
+  rmSync(join(dir, "settings.json"));
+  assert.deepEqual(settingsCredentials(dir), []);
+});
+
+test("add-seat links no default settings.json that gives a Claude credential: the seat keeps its own or none, an earlier link goes, its other items link, and status and Doable show its settings as different; once the credential is out, it links", async () => {
+  const m = seatMachine();
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  const token = "oauth-token-in-settings";
+  writeFileSync(join(defaultDir, "settings.json"), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: token, OTHER: "x" }, model: "opus" }));
+  mkdirSync(join(defaultDir, "skills"));
+  const none = seatFolder(m.base, "none");
+  const own = seatFolder(m.base, "own");
+  writeFileSync(join(own, "settings.json"), '{"model": "own"}\n');
+  const linked = seatFolder(m.base, "linked");
+  symlinkSync(join(defaultDir, "settings.json"), join(linked, "settings.json"));
+  const defaultBefore = treeOf(defaultDir);
+  const printed = [];
+  for (const [name, folder] of [
+    ["none", none],
+    ["own", own],
+    ["linked", linked],
+  ]) {
+    await addSeat({ machine: "mac-mini-1", name, configDir: folder }, m.env, (line) => printed.push(line));
+  }
+  const entry = (folder) => lstatSync(join(folder, "settings.json"), { throwIfNoEntry: false });
+  assert.equal(entry(none), undefined);
+  assert.equal(entry(linked), undefined);
+  assert.equal(readFileSync(join(own, "settings.json"), "utf8"), '{"model": "own"}\n');
+  assert.equal(existsSync(join(own, "settings.json.before-seat")), false);
+  for (const folder of [none, own, linked]) assert.equal(realpathSync(join(folder, "skills")), realpathSync(join(defaultDir, "skills")), folder);
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  // The words name the variable, never its value.
+  assert.equal(printed.filter((line) => line.includes("CLAUDE_CODE_OAUTH_TOKEN")).length, 3, printed.join("\n"));
+  assert.ok(!printed.some((line) => line.includes(token)), printed.join("\n"));
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [
+    { name: "none", differs: ["settings"] },
+    { name: "own", differs: ["settings"] },
+    { name: "linked", differs: ["settings"] },
+  ]);
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  for (const name of ["none", "own", "linked"]) {
+    const [line] = differLines(lines, name);
+    assert.ok(line.includes("CLAUDE_CODE_OAUTH_TOKEN") && line.includes("remove-seat") && !line.includes(token), line);
+  }
+
+  // Contrast: once the default login's settings.json gives no credential, add-seat links it.
+  writeFileSync(join(defaultDir, "settings.json"), JSON.stringify({ env: { OTHER: "x" }, model: "opus" }));
+  removeSeat({ machine: "mac-mini-1", name: "none" }, m.env, () => {});
+  await addSeat({ machine: "mac-mini-1", name: "none", configDir: none }, m.env, () => {});
+  assert.equal(realpathSync(join(none, "settings.json")), realpathSync(join(defaultDir, "settings.json")));
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env)[0], { name: "own", differs: ["settings"] });
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env).at(-1), { name: "none", differs: [] });
+});
+
+test("a seat folder that cannot be read (a file in its place, or a folder with no search permission) shows each item of the default login as missing, and stops neither status nor the page's data", (t) => {
+  const m = seatMachine();
+  const file = join(m.base, "seat-file");
+  writeFileSync(file, "not a folder\n");
+  const locked = seatFolder(m.base, "locked");
+  chmodSync(locked, 0);
+  t.after(() => chmodSync(locked, 0o700));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...configOf(m.dir), seats: [{ name: "file", configDir: file }, { name: "locked", configDir: locked }] }));
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [
+    { name: "file", differs: ["settings"] },
+    { name: "locked", differs: ["settings"] },
+  ]);
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  for (const name of ["file", "locked"]) assert.equal(differLines(lines, name).length, 1, lines.join("\n"));
+});
+
+test("a file that cannot be read counts as one with nothing in it: a seat's CLAUDE.md as its own, the default settings.json as one with no credential, a .claude.json as one with no trust; status and the page's data go on, and add-seat only moves the CLAUDE.md aside", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root reads a file with no read permission");
+    return;
+  }
+  const m = seatMachine();
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  const workspace = { projects: { [m.folder]: { hasTrustDialogAccepted: true } } };
+  const defaultConfig = JSON.parse(readFileSync(join(defaultDir, ".claude.json"), "utf8"));
+  writeFileSync(join(defaultDir, ".claude.json"), JSON.stringify({ ...defaultConfig, ...workspace }));
+  writeFileSync(join(defaultDir, "CLAUDE.md"), "Rules of the default login.\n");
+  writeFileSync(join(defaultDir, "settings.json"), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } }));
+  // A seat that matches in each file while each can be read: the import line, a link to default's settings.json and a
+  // trust of the workspace folder.
+  const folder = seatFolder(m.base, "locked", { text: JSON.stringify({ oauthAccount: { accountUuid: "account-locked" }, ...workspace }) });
+  writeFileSync(join(folder, "CLAUDE.md"), `${importLine(defaultDir)}\n`);
+  symlinkSync(join(defaultDir, "settings.json"), join(folder, "settings.json"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...configOf(m.dir), seats: [{ name: "locked", configDir: folder }] }));
+  const locked = [join(folder, "CLAUDE.md"), join(defaultDir, "settings.json"), join(folder, ".claude.json")];
+  const lock = (mode) => {
+    for (const file of locked) chmodSync(file, mode);
+  };
+  lock(0);
+  t.after(() => lock(0o600));
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [{ name: "locked", differs: ["instructions", "folder_trust"] }]);
+  assert.equal(differLines(printedBy((print) => status("mac-mini-1", m.env, print)), "locked").length, 1);
+  // Contrast: each file read again. CLAUDE.md and the trust match, and default's settings.json gives a credential.
+  lock(0o600);
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [{ name: "locked", differs: ["settings"] }]);
+
+  // add-seat moves the CLAUDE.md that it cannot read aside, in the seat's folder, and deletes nothing. Default's
+  // settings.json gives no credential now, so the seat's link to it stays.
+  removeSeat({ machine: "mac-mini-1", name: "locked" }, m.env, () => {});
+  writeFileSync(join(defaultDir, "settings.json"), "{}\n");
+  chmodSync(join(folder, "CLAUDE.md"), 0);
+  const defaultBefore = treeOf(defaultDir);
+  await addSeat({ machine: "mac-mini-1", name: "locked", configDir: folder }, m.env, () => {});
+  chmodSync(join(folder, "CLAUDE.md.before-seat"), 0o600);
+  assert.equal(readFileSync(join(folder, "CLAUDE.md.before-seat"), "utf8"), `${importLine(defaultDir)}\n`);
+  assert.equal(readFileSync(join(folder, "CLAUDE.md"), "utf8"), `${importLine(defaultDir)}\n`);
+  assert.deepEqual(treeOf(defaultDir), defaultBefore);
+  assert.deepEqual(readdirSync(folder).sort(), [".claude.json", "CLAUDE.md", "CLAUDE.md.before-seat", "settings.json"]);
+  assert.equal(realpathSync(join(folder, "settings.json")), realpathSync(join(defaultDir, "settings.json")));
+});
+
+test("a seat's item that is a link to the default login's folder, or into it, is the seat's own; one that the default login's item links into is `inside`", () => {
+  const base = mkdtempSync(join(tmpdir(), "code-agent-items-"));
+  const defaultDir = join(base, "default");
+  const seat = join(base, "seat");
+  mkdirSync(join(defaultDir, "plugins"), { recursive: true });
+  mkdirSync(join(seat, "agents", "team"), { recursive: true });
+  // The seat's plugins leads to the default login's folder itself, which holds the default login's plugins.
+  symlinkSync(defaultDir, join(seat, "plugins"));
+  // The default login's agents leads into the seat's own agents.
+  symlinkSync(join(seat, "agents", "team"), join(defaultDir, "agents"));
+  const states = Object.fromEntries(seatItemStates(defaultDir, seat).map(({ item, state }) => [item, state]));
+  assert.deepEqual([states.plugins, states.agents], ["own", "inside"]);
+});
+
+test("a login trusts the workspace folder when its .claude.json trusts the folder or a folder above it, by its path or its real path, but not by the home folder, whose trust Claude Code keeps for one session only", () => {
+  const base = mkdtempSync(join(tmpdir(), "code-agent-trust-"));
+  // The home folder is a link, so that each path under it has a real path of its own on every system.
+  const realHome = join(base, "real-home");
+  const home = join(base, "home");
+  mkdirSync(join(realHome, "code", "repos"), { recursive: true });
+  symlinkSync(realHome, home);
+  const folder = join(home, "code", "repos");
+  const file = join(base, ".claude.json");
+  const trusted = { hasTrustDialogAccepted: true };
+  const trusts = (projects) => {
+    writeFileSync(file, JSON.stringify({ projects }));
+    return folderTrusted(file, folder);
+  };
+  const homeBefore = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.equal(trusts({ [folder]: trusted }), true);
+    // A folder above it, also when the folder's own record is not a trust: Claude Code asks nothing there, and writes
+    // no trust of the folder's own.
+    assert.equal(trusts({ [join(home, "code")]: trusted, [folder]: { hasTrustDialogAccepted: false } }), true);
+    // The real path of a folder above it.
+    assert.notEqual(realpathSync(join(home, "code")), join(home, "code"));
+    assert.equal(trusts({ [realpathSync(join(home, "code"))]: trusted }), true);
+    // Contrast: the home folder, by its path or its real path, a folder inside the workspace folder, a folder next to
+    // it, a record that is not true, and none.
+    for (const projects of [
+      { [home]: trusted },
+      { [realpathSync(home)]: trusted },
+      { [join(folder, "app")]: trusted },
+      { [join(home, "code", "other")]: trusted },
+      { [folder]: { hasTrustDialogAccepted: "yes" } },
+      {},
+    ]) {
+      assert.equal(trusts(projects), false, JSON.stringify(projects));
+    }
+  } finally {
+    process.env.HOME = homeBefore;
+  }
+});
+
+// The words of a printed line, split at spaces and punctuation: to find a line by a name that it holds.
+const wordsOf = (line) => line.split(/[\s(),;:.]+/);
+
+// The lines of `status` (`lines`) that say what differs for the seat `name`: they name the seat and a kind in its
+// words.
+const differLines = (lines, name) => lines.filter((line) => wordsOf(line).includes(name) && Object.values(DIFFER_WORDS).some((words) => line.includes(`${words}: `)));
+
+// A dispatcher.json whose `seats` are `seats` and whose other keys are those of a dispatcher that waits for requests.
+function writeDispatcherSeats(dir, seats) {
+  writeFileSync(
+    join(dir, "dispatcher.json"),
+    JSON.stringify({
+      format: 1,
+      plugin: RELEASE,
+      pid: 1,
+      started_at: "2026-12-21T10:00:00.000Z",
+      state: "waits_for_requests",
+      state_since: "2026-12-21T11:00:00.000Z",
+      state_detail: null,
+      last_wait: null,
+      requests: [],
+      other_work: null,
+      seats,
+      takes_plan_limit: true,
+    }),
+  );
+}
+
+test("status gives each added seat that differs one line with its ways: add-seat again while its files differ, the trust command while only its trust differs, and the account or the model only once both match and its last session started after its files last changed", () => {
+  const m = seatMachine();
+  const defaultDir = m.env.CLAUDE_CONFIG_DIR;
+  const trusted = { hasTrustDialogAccepted: true };
+  const defaultConfig = JSON.parse(readFileSync(join(defaultDir, ".claude.json"), "utf8"));
+  writeFileSync(join(defaultDir, ".claude.json"), JSON.stringify({ ...defaultConfig, projects: { [m.folder]: trusted } }));
+  const initAt = Date.parse("2026-12-21T11:00:00.000Z");
+  const hour = 3600_000;
+  // Each seat: whether it links the default login's settings.json (and when that link was made), and whether its Claude
+  // Code trusts the workspace folder.
+  const seats = {
+    bee: { linkedAt: initAt - hour, trusts: true },
+    stale: { linkedAt: initAt + hour, trusts: true },
+    cee: { linkedAt: null, trusts: true },
+    dee: { linkedAt: initAt - hour, trusts: false },
+  };
+  const folders = {};
+  for (const [name, { linkedAt, trusts }] of Object.entries(seats)) {
+    const folder = seatFolder(m.base, name);
+    folders[name] = folder;
+    const config = JSON.parse(readFileSync(join(folder, ".claude.json"), "utf8"));
+    if (trusts) writeFileSync(join(folder, ".claude.json"), JSON.stringify({ ...config, projects: { [m.folder]: trusted } }));
+    if (linkedAt !== null) {
+      symlinkSync(join(defaultDir, "settings.json"), join(folder, "settings.json"));
+      lutimesSync(join(folder, "settings.json"), new Date(linkedAt), new Date(linkedAt));
+    }
+  }
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...configOf(m.dir), seats: Object.keys(seats).map((name) => ({ name, configDir: folders[name] })) }));
+  // The last sessions' init lines: each added seat lacks default's skill and runs another model.
+  const digest = (fields) => ({ mcp_servers: [], plugins: [], skills: [], agents: [], output_style: null, model: null, browser: false, ...fields });
+  const seat = (name, fields) => ({ name, plan_limit_until: null, plan_limit_type: null, sign_in_until: null, init: { at: new Date(initAt).toISOString(), digest: digest(fields) } });
+  writeDispatcherSeats(m.dir, [seat("default", { skills: ["review"], model: "opus" }), ...Object.keys(seats).map((name) => seat(name, { model: "sonnet" }))]);
+  const lines = printedBy((print) => status("mac-mini-1", m.env, print));
+  const differs = (name) => {
+    const found = differLines(lines, name);
+    assert.equal(found.length, 1, `${name}: ${lines.join("\n")}`);
+    return found[0];
+  };
+  // bee: its files and its trust match, and its last session started after its link: the account's skills and plugins
+  // on claude.ai, and the model in the default login's settings.json.
+  assert.ok(differs("bee").includes("claude.ai") && differs("bee").includes("settings.json") && !differs("bee").includes("remove-seat"), differs("bee"));
+  // stale: the same, but its link is newer than its last session's start: neither the account nor the model yet.
+  assert.ok(!differs("stale").includes("claude.ai") && !differs("stale").includes("settings.json") && !differs("stale").includes("remove-seat"), differs("stale"));
+  // cee: add-seat again first; nothing of the account yet.
+  assert.ok(differs("cee").includes("remove-seat") && !differs("cee").includes("claude.ai"), differs("cee"));
+  // dee: only its trust differs: the trust command in the workspace folder; nothing of the account, no add-seat again.
+  assert.ok(differs("dee").includes(`in ${m.folder}, run CLAUDE_CONFIG_DIR=${q(folders.dee)} claude --chrome`), differs("dee"));
+  assert.ok(!differs("dee").includes("claude.ai") && !differs("dee").includes("remove-seat"), differs("dee"));
+});
+
+test("the ways to make a seat match: one for each cause, in a fixed order, and the account only once the files and the trust match and the last session started after the files changed", () => {
+  const files = (items, trust = { default: true, seat: true }) => ({ items, trust });
+  const linked = { item: "settings.json", state: "matches" };
+  const ways = (kinds, checks, initBeforeFiles = false) => seatMatchWays(kinds, checks, initBeforeFiles);
+  // Files and trust match: the account for skills and plugins, then the model, then the MCP servers and the browser.
+  assert.deepEqual(ways(["mcp_servers", "plugins", "skills", "model", "browser"], files([linked])), [
+    { way: "account", kinds: ["plugins", "skills"] },
+    { way: "model" },
+    { way: "mcp" },
+    { way: "browser" },
+  ]);
+  // The last session started before the files changed: the next session, in place of the account and the model.
+  assert.deepEqual(ways(["skills", "model"], files([linked]), true), [{ way: "next_session", kinds: ["skills", "model"] }]);
+  // A default login's item that links into the seat's: that first, then add-seat again; no account.
+  assert.deepEqual(ways(["agents", "skills"], files([linked, { item: "agents", state: "inside" }])), [{ way: "inside", items: ["agents"] }, { way: "add_again" }]);
+  // A settings.json that the seat cannot link: the credential first, then add-seat again.
+  const credential = { item: "settings.json", state: "credential", credentials: ["CLAUDE_CODE_OAUTH_TOKEN"], linked: false };
+  assert.deepEqual(ways(["settings"], files([credential])), [{ way: "credential", credentials: ["CLAUDE_CODE_OAUTH_TOKEN"] }, { way: "add_again" }]);
+  // Only the trust differs: its command, and no account and no add-seat again.
+  assert.deepEqual(ways(["skills", "folder_trust"], files([linked], { default: true, seat: false })), [{ way: "trust" }]);
 });
 
 test("add-seat refuses a folder whose .claude.json names an account but where claude auth status finds no sign-in (a sign-in under another spelling of the path), before any read of the plan usage, and changes nothing", async () => {
@@ -3175,15 +3686,27 @@ test("status gives each seat its folder, its Chrome, its state from dispatcher.j
   const lines = printedBy((print) => status("mac-mini-1", m.env, print));
   // One line for each seat, default first, and one for the entry of config.json that is not a seat.
   const local = new Date(later).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
-  assert.deepEqual(
-    lines.filter((line) => line.startsWith("Seat ")),
-    [
-      `Seat default (the machine's own Claude login, no browser): at its plan limit until ${local} (5 hours); 1 session runs on it.`,
-      `Seat b (${b}): has room; 1 session runs on it.`,
-      `Seat c (${c}, no browser): needs a sign-in, tried again at ${local}; no session runs on it.`,
-    ],
-  );
-  assert.equal(lines.filter((line) => line.startsWith("A seat of config.json is left out: ")).length, 1, lines.join("\n"));
+  const seatLines = [
+    `Seat default (the machine's own Claude login, no browser): at its plan limit until ${local} (5 hours); 1 session runs on it.`,
+    `Seat b (${b}): has room; 1 session runs on it.`,
+    `Seat c (${c}, no browser): needs a sign-in, tried again at ${local}; no session runs on it.`,
+  ];
+  const at = seatLines.map((line) => lines.indexOf(line));
+  assert.ok(at.every((index, i) => index >= 0 && (i === 0 || index === at[i - 1] + 1)), lines.join("\n"));
+  // The entry of config.json that is not a seat: one line, with its problem.
+  const { problems } = addedSeatsOf(config);
+  assert.equal(problems.length, 1);
+  assert.equal(lines.filter((line) => line.includes(problems[0])).length, 1, lines.join("\n"));
+  // Seats b and c lack the default login's settings.json: one more line each, which names it; none for default.
+  assert.deepEqual(seatDifferKinds("mac-mini-1", m.env), [
+    { name: "b", differs: ["settings"] },
+    { name: "c", differs: ["settings"] },
+  ]);
+  for (const name of ["b", "c"]) {
+    const differs = differLines(lines, name);
+    assert.equal(differs.length, 1, lines.join("\n"));
+    assert.ok(differs[0].includes("settings.json"), differs[0]);
+  }
   // The slots name the seat of their session: the one of 0.8.6 ran on default.
   const slots = lines.filter((line) => line.startsWith("Slot "));
   assert.ok(slots[0].includes("CA-AAAAAA") && slots[0].includes("default"), slots.join("\n"));

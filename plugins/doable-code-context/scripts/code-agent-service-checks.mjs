@@ -56,11 +56,13 @@
 // the blocked tells.
 //
 // The seats (code-agent-seats.mjs, README "Seats"): a machine whose config.json adds seats runs its sessions on more
-// than one Claude login of the plan. The helper then reads the usage of each seat, one read at a time, each one every
-// 10 minutes, with the seats of config.json at each round. While Doable's last answer said
+// than one Claude login of the plan. While Doable's last answer said `takes_claude_usage: true`, the helper reads the
+// usage of each seat, one read at a time, each one every 10 minutes, with the seats of config.json at each round: the
+// dispatcher chooses the seat of each session by them. While Doable's last answer said
 // `takes_claude_usage_seats: true`, `claude_usage` also gets `seats`: for each seat, `default` first, its name, its
-// windows and their read time, and from dispatcher.json until when it is at its plan limit and whether it needs a
-// sign-in. Never its account or its email.
+// windows and their read time, from dispatcher.json until when it is at its plan limit and whether it needs a sign-in,
+// and the kinds in which an added seat differs from `default` (`differs`: its files now, and the init line of its last
+// session against `default`'s; seatDifferences). Never its account, its email, a name, a path or a value.
 //
 // Of the plugin's scripts, this module imports only code-agent-usage.mjs and code-agent-seats.mjs:
 // code-agent-service.mjs and code-agent-page.mjs import this one.
@@ -71,7 +73,19 @@ import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_SEAT, seatEnv, seatsOf } from "./code-agent-seats.mjs";
+import {
+  DEFAULT_SEAT,
+  differKinds,
+  folderTrusted,
+  initDifferences,
+  initDigest,
+  mergedDifferences,
+  seatClaudeFile,
+  seatEnv,
+  seatFileChecks,
+  seatFileDifferences,
+  seatsOf,
+} from "./code-agent-seats.mjs";
 import { hasSignInCheck, PLAN_USAGE_ARGS, planUsage, SIGN_IN_ARGS, SIGN_IN_HELP_ARGS, signInOf, tokensByTime } from "./code-agent-usage.mjs";
 
 // Any Doable API key: `status` and the page mask each one, and the `service` command refuses a text that holds one.
@@ -664,8 +678,10 @@ export async function readSignIn({ claude, folder, env, running = new Set(), sea
 }
 
 // Each seat's state as the dispatcher wrote it last (dispatcher.json `seats`), by name: { planLimitUntil, planLimitType,
-// signInUntil } (ms or null). A time that passed at `now`, or that is not one, is none. No file, or a file of an older
-// dispatcher (no `seats`): no state, so each seat has room.
+// signInUntil } (ms or null), `init`, the digest of the init line of the seat's last session (initDigest), or null, and
+// `initAt`, the time (ms) of that init, or null.
+// A time that passed at `now`, or that is not one, is none. No file, or a file of an older dispatcher (no `seats`): no
+// state, so each seat has room.
 export function seatStates(dir, now) {
   const states = new Map();
   const file = join(dir, DISPATCHER_FILE);
@@ -683,9 +699,31 @@ export function seatStates(dir, now) {
       planLimitUntil,
       planLimitType: planLimitUntil !== null && typeof seat.plan_limit_type === "string" ? seat.plan_limit_type : null,
       signInUntil: future(seat.sign_in_until),
+      init: seat.init?.digest !== null && typeof seat.init?.digest === "object" ? initDigest(seat.init.digest) : null,
+      initAt: typeof seat.init?.at === "string" && Number.isFinite(Date.parse(seat.init.at)) ? Date.parse(seat.init.at) : null,
     });
   }
   return states;
+}
+
+// What differs between each added seat of `seats` (seatsOf) and `default` (README, "Seats"), by the seat's name, as
+// [{ kind, words }] with one entry for each kind (mergedDifferences): its files now, against the default login of
+// `env`, for the workspace folder `folder` (seatFileChecks); and, when dispatcher.json keeps the init line of the last
+// session of both, what differs there. The words name items of this machine: they stay on it. The default login's
+// trust of the folder is read once for all seats.
+export function seatDifferences(dir, seats, env, folder, now = Date.now()) {
+  const states = seatStates(dir, now);
+  const base = states.get(DEFAULT_SEAT)?.init ?? null;
+  const found = new Map();
+  let defaultTrust = null;
+  for (const seat of seats) {
+    if (seat.configDir === null) continue;
+    defaultTrust ??= folderTrusted(seatClaudeFile(null, env), folder);
+    const own = states.get(seat.name)?.init ?? null;
+    const init = base !== null && own !== null ? initDifferences(own, base) : [];
+    found.set(seat.name, mergedDifferences([...seatFileDifferences(seatFileChecks(seat, env, folder, defaultTrust)), ...init]));
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -834,8 +872,9 @@ export class ServiceHelper {
     if (changed || this.reportPending || this.lastReportAt === null || this.now() - this.lastReportAt >= REPORT_EVERY_MS) {
       await this.report(services, state, true, seats);
     }
-    // The added seats are read only while Doable takes their usage: else their reads would only cost time.
-    if (state.takes_claude_usage) this.startPlanReads(state.takes_claude_usage_seats ? seats : seats.slice(0, 1));
+    // Each seat is read while Doable takes the plan usage, also when it does not take the seats: the dispatcher chooses
+    // the seat of each session by these reads.
+    if (state.takes_claude_usage) this.startPlanReads(seats);
   }
 
   // Puts what the reads gave into `state`: the windows of `default` at the top, those of an added seat in
@@ -899,10 +938,12 @@ export class ServiceHelper {
   }
 
   // The report's `claude_usage.seats` (README, "Seats"): each seat of `seats`, `default` first, with its windows (those
-  // of `default` are the report's own), and from dispatcher.json until when it is at its plan limit and whether it needs
-  // a sign-in. Never its account or its email.
+  // of `default` are the report's own), from dispatcher.json until when it is at its plan limit and whether it needs a
+  // sign-in, and the kinds in which it differs from `default` (`differs`, empty for `default`: differKinds of
+  // seatDifferences). Never its account, its email, or a name, a path or a value of what differs.
   seatsUsage(state, seats) {
     const states = seatStates(this.dir, this.now());
+    const differences = seatDifferences(this.dir, seats, this.env, this.folder, this.now());
     return seats.map(({ name }) => {
       const read = name === DEFAULT_SEAT ? { limits: state.plan_limits, read_at: state.plan_limits_read_at } : state.plan_limits_by_seat[name];
       const planLimitUntil = states.get(name)?.planLimitUntil ?? null;
@@ -912,6 +953,7 @@ export class ServiceHelper {
         limits_read_at: read?.read_at ?? null,
         plan_limit_until: planLimitUntil === null ? null : iso(planLimitUntil),
         needs_sign_in: (states.get(name)?.signInUntil ?? null) !== null,
+        differs: differKinds(differences.get(name) ?? []),
       };
     });
   }

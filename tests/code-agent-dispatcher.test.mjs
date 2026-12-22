@@ -9,7 +9,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { doableClient, runDispatcher, sessionArgs } from "../plugins/doable-code-context/scripts/code-agent-dispatcher.mjs";
-import { addedSeatsOf } from "../plugins/doable-code-context/scripts/code-agent-seats.mjs";
+import {
+  addedSeatsOf,
+  chooseSeat,
+  differKinds,
+  initDifferences,
+  initDigest,
+  mergedDifferences,
+  seatFileDifferences,
+  seatUse,
+} from "../plugins/doable-code-context/scripts/code-agent-seats.mjs";
 import { sessionEndOf } from "../plugins/doable-code-context/scripts/code-agent-usage.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1282,6 +1291,54 @@ for (const { what, servers, tools, why } of [
   });
 }
 
+test("the dispatcher keeps the init line of each seat's last session in dispatcher.json, says in service.log once when an added seat's start differs from default's and once when it no longer does, and a new dispatcher restores it with no line", async (t) => {
+  const m = machine(t, { sessions: 2, seats: ["bot2"] });
+  const d = dispatcherOf(m);
+  const plugin = { name: PLUGIN_SERVER, status: "connected", source: "plugin" };
+  const wiki = { name: "wiki", status: "connected", source: "user" };
+  const init = (servers, tools) => initLine({ servers, tools: ["Bash", `${PLUGIN}update_code_agent_request`, ...tools] });
+  // The lines of service.log that name the seat bot2: only those of its init.
+  const seatLines = () => logLines(m.dir).filter((line) => line.split(/[\s(),;:.]+/).includes("bot2"));
+  d.doable.give(requestGiven("CA-AAAAA1"));
+  await d.to(5 * SECOND);
+  appendFileSync(d.sessions.started[0].logFile, init([plugin, wiki], ["mcp__claude-in-chrome__navigate"]));
+  d.doable.give(requestGiven("CA-AAAAA2"));
+  await d.to(10 * SECOND);
+  assert.equal(entryOf(m, "CA-AAAAA2").seat, "bot2");
+  // bot2's session starts with no server wiki and no Claude in Chrome.
+  appendFileSync(d.sessions.started[1].logFile, init([plugin], []));
+  await d.to(15 * SECOND);
+  const inits = () => Object.fromEntries(saved(m).seats.map((seat) => [seat.name, seat.init]));
+  assert.deepEqual(inits().default.digest.mcp_servers, [
+    { name: PLUGIN_SERVER, status: "connected" },
+    { name: "wiki", status: "connected" },
+  ]);
+  assert.deepEqual([inits().default.digest.browser, inits().bot2.digest.browser], [true, false]);
+  assert.ok(Number.isFinite(Date.parse(inits().bot2.at)));
+  assert.equal(seatLines().length, 1, logLines(m.dir).join("\n"));
+  assert.ok(seatLines()[0].includes("wiki"), seatLines()[0]);
+
+  // bot2's next session starts as default's did: one more line, which names nothing that differs.
+  d.doable.answerHolds("CA-AAAAA2", stateOf("CA-AAAAA2", "done"));
+  d.sessions.started[1].end(0);
+  d.doable.give(requestGiven("CA-AAAAA3"));
+  await d.to(60 * SECOND);
+  assert.equal(entryOf(m, "CA-AAAAA3").seat, "bot2");
+  appendFileSync(d.sessions.started[2].logFile, init([plugin, wiki], ["mcp__claude-in-chrome__navigate"]));
+  await d.to(65 * SECOND);
+  assert.equal(seatLines().length, 2, logLines(m.dir).join("\n"));
+  assert.ok(!seatLines()[1].includes("wiki"), seatLines()[1]);
+  const kept = inits();
+  await d.stop();
+
+  // A new dispatcher restores both digests, and says nothing again.
+  const again = dispatcherOf(m);
+  await again.to(5 * SECOND);
+  assert.deepEqual(inits(), kept);
+  assert.equal(seatLines().length, 2, logLines(m.dir).join("\n"));
+  await again.stop();
+});
+
 test("a session whose plugin server still connects at its start (pending, as just after a wake from a sleep): no person wait, no line, and the dispatcher goes on waiting for requests", async (t) => {
   const { m, d, session } = await withFirstSession(t, "CA-7K2M9Q");
   d.doable.give(waitAnswer());
@@ -1476,6 +1533,195 @@ test("the added seats of config.json: an entry that cannot be a seat is left out
   assert.deepEqual(addedSeatsOf({ seats: "bot2" }).seats, []);
 });
 
+const CHOICE_SEATS = ["default", "bot2", "bot3", "bot4"].map((name) => ({ name, configDir: name === "default" ? null : `/var/qa/.claude-${name}` }));
+const chooseOf = ({ room = {}, sessions = {}, use = {}, started = {} }) =>
+  chooseSeat(CHOICE_SEATS, {
+    hasRoom: (name) => room[name] ?? true,
+    sessions: (name) => sessions[name] ?? 0,
+    use: (name) => use[name] ?? null,
+    lastStart: (name) => started[name] ?? null,
+  })?.name ?? null;
+
+test("the seat of the next session: among the seats with room, the fewest sessions, then the lowest use, a seat with no use after each seat with one, then the order", () => {
+  assert.equal(chooseOf({}), "default");
+  assert.equal(chooseOf({ sessions: { default: 1, bot2: 1 } }), "bot3");
+  // Fewer sessions win over a lower use.
+  assert.equal(chooseOf({ sessions: { default: 1, bot2: 1, bot3: 1 }, use: { bot2: 5, bot4: 90 } }), "bot4");
+  assert.equal(chooseOf({ use: { default: 70, bot2: 30, bot3: 30, bot4: 10 } }), "bot4");
+  // Equal use: the order.
+  assert.equal(chooseOf({ use: { default: 70, bot2: 30, bot3: 30 }, sessions: { bot4: 1 } }), "bot2");
+  // A seat with no use comes after each seat with one, also after one at 99%.
+  assert.equal(chooseOf({ use: { bot4: 99 } }), "bot4");
+  // A seat with no room is never chosen, however few its sessions and its use.
+  assert.equal(chooseOf({ room: { default: false }, use: { default: 0, bot2: 50, bot3: 60, bot4: 70 } }), "bot2");
+  assert.equal(chooseOf({ room: { default: false, bot2: false, bot3: false, bot4: false } }), null);
+});
+
+test("the seat of the next session: a used-up seat comes after each seat below 100% or with no read, also with fewer sessions", () => {
+  // bot2 runs no session, but its read shows a window at 100%: a session there would stop at the plan limit at once.
+  assert.equal(chooseOf({ sessions: { default: 2, bot3: 1, bot4: 3 }, use: { default: 40, bot2: 100, bot3: 99.5 } }), "bot3");
+  // A seat with no read also comes before it.
+  assert.equal(chooseOf({ sessions: { default: 1, bot3: 1, bot4: 1 }, use: { default: 100, bot2: 120, bot3: 100 } }), "bot4");
+  // Only used-up seats have room: the usual keys choose among them.
+  assert.equal(chooseOf({ room: { default: false, bot4: false }, sessions: { bot2: 1 }, use: { bot2: 100, bot3: 100 } }), "bot3");
+  assert.equal(chooseOf({ room: { default: false, bot4: false }, use: { bot2: 100, bot3: 130 } }), "bot2");
+  // Below 100%, the sessions still come first: the contrast case.
+  assert.equal(chooseOf({ sessions: { default: 2, bot3: 1, bot4: 3 }, use: { default: 40, bot2: 99.9, bot3: 10 } }), "bot2");
+});
+
+test("the seat of the next session: with the same sessions and use, the seat whose last start is oldest, a seat with no start first, then the order", () => {
+  // Same use and sessions: the seat that waited longest since its last start.
+  assert.equal(chooseOf({ use: { default: 20, bot2: 20, bot3: 20, bot4: 20 }, started: { default: 4000, bot2: 3000, bot3: 1000, bot4: 2000 } }), "bot3");
+  // No read on any seat: the same.
+  assert.equal(chooseOf({ started: { default: 4000, bot2: 3000, bot3: 1000, bot4: 2000 } }), "bot3");
+  // A seat with no start since the dispatcher's start comes first, before an older start.
+  assert.equal(chooseOf({ started: { default: 4000, bot2: 3000, bot3: 1000 } }), "bot4");
+  // Several seats with no start: the order of config.json.
+  assert.equal(chooseOf({ started: { default: 4000, bot4: 1000 } }), "bot2");
+  // The start time decides only after the sessions and the use: a lower use wins over an older start.
+  assert.equal(chooseOf({ use: { default: 30, bot2: 30, bot3: 50, bot4: 30 }, started: { default: 4000, bot2: 3000, bot3: 1000, bot4: 2000 } }), "bot4");
+  assert.equal(chooseOf({ sessions: { bot3: 1 }, started: { default: 4000, bot2: 3000, bot3: 1000, bot4: 2000 } }), "bot4");
+});
+
+test("the use of a seat in service-state.json: the highest percent of the windows of all models of its last read, only for 30 minutes, and none for a part in another form", () => {
+  const now = T0;
+  const fresh = isoOf(now - 5 * MINUTE);
+  const all = (used_percent) => ({ window: "week", model: null, used_percent, resets: null });
+  const oneModel = (used_percent) => ({ window: "week", model: "Sonnet", used_percent, resets: null });
+  const state = {
+    plan_limits: [all(12), all(40), oneModel(100)],
+    plan_limits_read_at: fresh,
+    plan_limits_by_seat: {
+      bot2: { limits: [oneModel(90), all(7)], read_at: fresh },
+      old: { limits: [all(7)], read_at: isoOf(now - 31 * MINUTE) },
+      edge: { limits: [all(3)], read_at: isoOf(now - 30 * MINUTE) },
+      odd: { limits: "7", read_at: fresh },
+      empty: { limits: [], read_at: fresh },
+      text: { limits: [all("9")], read_at: fresh },
+      nodate: { limits: [all(9)], read_at: "yesterday" },
+      // A read with only a week of one model, and a window with no `model` (another form): no use.
+      onemodel: { limits: [oneModel(100)], read_at: fresh },
+      nomodel: { limits: [{ used_percent: 9 }, null], read_at: fresh },
+    },
+  };
+  // A full week of one model does not make the seat used up: its windows of all models give the use.
+  assert.equal(seatUse(state, "default", now), 40);
+  assert.equal(seatUse(state, "bot2", now), 7);
+  assert.equal(seatUse(state, "edge", now), 3);
+  for (const name of ["old", "odd", "empty", "text", "nodate", "onemodel", "nomodel", "nobody"]) assert.equal(seatUse(state, name, now), null, name);
+  for (const other of [null, [], "x", { plan_limits_by_seat: "x" }]) assert.equal(seatUse(other, "bot2", now), null, JSON.stringify(other));
+});
+
+test("the digest of a session's init line keeps the parts that a seat can change, at most 200 entries a list and 100 characters a name, and reads the same again", () => {
+  const event = {
+    type: "system",
+    subtype: "init",
+    mcp_servers: [{ name: "wiki", status: "failed", source: "user" }, { name: "tracker", status: "connected" }, 7, { status: "connected" }],
+    plugins: [{ name: "lint", path: "/x" }, { name: "doable-code-context", version: "0.9.0" }],
+    skills: ["review", { name: "deploy" }, null],
+    agents: "all",
+    output_style: "default",
+    tools: ["Bash", "mcp__claude-in-chrome__navigate"],
+    cwd: "/srv/repos",
+  };
+  const digest = initDigest(event);
+  assert.deepEqual(digest, {
+    mcp_servers: [
+      { name: "tracker", status: "connected" },
+      { name: "wiki", status: "failed" },
+    ],
+    plugins: [
+      { name: "doable-code-context", version: "0.9.0" },
+      { name: "lint", version: null },
+    ],
+    skills: ["deploy", "review"],
+    agents: [],
+    output_style: "default",
+    model: null,
+    browser: true,
+  });
+  assert.deepEqual(initDigest(digest), digest);
+  assert.deepEqual(initDigest(JSON.parse(JSON.stringify(digest))), digest);
+  assert.equal(initDigest({ tools: ["Bash"] }).browser, false);
+  const long = initDigest({ skills: Array.from({ length: 250 }, (_, i) => `${"s".repeat(120)}${String(i).padStart(3, "0")}`) });
+  assert.equal(long.skills.length, 200);
+  assert.ok(long.skills.every((name) => name.length === 100));
+  assert.deepEqual(initDigest(null), initDigest({}));
+});
+
+test("what differs between an added seat's init and default's, and between its files and the default login's: one entry for each kind, in the fixed order, and its kinds only for Doable", () => {
+  const base = { mcp_servers: [{ name: "tracker", status: "connected" }, { name: "wiki", status: "connected" }], skills: ["review"], plugins: [{ name: "lint", version: "1" }], model: "opus", tools: ["mcp__claude-in-chrome__navigate"] };
+  assert.deepEqual(initDifferences(base, base), []);
+  const seat = { mcp_servers: [{ name: "tracker", status: "needs-auth" }, { name: "extra", status: "connected" }], skills: ["review"], plugins: [{ name: "lint", version: "2" }], model: "opus", tools: [] };
+  const found = initDifferences(seat, base);
+  assert.deepEqual(
+    found.map((one) => one.kind),
+    ["mcp_servers", "plugins", "browser"],
+  );
+  // The words name each server: the one with another state, the missing one, and the extra one.
+  for (const name of ["tracker", "wiki", "extra"]) assert.ok(found[0].words.includes(name), found[0].words);
+  assert.ok(found[1].words.includes("lint"), found[1].words);
+  const files = seatFileDifferences({
+    items: [
+      { item: "CLAUDE.md", state: "own" },
+      { item: "rules", state: "missing" },
+      { item: "settings.json", state: "matches" },
+      { item: "skills", state: "absent" },
+      { item: "plugins", state: "own" },
+      { item: "projects", state: "missing" },
+      { item: "output-styles", state: "missing" },
+    ],
+    trust: { default: true, seat: false },
+  });
+  assert.deepEqual(
+    files.map((one) => one.kind),
+    ["instructions", "instructions", "plugins", "memory", "output_style", "folder_trust"],
+  );
+  assert.deepEqual(seatFileDifferences({ items: [], trust: { default: false, seat: false } }), []);
+  assert.deepEqual(seatFileDifferences({ items: [], trust: { default: true, seat: true } }), []);
+  // Merged: one entry a kind, in the fixed order; differKinds gives only the kinds.
+  const merged = mergedDifferences([...files, ...found]);
+  assert.deepEqual(
+    merged.map((one) => one.kind),
+    ["instructions", "memory", "mcp_servers", "plugins", "output_style", "browser", "folder_trust"],
+  );
+  assert.ok(merged[0].words.includes("CLAUDE.md") && merged[0].words.includes("rules"), merged[0].words);
+  assert.deepEqual(differKinds([...found, ...files]), merged.map((one) => one.kind));
+});
+
+test("the init differences: lists with the same entries in another order differ in nothing, also past 200 entries; a server that still connects or could not connect at either start differs in no state", () => {
+  const skills = Array.from({ length: 205 }, (_, i) => `s${String(i).padStart(3, "0")}`);
+  assert.deepEqual(initDifferences({ skills: [...skills].reverse() }, { skills }), []);
+  // Contrast: a skill that the seat lacks.
+  assert.deepEqual(
+    initDifferences({ skills: skills.slice(1).reverse() }, { skills }).map((one) => one.kind),
+    ["skills"],
+  );
+  const servers = (status) => ({ mcp_servers: [{ name: "plugin", status }] });
+  for (const [seat, base] of [
+    ["connected", "pending"],
+    ["pending", "needs-auth"],
+    ["failed", "connected"],
+    ["needs-auth", "failed"],
+  ]) {
+    assert.deepEqual(initDifferences(servers(seat), servers(base)), [], `${seat} ${base}`);
+  }
+  // Contrast: two states that say something of the seat, and a server that the seat lacks while default's could not
+  // connect.
+  for (const [seat, base] of [
+    [servers("connected"), servers("needs-auth")],
+    [servers("needs-auth"), servers("connected")],
+    [{ mcp_servers: [] }, servers("pending")],
+    [{ mcp_servers: [] }, servers("failed")],
+  ]) {
+    assert.deepEqual(
+      initDifferences(seat, base).map((one) => one.kind),
+      ["mcp_servers"],
+      JSON.stringify([seat, base]),
+    );
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Seats and the plan limit
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1488,7 +1734,7 @@ function writeSaved(m, { seats = [], takes = false, requests = [] } = {}) {
     JSON.stringify({ format: 1, plugin: RELEASE, pid: 1, started_at: earlier, state: "plan_limit", state_since: earlier, state_detail: null, last_wait: null, requests, other_work: null, seats, takes_plan_limit: takes }),
   );
 }
-const limited = (name, until, type = "seven_day") => ({ name, plan_limit_until: isoOf(until), plan_limit_type: type, sign_in_until: null });
+const limited = (name, until, type = "seven_day") => ({ name, plan_limit_until: isoOf(until), plan_limit_type: type, sign_in_until: null, init: null });
 const picked = (object, keys) => Object.fromEntries(keys.map((key) => [key, object[key]]));
 
 test("a session that ends at its seat's plan limit does not count as a start and pauses nothing: the seat waits until its reset and one minute, then the request gets a session", async (t) => {
@@ -1497,7 +1743,7 @@ test("a session that ends at its seat's plan limit does not count as a start and
   endWith(session, planLimitOutput(sessionIdOf(session), { resetsAt: epochOf(reset), rateLimitType: "five_hour" }));
   await d.to(10 * SECOND);
   const until = reset + MINUTE;
-  assert.deepEqual(seatOf(m, "default"), { name: "default", plan_limit_until: isoOf(until), plan_limit_type: "five_hour", sign_in_until: null });
+  assert.deepEqual(seatOf(m, "default"), { name: "default", plan_limit_until: isoOf(until), plan_limit_type: "five_hour", sign_in_until: null, init: null });
   assert.deepEqual([saved(m).state, saved(m).state_detail], ["plan_limit", `until ${isoOf(until)}`]);
   assert.deepEqual(picked(entryOf(m, "CA-7K2M9Q"), ["state", "starts", "why", "seat"]), { state: "waits_for_slot", starts: 0, why: "again", seat: null });
   // No Doable answer said that it takes the plan-limit time: no wait opens, and no hold carries it.
@@ -1752,7 +1998,7 @@ test("a seat that has room before the plan-limit time that Doable holds (add-sea
   }
 });
 
-test("fill first: a session starts on the first seat with room in the order default, then the added seats; on an added seat it runs in that seat's config folder, with no Claude credential variable, and loads the plugin from the dispatcher's folder", async (t) => {
+test("with default at its plan limit, a session starts on a seat with room; on an added seat it runs in that seat's config folder, with no Claude credential variable, and loads the plugin from the dispatcher's folder", async (t) => {
   const m = machine(t, { sessions: 1, seats: ["bot2", "bot3"] });
   const credentials = {
     ANTHROPIC_AUTH_TOKEN: "auth-token-not-used",
@@ -1810,6 +2056,146 @@ test("fill first: a session starts on the first seat with room in the order defa
     ["default", "bot2"],
   );
   await d.stop();
+});
+
+test("the sessions spread over the seats with room: the seat with the fewest sessions, then the lowest plan usage that the helper read in the last 30 minutes (a seat with no such read after each seat with one), then the order of config.json", async (t) => {
+  {
+    // No plan usage: one session on each seat, in the order of config.json; a fourth request waits for a slot.
+    const m = machine(t, { sessions: 3, seats: ["bot2", "bot3"] });
+    const d = dispatcherOf(m);
+    for (const [index, id] of ["CA-AAAAA1", "CA-AAAAA2", "CA-AAAAA3"].entries()) {
+      d.doable.give(requestGiven(id));
+      await d.to((index + 1) * 5 * SECOND);
+    }
+    assert.deepEqual(
+      ["CA-AAAAA1", "CA-AAAAA2", "CA-AAAAA3"].map((id) => entryOf(m, id).seat),
+      ["default", "bot2", "bot3"],
+    );
+    // The session on bot2 ends: the next request goes to bot2, the one seat with no session.
+    d.doable.answerHolds("CA-AAAAA2", stateOf("CA-AAAAA2", "done"));
+    d.sessions.started[1].end(0);
+    d.doable.give(requestGiven("CA-AAAAA4"));
+    await d.to(60 * SECOND);
+    assert.equal(entryOf(m, "CA-AAAAA4").seat, "bot2");
+    await d.stop();
+  }
+  const usage = (percents, readAt) => ({
+    plan_limits: [{ window: "five_hours", model: null, used_percent: percents.default }],
+    plan_limits_read_at: readAt.default,
+    plan_limits_by_seat: {
+      bot2: { limits: [{ window: "five_hours", model: null, used_percent: percents.bot2 }], read_at: readAt.bot2 },
+      bot3: { limits: [{ window: "five_hours", model: null, used_percent: 1 }, { window: "week", model: null, used_percent: percents.bot3 }], read_at: readAt.bot3 },
+    },
+  });
+  for (const [what, state, seat] of [
+    // Each seat read 5 minutes ago: the lowest of each seat's highest window.
+    ["lowest use", usage({ default: 80, bot2: 50, bot3: 20 }, { default: isoOf(T0 - 5 * MINUTE), bot2: isoOf(T0 - 5 * MINUTE), bot3: isoOf(T0 - 5 * MINUTE) }), "bot3"],
+    // bot3's read is 31 minutes old: it comes after the seats with a read.
+    ["an old read", usage({ default: 80, bot2: 50, bot3: 20 }, { default: isoOf(T0 - 5 * MINUTE), bot2: isoOf(T0 - 5 * MINUTE), bot3: isoOf(T0 - 31 * MINUTE) }), "bot2"],
+    // Only default has a read: it goes before the seats with none, however high.
+    ["one read", { plan_limits: [{ window: "five_hours", model: null, used_percent: 95 }], plan_limits_read_at: isoOf(T0 - MINUTE) }, "default"],
+  ]) {
+    const m = machine(t, { sessions: 1, seats: ["bot2", "bot3"] });
+    writeFileSync(join(m.dir, "service-state.json"), JSON.stringify(state));
+    const d = dispatcherOf(m);
+    d.doable.give(requestGiven("CA-AAAAA1"));
+    await d.to(5 * SECOND);
+    assert.equal(entryOf(m, "CA-AAAAA1").seat, seat, what);
+    await d.stop();
+  }
+  {
+    // A service-state.json that is not valid JSON: no use for any seat, so the order; service.log says so once, with no
+    // word of the file's text.
+    const m = machine(t, { sessions: 2, seats: ["bot2"] });
+    writeFileSync(join(m.dir, "service-state.json"), '{"plan_limits": "secret-text');
+    const d = dispatcherOf(m);
+    d.doable.give(requestGiven("CA-AAAAA1"));
+    await d.to(5 * SECOND);
+    d.doable.give(requestGiven("CA-AAAAA2"));
+    await d.to(10 * SECOND);
+    assert.deepEqual(
+      ["CA-AAAAA1", "CA-AAAAA2"].map((id) => entryOf(m, id).seat),
+      ["default", "bot2"],
+    );
+    const lines = logLines(m.dir).filter((line) => line.includes("service-state.json"));
+    assert.equal(lines.length, 1, lines.join("\n"));
+    assert.ok(!lines[0].includes("secret-text"), lines[0]);
+    await d.stop();
+  }
+});
+
+test("sessions that start one after the other, each after the last one ended, take turns over the seats while their use is the same or not known", async (t) => {
+  const sameUse = {
+    plan_limits: [{ window: "five_hours", model: null, used_percent: 30 }],
+    plan_limits_read_at: isoOf(T0 - 5 * MINUTE),
+    plan_limits_by_seat: { bot2: { limits: [{ window: "five_hours", model: null, used_percent: 30 }], read_at: isoOf(T0 - 5 * MINUTE) } },
+  };
+  for (const [what, state] of [
+    ["the same use", sameUse],
+    ["no read", null],
+  ]) {
+    const m = machine(t, { sessions: 1, seats: ["bot2"] });
+    if (state !== null) writeFileSync(join(m.dir, "service-state.json"), JSON.stringify(state));
+    const d = dispatcherOf(m);
+    const seats = [];
+    for (const [index, id] of ["CA-AAAAA1", "CA-AAAAA2", "CA-AAAAA3"].entries()) {
+      d.doable.give(requestGiven(id));
+      await d.to((index + 1) * 20 * SECOND);
+      seats.push(entryOf(m, id).seat);
+      // The session ends before the next request comes, so no seat runs a session at the next choice.
+      d.doable.answerHolds(id, stateOf(id, "done"));
+      d.sessions.started[index].end(0);
+    }
+    assert.deepEqual(seats, ["default", "bot2", "default"], what);
+    await d.stop();
+  }
+});
+
+test("the capability summary and service work count as a session on default while they run, and their start counts for the turns", async (t) => {
+  const work = { services: [{ id: "vpn", label: "Office VPN" }], note: "Check the VPN." };
+  // Starts the other work `kind` on default in slot 1 at 5 s, and returns its session.
+  const startWork = async (m, d, kind) => {
+    if (kind === "service work") d.doable.give(waitAnswer({ service_work: work }));
+    await d.to(5 * SECOND);
+    const [session] = d.sessions.started;
+    assert.deepEqual(picked(markers(m.dir)[0], ["work", "seat"]), { work: kind === "service work" ? "service_work" : "capability_summary", seat: "default" });
+    return session;
+  };
+  for (const kind of ["the capability summary", "service work"]) {
+    {
+      // default's use is the lower one, but the work runs on it: the request goes to bot2, which runs no session.
+      const m = machine(t, { sessions: 2, seats: ["bot2"], capabilities: kind === "service work" ? CAPABILITIES : null });
+      writeFileSync(
+        join(m.dir, "service-state.json"),
+        JSON.stringify({
+          plan_limits: [{ window: "five_hours", model: null, used_percent: 10 }],
+          plan_limits_read_at: isoOf(T0 - 5 * MINUTE),
+          plan_limits_by_seat: { bot2: { limits: [{ window: "five_hours", model: null, used_percent: 50 }], read_at: isoOf(T0 - 5 * MINUTE) } },
+        }),
+      );
+      const d = dispatcherOf(m);
+      await startWork(m, d, kind);
+      d.doable.give(requestGiven("CA-AAAAA1"));
+      await d.to(10 * SECOND);
+      assert.equal(entryOf(m, "CA-AAAAA1").seat, "bot2", `${kind}, while it runs`);
+      await d.stop();
+    }
+    {
+      // No read of any seat: once the work ended, the request goes to bot2, whose turn it is since the work started on
+      // default.
+      const m = machine(t, { sessions: 2, seats: ["bot2"], capabilities: kind === "service work" ? CAPABILITIES : null });
+      const d = dispatcherOf(m);
+      const session = await startWork(m, d, kind);
+      if (kind === "the capability summary") writeFileSync(join(m.dir, "capabilities.txt"), `${CAPABILITIES}\n`);
+      session.end(0);
+      await d.to(10 * SECOND);
+      assert.equal(saved(m).other_work, null, kind);
+      d.doable.give(requestGiven("CA-AAAAA1"));
+      await d.to(15 * SECOND);
+      assert.equal(entryOf(m, "CA-AAAAA1").seat, "bot2", `${kind}, after it ended`);
+      await d.stop();
+    }
+  }
 });
 
 test("the plan-limit time that Doable holds comes from a hold that carried it, or from a wait that carried it: either one makes a seat that has room before it send one wait with no time", async (t) => {
