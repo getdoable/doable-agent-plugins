@@ -9,6 +9,68 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.10.0] - 2026-12-21
+
+The code agent is now the context agent: Doable's new name for the machine that serves Doable's requests. The
+release changes names, and adds one header that tells Doable MCP that a dispatcher started a session (so that such a
+session gets no asking tool and no wait); a session does the same work as before.
+
+### Added
+
+- The bundled `.mcp.json` also sends `X-Doable-Context-Agent-Session`, from `DOABLE_CODE_AGENT_SESSION`, which each
+  dispatcher since 0.8.0 sets to the slot number of each session that it starts; in a person's session it holds no
+  number.
+  Doable MCP gives a session whose header holds a number no asking tool and no wait, under either name. So the
+  sessions of an older dispatcher that load an installed 0.10.0 cannot call the new names, which that dispatcher's
+  `--disallowedTools` does not block.
+
+### Changed
+
+- The texts that people and the sessions read say "context agent": the README (its sections "Run a Doable context
+  agent" and "The context agent's page" keep their old links), the Skill, `setup`, `start`, `status`, `stop`,
+  `remove`, the seat commands, `service.log`, the page, PRIVACY.md, SECURITY.md, TESTING.md and the manifests'
+  descriptions. Doable's settings tab is "Settings > Context agent".
+- The Skill, and each session that the dispatcher starts, call Doable MCP's tools by their new names:
+  `wait_for_context_agent_request`, `update_context_agent_request` and `read_context_agent_mail`. A person's Claude
+  Code asks a machine with `ask_context_agent`. The readiness check of `setup`, `start` and the dispatcher looks for
+  `update_context_agent_request` of the plugin's Doable MCP server.
+- A session that the dispatcher starts cannot load the asking tool and the wait under either name, old or new, and
+  under either server name. The README's command for a session with nobody at the terminal blocks both names of the
+  asking tool.
+- The dispatcher calls Doable MCP's routes `/context-agent/wait`, `/context-agent/requests/<id>/hold` and
+  `/context-agent/requests/<id>/failed`, and the helper reports to `/context-agent/services`. Their headers, and the
+  effort header of the bundled `.mcp.json`, are `X-Doable-Context-Agent-Effort`, `X-Doable-Context-Agent-Sessions` and
+  `X-Doable-Context-Agent-Plan-Limit-Until`.
+- The dispatcher's first message to a session starts with "The dispatcher of the context agent". The Skill also knows
+  the old words, "The dispatcher of the code agent", of a dispatcher of an older release.
+- The page and `status` read the old names too: the page shows the requests of the sessions of an older release (its
+  calls under the old tool names), and `setup`, `start` and the start script's page check know an older page's or
+  helper's line in `page.log`.
+- The manifests keep the keyword "code-agent" and add "context-agent".
+
+### Kept
+
+- The Skill's name `doable-code-agent`, the scripts' names (`code-agent-service.mjs` and the others), the machines'
+  folder `~/.doable/code-agent/`, the launchd label `ai.getdoable.code-agent.<machine>`, the environment variables
+  `DOABLE_CODE_AGENT_*`, the request ids `CA-...` and the `question_for` value `code_agent_owner`.
+- Doable MCP keeps the old tool names, routes and headers for the older releases, and gives a session of an older
+  release only the old tool names. An older release keeps working, and Doable does not ask a machine to update.
+
+### Known limits
+
+- 0.10.0 needs a Doable MCP with the new names: with an older one, a session has no `update_context_agent_request`,
+  and each call of the dispatcher fails. A revert of 0.10.0's merge only stops new installs: while any machine runs
+  0.10.0, never roll Doable MCP back below that build, and fix it forward.
+- Doable does not ask a machine to update to 0.10.0: a machine gets it by an update by hand or by Claude Code's
+  auto-update of the marketplace (then `stop` and `start`). Until `stop` and `start`, an older dispatcher (0.8.0 to
+  0.9.0) runs on, and its sessions on the machine's own seat load 0.10.0: Doable MCP gives them no asking tool and no
+  wait, so nothing new can be called, but the running page shows none of their requests (README, "Update from
+  0.9.0"). Session loops of 0.7.0
+  get no wait from Doable MCP under an installed 0.10.0, and take no request until `stop` and `start`.
+- A Doable MCP server of a person's own Claude Code settings sends no plugin version, so it gets the new names: on a
+  machine of 0.9.0 or older, the dispatcher does not block its `ask_context_agent` and `wait_for_context_agent_request`.
+  Remove such a server, or update the machine to 0.10.0 and run `stop` and `start`.
+
 ## [0.9.0] - 2026-12-21
 
 An Always on machine no longer fails a request at a Claude plan limit, and it can run its sessions on more than one

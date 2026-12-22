@@ -1,6 +1,6 @@
 // How much of the machine's Claude plan is used, and the tokens of the code agent's own sessions (README, "Claude plan
 // usage and tokens"). The helper (code-agent-service-checks.mjs) sends both to Doable with its report, and Doable shows
-// them in Settings > Code agent.
+// them in Settings > Context agent.
 //
 // - The plan: the helper runs Claude Code's local command `/usage` (PLAN_USAGE_ARGS), which makes no model request. Its
 //   text has one line for each window of the plan, then a long part about the person's skills, agents and habits. This

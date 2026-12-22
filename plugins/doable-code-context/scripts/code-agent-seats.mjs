@@ -11,7 +11,7 @@
 // each seat's plan usage (code-agent-service-checks.mjs), which the dispatcher uses to choose; `add-seat`,
 // `remove-seat` and `status` (code-agent-service.mjs) and the page (code-agent-page.mjs) show them. An added seat that
 // differs from `default` (its files now, or the start of its last session) shows in `status`, on the page and in
-// Doable's Settings > Code agent, there by kind only (DIFFER_KINDS).
+// Doable's Settings > Context agent, there by kind only (DIFFER_KINDS).
 // Doable shows a seat's name to the organization's members and to the Doable team, never its account.
 //
 // This module imports no other script of the plugin.

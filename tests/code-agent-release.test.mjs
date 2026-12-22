@@ -44,27 +44,27 @@ function verifyWith(directory, path, change) {
 
 test('the release verifier lets the code agent skill allow only the three tools of a machine, and refuses a text that names a removed tool', () => {
   withReleaseCopy((directory) => {
-    // The skill as released names ask_code_agent (a serving session never calls it): that is not the removed ask_agent.
+    // The skill as released names ask_context_agent (a serving session never calls it): that is not the removed ask_agent.
     const unchanged = verifyWith(directory, skill, (text) => text);
     assert.equal(unchanged.status, 0, unchanged.stderr);
-    assert.match(readFileSync(join(directory, skill), 'utf8'), /`ask_code_agent`/);
+    assert.match(readFileSync(join(directory, skill), 'utf8'), /`ask_context_agent`/);
 
     // The asking tool of a person's Claude Code: a serving session must not be allowed to call it with no prompt.
     const allowsAskTool = verifyWith(directory, skill, (text) =>
-      text.replace('  mcp__doable__update_code_agent_request\n', '  mcp__doable__update_code_agent_request\n  mcp__doable__ask_code_agent\n'));
-    assert.notEqual(allowsAskTool.status, 0, 'a skill that allows ask_code_agent must fail');
-    assert.match(allowsAskTool.stderr, /allowed-tools may name only the three Doable MCP tools of a code agent machine, not mcp__doable__ask_code_agent/);
+      text.replace('  mcp__doable__update_context_agent_request\n', '  mcp__doable__update_context_agent_request\n  mcp__doable__ask_context_agent\n'));
+    assert.notEqual(allowsAskTool.status, 0, 'a skill that allows ask_context_agent must fail');
+    assert.match(allowsAskTool.stderr, /allowed-tools may name only the three Doable MCP tools of a context agent machine, not mcp__doable__ask_context_agent/);
 
     const noUpdateTool = verifyWith(directory, skill, (text) =>
-      text.replace('  mcp__doable__update_code_agent_request\n', ''));
-    assert.notEqual(noUpdateTool.status, 0, 'a skill that does not allow update_code_agent_request must fail');
-    assert.match(noUpdateTool.stderr, /allowed-tools must name mcp__doable__update_code_agent_request/);
+      text.replace('  mcp__doable__update_context_agent_request\n', ''));
+    assert.notEqual(noUpdateTool.status, 0, 'a skill that does not allow update_context_agent_request must fail');
+    assert.match(noUpdateTool.stderr, /allowed-tools must name mcp__doable__update_context_agent_request/);
 
     // The mail read of a machine: without it in allowed-tools, its first call stops at a permission prompt.
     const noMailTool = verifyWith(directory, skill, (text) =>
-      text.replace('  mcp__plugin_doable-code-context_doable__read_code_agent_mail\n', ''));
-    assert.notEqual(noMailTool.status, 0, 'a skill that does not allow read_code_agent_mail must fail');
-    assert.match(noMailTool.stderr, /allowed-tools must name mcp__plugin_doable-code-context_doable__read_code_agent_mail/);
+      text.replace('  mcp__plugin_doable-code-context_doable__read_context_agent_mail\n', ''));
+    assert.notEqual(noMailTool.status, 0, 'a skill that does not allow read_context_agent_mail must fail');
+    assert.match(noMailTool.stderr, /allowed-tools must name mcp__plugin_doable-code-context_doable__read_context_agent_mail/);
 
     const namesOldTool = verifyWith(directory, skill, (text) =>
       `${text}\nSend the result with \`submit_code_agent_result\`, or ask with \`mcp__doable__ask_agent\`.\n`);
@@ -75,13 +75,38 @@ test('the release verifier lets the code agent skill allow only the three tools 
     // An old name of the machine's question: the message names the tool of this release, not the removed ask_agent.
     const namesOldStatus = verifyWith(directory, skill, (text) => `${text}\nWait while the request is \`needs_person\`.\n`);
     assert.notEqual(namesOldStatus.status, 0, 'a skill that names an old status of the question must fail');
-    assert.match(namesOldStatus.stderr, /SKILL\.md names needs_person, an old name of the machine's question: ask with update_code_agent_request and its question/);
+    assert.match(namesOldStatus.stderr, /SKILL\.md names needs_person, an old name of the machine's question: ask with update_context_agent_request and its question/);
     assert.doesNotMatch(namesOldStatus.stderr, /use ask_agent/);
 
     // The changelog keeps the history of the removed tools.
     const historyNamesOldTool = verifyWith(directory, 'CHANGELOG.md', (text) =>
       `${text}\n- \`add_test_account\` registered a login.\n`);
     assert.equal(historyNamesOldTool.status, 0, historyNamesOldTool.stderr);
+  });
+});
+
+test('the release verifier refuses a skill file that names a tool by its name before the context agent\'s names, and lets the README and the changelog keep the old names for the older releases', () => {
+  withReleaseCopy((directory) => {
+    const authentication = 'plugins/doable-code-context/skills/doable-connect/references/authentication.md';
+    for (const [oldName, newName] of [
+      ['wait_for_code_agent_request', 'wait_for_context_agent_request'],
+      ['update_code_agent_request', 'update_context_agent_request'],
+      ['read_code_agent_mail', 'read_context_agent_mail'],
+      ['ask_code_agent', 'ask_context_agent'],
+    ]) {
+      for (const path of [skill, authentication]) {
+        const namesOldName = verifyWith(directory, path, (text) => `${text}\nCall \`mcp__doable__${oldName}\` again.\n`);
+        assert.notEqual(namesOldName.status, 0, `${path} that names ${oldName} must fail`);
+        assert.ok(
+          namesOldName.stderr.includes(`${path} names ${oldName}, the old name of a context agent tool: use ${newName}`),
+          namesOldName.stderr,
+        );
+      }
+      for (const path of ['README.md', 'CHANGELOG.md']) {
+        const historyNamesOldName = verifyWith(directory, path, (text) => `${text}\n- \`${oldName}\` is the name before 0.10.0.\n`);
+        assert.equal(historyNamesOldName.status, 0, historyNamesOldName.stderr);
+      }
+    }
   });
 });
 
@@ -92,11 +117,11 @@ test('the release verifier refuses a README that allows the whole Doable MCP ser
     assert.notEqual(wholeServer.status, 0, 'a README that allows the whole server must fail');
     assert.match(wholeServer.stderr, /README allows the whole Doable MCP server \("mcp__plugin_doable-code-context_doable"\)/);
 
-    // The serving session runs with no permission check, with Claude in Chrome and without ask_code_agent under both
-    // server names: a README that goes back to the dontAsk command, or that drops a name of the disallowed tool, must
-    // fail.
+    // The serving session runs with no permission check, with Claude in Chrome and without ask_context_agent (nor its
+    // old name ask_code_agent) under both server names: a README that goes back to the dontAsk command, or that drops a
+    // name of the disallowed tool, must fail.
     const bypassCommand =
-      'claude --permission-mode bypassPermissions --chrome --disallowedTools "mcp__plugin_doable-code-context_doable__ask_code_agent" "mcp__doable__ask_code_agent"';
+      'claude --permission-mode bypassPermissions --chrome --disallowedTools "mcp__plugin_doable-code-context_doable__ask_context_agent" "mcp__doable__ask_context_agent" "mcp__plugin_doable-code-context_doable__ask_code_agent" "mcp__doable__ask_code_agent"';
     assert.ok(readFileSync(join(directory, 'README.md'), 'utf8').includes(bypassCommand));
     const dontAskCommand = verifyWith(directory, 'README.md', (text) =>
       text.replace(bypassCommand, 'claude --permission-mode dontAsk --allowedTools "Bash(sleep 20)"'));
@@ -107,11 +132,18 @@ test('the release verifier refuses a README that allows the whole Doable MCP ser
     const noDisallowedTool = verifyWith(directory, 'README.md', (text) =>
       text.replace(bypassCommand, 'claude --permission-mode bypassPermissions --chrome'));
     assert.notEqual(noDisallowedTool.status, 0, 'a README whose command lets the session ask itself must fail');
-    // A user-scoped or project-scoped `doable` server gives the tool as mcp__doable__ask_code_agent.
+    // A user-scoped or project-scoped `doable` server gives the tool as mcp__doable__ask_context_agent.
     const pluginNameOnly = verifyWith(directory, 'README.md', (text) =>
-      text.replace(bypassCommand, bypassCommand.replace(' "mcp__doable__ask_code_agent"', '')));
-    assert.notEqual(pluginNameOnly.status, 0, 'a README whose command lets a `doable` server give ask_code_agent must fail');
+      text.replace(bypassCommand, bypassCommand.replace(' "mcp__doable__ask_context_agent"', '')));
+    assert.notEqual(pluginNameOnly.status, 0, 'a README whose command lets a `doable` server give ask_context_agent must fail');
     assert.match(pluginNameOnly.stderr, /README is missing code agent setup: claude --permission-mode bypassPermissions --chrome --disallowedTools/);
+    // A Doable MCP before the context agent's names gives the tool by its old name ask_code_agent, under both server names.
+    for (const oldName of ['"mcp__plugin_doable-code-context_doable__ask_code_agent"', '"mcp__doable__ask_code_agent"']) {
+      const newNameOnly = verifyWith(directory, 'README.md', (text) =>
+        text.replace(bypassCommand, bypassCommand.replace(` ${oldName}`, '')));
+      assert.notEqual(newNameOnly.status, 0, `a README whose command does not block ${oldName} must fail`);
+      assert.match(newNameOnly.stderr, /README is missing code agent setup: claude --permission-mode bypassPermissions --chrome --disallowedTools/);
+    }
 
     // Nothing but the rules stops a write to production: the README says so, and the skill keeps the one hard rule and
     // the rule that keeps it off Doable MCP's other tools.
@@ -353,26 +385,26 @@ test('the release verifier refuses a plugin version header that is not the relea
 test('the release verifier refuses an effort header that is not the start script\'s variable with an empty default, a skill without the end of the session for a new effort, and a README without its Effort section', () => {
   withReleaseCopy((directory) => {
     const mcp = 'plugins/doable-code-context/.mcp.json';
-    const header = '"X-Doable-Code-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}"';
+    const header = '"X-Doable-Context-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}"';
     assert.ok(readFileSync(join(directory, mcp), 'utf8').includes(header));
     // With no default, Claude Code would send the variable's name; with a fixed value, each session that runs at another
     // effort ends at its first wait; with no header, Doable gets no effort and never asks for a new session.
     for (const [change, found] of [
-      [(text) => text.replace(header, '"X-Doable-Code-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT}"'), '"${DOABLE_CODE_AGENT_EFFORT}"'],
-      [(text) => text.replace(header, '"X-Doable-Code-Agent-Effort": "xhigh"'), '"xhigh"'],
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT}"'), '"${DOABLE_CODE_AGENT_EFFORT}"'],
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Effort": "xhigh"'), '"xhigh"'],
       [(text) => text.replace(`,\n        ${header}`, ''), 'undefined'],
     ]) {
       const wrongHeader = verifyWith(directory, mcp, change);
       assert.notEqual(wrongHeader.status, 0, `an effort header of ${found} must fail`);
       assert.ok(
-        wrongHeader.stderr.includes(`the X-Doable-Code-Agent-Effort header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_EFFORT:-}", not ${found}`),
+        wrongHeader.stderr.includes(`the X-Doable-Context-Agent-Effort header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_EFFORT:-}", not ${found}`),
         wrongHeader.stderr,
       );
     }
     // Another header beside it fails too: the config holds only the official endpoint and its known headers.
     const extra = verifyWith(directory, mcp, (text) => text.replace(header, `${header},\n        "X-Other": "1"`));
     assert.notEqual(extra.status, 0, 'an extra header must fail');
-    assert.ok(extra.stderr.includes('bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header and the effort header'), extra.stderr);
+    assert.ok(extra.stderr.includes('bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header, the effort header and the session header'), extra.stderr);
 
     for (const rule of [
       'has no request (`request` is `null`) and its `restart` says that Doable asks for a new session at the effort <effort>',
@@ -388,7 +420,7 @@ test('the release verifier refuses an effort header that is not the start script
 
     for (const part of [
       '#### Effort',
-      "Doable's feature admins choose it for the organization in Doable's Settings > Code agent",
+      "Doable's feature admins choose it for the organization in Doable's Settings > Context agent",
       'uses more of your Claude plan',
       'The effort that Doable and the page show is the effort that Doable asks for.',
     ]) {
@@ -397,6 +429,30 @@ test('the release verifier refuses an effort header that is not the start script
       const noPart = verifyWith(directory, 'README.md', (text) => text.replace(pattern, ''));
       assert.notEqual(noPart.status, 0, `a README without this must fail: ${part}`);
       assert.ok(noPart.stderr.includes(`README is missing code agent setup: ${part}`), noPart.stderr);
+    }
+  });
+});
+
+test('the release verifier refuses a session header that is not the dispatcher\'s session variable with an empty default', () => {
+  withReleaseCopy((directory) => {
+    const mcp = 'plugins/doable-code-context/.mcp.json';
+    const header = '"X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION:-}"';
+    assert.ok(readFileSync(join(directory, mcp), 'utf8').includes(header));
+    // Doable MCP takes the asking tool and the wait from a session whose header holds a number. With no default, Claude
+    // Code would send the variable's name; with a fixed value, every session, a person's too, would lose both tools; with
+    // no header, the sessions of an older dispatcher that load this release would keep the new names, which that
+    // dispatcher does not block.
+    for (const [change, found] of [
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION}"'), '"${DOABLE_CODE_AGENT_SESSION}"'],
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Session": "1"'), '"1"'],
+      [(text) => text.replace(`,\n        ${header}`, ''), 'undefined'],
+    ]) {
+      const wrongHeader = verifyWith(directory, mcp, change);
+      assert.notEqual(wrongHeader.status, 0, `a session header of ${found} must fail`);
+      assert.ok(
+        wrongHeader.stderr.includes(`the X-Doable-Context-Agent-Session header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_SESSION:-}", not ${found}`),
+        wrongHeader.stderr,
+      );
     }
   });
 });
@@ -435,7 +491,7 @@ test('the release verifier refuses a skill without the service work of a wait\'s
 test('the release verifier refuses a skill whose question does not say whose answer it needs, or that lets a missing access be a question for the code agent\'s owner', () => {
   withReleaseCopy((directory) => {
     for (const rule of [
-      'Call `update_code_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.',
+      'Call `update_context_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.',
       'With each question, give `question_for`: whose answer it needs.',
       "`code_agent_owner`: a choice about this machine's own environment that the session's rules allow but do not settle",
       '`question_for` tells the asker not to decide it itself',
@@ -452,7 +508,7 @@ test('the release verifier refuses a skill whose question does not say whose ans
     const oldAskStep = verifyWith(directory, skill, (text) =>
       text.replace(wrapped('its `question_for` (`asker` or `code_agent_owner`), and'), 'and'));
     assert.notEqual(oldAskStep.status, 0, 'a skill whose ask step gives no question_for must fail');
-    assert.ok(oldAskStep.stderr.includes('missing machine rule: Call `update_code_agent_request` with the request id'), oldAskStep.stderr);
+    assert.ok(oldAskStep.stderr.includes('missing machine rule: Call `update_context_agent_request` with the request id'), oldAskStep.stderr);
   });
 });
 
@@ -484,10 +540,12 @@ test('the release verifier refuses a skill without the rules of a session that t
   withReleaseCopy((directory) => {
     for (const rule of [
       "one that the machine's dispatcher starts does one piece of work",
-      'The first message starts with "The dispatcher of the code agent".',
-      'This session cannot call `wait_for_code_agent_request`.',
+      'The first message starts with "The dispatcher of the context agent"',
+      // A session that an older release's dispatcher started: its first message has the code agent's words.
+      '(or, from an older release, "The dispatcher of the code agent")',
+      'This session cannot call `wait_for_context_agent_request`.',
       'Where another section says to go back to the loop or to call the wait again, end the session',
-      'Call `update_code_agent_request` with only the request id: the answer is the full request.',
+      'Call `update_context_agent_request` with only the request id: the answer is the full request.',
       'So when the file exists, read it first',
       '(a login by its username, never a password)',
       'When there is still no answer, write the notes and end the session',
@@ -510,9 +568,14 @@ test('the release verifier refuses a skill without the rules of a session that t
 
     const dispatcher = 'plugins/doable-code-context/scripts/code-agent-dispatcher.mjs';
     const renamed = verifyWith(directory, dispatcher, (text) =>
-      text.replace('`The dispatcher of the code agent "${this.machine}" started this session for one Doable request.`', '`The code agent "${this.machine}" started this session for one Doable request.`'));
+      text.replace('`The dispatcher of the context agent "${this.machine}" started this session for one Doable request.`', '`The context agent "${this.machine}" started this session for one Doable request.`'));
     assert.notEqual(renamed.status, 0, 'a dispatcher whose request prompt starts with other words must fail');
     assert.ok(renamed.stderr.includes('the words by which the Skill knows such a session; found 2'), renamed.stderr);
+    // The words of an older release: the Skill still knows them, but this release's dispatcher starts with its own.
+    const oldWords = verifyWith(directory, dispatcher, (text) =>
+      text.replace('`The dispatcher of the context agent "${this.machine}" started this session for one Doable request.`', '`The dispatcher of the code agent "${this.machine}" started this session for one Doable request.`'));
+    assert.notEqual(oldWords.status, 0, 'a dispatcher whose request prompt starts with the words of an older release must fail');
+    assert.ok(oldWords.stderr.includes('the words by which the Skill knows such a session; found 2'), oldWords.stderr);
   });
 });
 

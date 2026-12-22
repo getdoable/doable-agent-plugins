@@ -6,8 +6,9 @@
       "headers": {
         "Authorization": "Bearer ${DOABLE_API_KEY}",
         "X-Doable-Machine": "${DOABLE_MACHINE_NAME:-unnamed-machine}",
-        "X-Doable-Plugin-Version": "0.9.0",
-        "X-Doable-Code-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}"
+        "X-Doable-Plugin-Version": "0.10.0",
+        "X-Doable-Context-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}",
+        "X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION:-}"
       }
     }
   }

@@ -63,7 +63,7 @@ async function roundAt(m, helper, ms) {
   return readServiceState(m.dir);
 }
 
-// A fake Doable MCP: its /code-agent/services keeps each request (its method, path, headers and body) and answers with
+// A fake Doable MCP: its /context-agent/services keeps each request (its method, path, headers and body) and answers with
 // `answer(body, n)` (n from 1 for the first request): { status, json }, by default 200 with no tell taken. An answer of
 // null closes the connection with no answer: a network error for the helper.
 async function fakeDoable(t, answer = () => ({ status: 200, json: { told: [], check_now: [] } })) {
@@ -185,7 +185,7 @@ test("the service command takes the machine from --machine, else from DOABLE_MAC
   await service("save", options, { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-1" }, () => {});
   assert.deepEqual(readServices(m.dir).map((entry) => entry.id), ["vpn"]);
   await assert.rejects(service("save", options, m.env, () => {}), /^Error: Give the machine's name with --machine, or in DOABLE_MACHINE_NAME\.$/);
-  await assert.rejects(service("list", {}, { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-2" }, () => {}), /^Error: No code agent "mac-mini-2" is set up on this machine: run setup first\.$/);
+  await assert.rejects(service("list", {}, { ...m.env, DOABLE_MACHINE_NAME: "mac-mini-2" }, () => {}), /^Error: No context agent "mac-mini-2" is set up on this machine: run setup first\.$/);
   await assert.rejects(service("list", { machine: ".." }, m.env, () => {}), /^Error: --machine must be 1 to 64 characters/);
 
   // The command line: `service` and its action, the action's own options, and --ok or --failed with no value.
@@ -687,7 +687,7 @@ test("the report goes to the origin of .mcp.json with the machine's key, name an
   await roundAt(m, helper, 0);
   assert.equal(doable.requests.length, 1);
   const [sent] = doable.requests;
-  assert.deepEqual([sent.method, sent.path], ["POST", "/code-agent/services"]);
+  assert.deepEqual([sent.method, sent.path], ["POST", "/context-agent/services"]);
   assert.equal(sent.headers.authorization, `Bearer ${KEY}`);
   assert.equal(sent.headers["x-doable-machine"], "mac-mini-1");
   assert.equal(sent.headers["x-doable-plugin-version"], VERSION);
@@ -897,7 +897,7 @@ test("a report that fails writes one line to service.log at most once in 10 minu
   await roundAt(offline, helperOf(offline), 0);
   assert.match(
     readFileSync(join(offline.dir, "service.log"), "utf8"),
-    new RegExp(`the service report to Doable failed: http://127\\.0\\.0\\.1:${port}/code-agent/services could not be reached \\(ECONNREFUSED\\)\\.`),
+    new RegExp(`the service report to Doable failed: http://127\\.0\\.0\\.1:${port}/context-agent/services could not be reached \\(ECONNREFUSED\\)\\.`),
   );
   assert.match(readServiceState(offline.dir).report_problem.words, /could not be reached/);
 });
