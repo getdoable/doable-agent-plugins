@@ -105,8 +105,24 @@ const SEARCH_CHARS = 200;
 // "probably".
 const QUESTION_WAIT_MS = 24 * 60 * 60 * 1000;
 const EXPIRED = "probably expired: no answer in 24 hours";
-// The three Doable MCP tools of a machine, under any server name (mcp__doable__..., mcp__plugin_doable-code-context_doable__...).
-const DOABLE_TOOL = /^mcp__.+__(wait_for_code_agent_request|update_code_agent_request|read_code_agent_mail)$/;
+// The three Doable MCP tools of a machine, under any server name (mcp__doable__..., mcp__plugin_doable-code-context_doable__...),
+// by their kind: the wait, the update and the mail. A session of a release before 0.10.0 called them by their old names
+// (`wait_for_code_agent_request`, `update_code_agent_request`, `read_code_agent_mail`), and the logs keep its calls.
+const DOABLE_TOOL = /^mcp__.+__(wait_for_(?:context|code)_agent_request|update_(?:context|code)_agent_request|read_(?:context|code)_agent_mail)$/;
+const DOABLE_TOOL_KINDS = new Map([
+  ["wait_for_context_agent_request", "wait"],
+  ["wait_for_code_agent_request", "wait"],
+  ["update_context_agent_request", "update"],
+  ["update_code_agent_request", "update"],
+  ["read_context_agent_mail", "mail"],
+  ["read_code_agent_mail", "mail"],
+]);
+
+// The kind of a Doable MCP tool of a machine (DOABLE_TOOL_KINDS) that `name` calls, or null for any other tool.
+function doableToolKind(name) {
+  const tool = DOABLE_TOOL.exec(name)?.[1];
+  return tool === undefined ? null : DOABLE_TOOL_KINDS.get(tool);
+}
 // A line that the service writes to service.log before and after each session (the dispatcher from 0.8.0, the start
 // script before), and the line after the start that names the session's effort (what the service's session-effort
 // printed for it). A dispatcher that took a running session over from the dispatcher before it cannot read the
@@ -381,8 +397,7 @@ function parseJson(text) {
 
 // What the page shows of one tool call: the file, the pattern, the description and the command, or the URL.
 function stepTarget(name, input) {
-  const tool = DOABLE_TOOL.exec(name)?.[1];
-  if (tool === "read_code_agent_mail") return { target: keep(input.to) };
+  if (doableToolKind(name) === "mail") return { target: keep(input.to) };
   switch (name) {
     case "Read":
     case "Edit":
@@ -432,9 +447,9 @@ function keptResult(state, result) {
 function toolUse(state, session, part, at) {
   const name = textOf(part.name) ?? "";
   const input = part.input !== null && typeof part.input === "object" ? part.input : {};
-  const tool = DOABLE_TOOL.exec(name)?.[1];
+  const tool = doableToolKind(name);
   // A wait and an update are not steps: the request's lines show them.
-  if (tool === "wait_for_code_agent_request") {
+  if (tool === "wait") {
     // The session waits for its next request: what it does until then is no request's (for example a wait of 20 seconds
     // after a server error of Doable). The closing line of the last request comes before the wait.
     session.waits += 1;
@@ -443,7 +458,7 @@ function toolUse(state, session, part, at) {
     state.lastEnded = null;
     return;
   }
-  if (tool === "update_code_agent_request") {
+  if (tool === "update") {
     const what = input.result != null ? "result" : input.question != null ? "question" : input.progress != null ? "progress" : "check";
     state.calls.set(part.id, {
       kind: "update",
@@ -457,7 +472,7 @@ function toolUse(state, session, part, at) {
   }
   const step = { kind: "tool", at, tool: name, target: null, detail: null, ...stepTarget(name, input), failed: false };
   addStep(state, session, step);
-  state.calls.set(part.id, { kind: tool === "read_code_agent_mail" ? "mail" : "step", at, requestId: textOf(input.request_id), step });
+  state.calls.set(part.id, { kind: tool === "mail" ? "mail" : "step", at, requestId: textOf(input.request_id), step });
 }
 
 // How a request stands after Doable refused a call about it with one of its 409 texts (orchestration's
@@ -1648,7 +1663,7 @@ export function startPageServer({ machine, env, port, now = Date.now, byService 
   });
 }
 
-// Who can open the page, and what it hides: the page() command prints these, and the page shows them (README, "The code
+// Who can open the page, and what it hides: the page() command prints these, and the page shows them (README, "The context
 // agent's page").
 const PAGE_ACCESS = "Other computers cannot open it, but any account or program on this computer can, not only you.";
 const PAGE_MASK =
@@ -1695,10 +1710,10 @@ export async function page(options, env, print = console.log) {
           : `Run stop, then start --machine ${machine} --page-port <number>, or stop the program that uses the port.`;
       throw new Error(`Port ${port} is in use on this computer. ${move}`);
     }
-    print(`The page of the code agent "${machine}": http://127.0.0.1:${server.address().port}/`);
+    print(`The page of the context agent "${machine}": http://127.0.0.1:${server.address().port}/`);
     print(PAGE_ACCESS);
     print(PAGE_MASK);
-    print(pidFile === undefined ? "Stop the page with Ctrl-C. The code agent goes on." : "The code agent's service runs this page: it stops when the code agent stops.");
+    print(pidFile === undefined ? "Stop the page with Ctrl-C. The context agent goes on." : "The context agent's service runs this page: it stops when the context agent stops.");
   } else print(helperRunsLine(machine));
   if (helper !== null) {
     helper.start();
@@ -2006,7 +2021,7 @@ const PLAN_WORDS = { rejected: "reached", allowed_warning: "near the limit" };
 // The effort of the newest session, as the header shows it: the words for what the service's session-effort printed
 // that are not a level of --effort.
 const EFFORT_WORDS = { claude_code: "the machine's own Claude Code setting", unsupported: "Claude Code's own setting (this Claude Code has no --effort)" };
-const EFFORT_NOTE = "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Code agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
+const EFFORT_NOTE = "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Context agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
 
 const problem = document.getElementById("problem");
 const updated = document.getElementById("updated");
@@ -2383,13 +2398,13 @@ function planWords(limit) {
 // this page or a person ran it by hand with the page command. Each is [text, title].
 function pageFacts(page, machine) {
   const change = "run stop, then start --machine " + machine;
-  const readme = " (README, “The code agent's page”).";
+  const readme = " (README, “The context agent's page”).";
   const list = [];
   if (!page.on) list.push(["Service's page off", "The Always on service runs no page (--page off). To turn it on, " + change + " --page on" + readme]);
   else if (page.runsThisPage) {
-    list.push(["Service's page on (this page)", "The Always on service runs this page at " + page.address + " while the code agent runs, and stops it when the code agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
+    list.push(["Service's page on (this page)", "The Always on service runs this page at " + page.address + " while the context agent runs, and stops it when the context agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
   } else {
-    list.push(["Service's page on, at " + page.address, "The Always on service runs its page at " + page.address + " while the code agent runs. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
+    list.push(["Service's page on, at " + page.address, "The Always on service runs its page at " + page.address + " while the context agent runs. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
   }
   if (!page.runsThisPage) list.push(["This page runs by hand", "A person started this page with the page command: it runs until Ctrl-C. While it uses the port of the service's page, the service's page cannot start."]);
   return list;
@@ -2442,7 +2457,7 @@ function dispatcherRow(data) {
 function renderHeader(data) {
   // The machine's name, and the session that the page shows when the machine has more than one.
   const name = (data.sessions || []).length > 1 ? data.machine + " · " + data.label : data.machine;
-  document.title = "Doable code agent “" + name + "”";
+  document.title = "Doable context agent “" + name + "”";
   title.textContent = name;
   const serving = data.serving;
   const [label, tone, words] = SERVING[serving.state] || [serving.state, "muted", ""];
@@ -2466,7 +2481,7 @@ function renderHeader(data) {
   if (data.service.lastActivity) fact("Last activity ", data.service.lastActivity);
   if (data.service.effort) {
     const effort = data.service.effort.value;
-    fact("Effort: " + (EFFORT_WORDS[effort] || effort) + ", set in Doable's Settings > Code agent", null, EFFORT_NOTE).className = "long";
+    fact("Effort: " + (EFFORT_WORDS[effort] || effort) + ", set in Doable's Settings > Context agent", null, EFFORT_NOTE).className = "long";
   }
   fact(SELF_UPDATE_SHORT[data.service.selfUpdate] || "Self-update: " + data.service.selfUpdate, null, SELF_UPDATE[data.service.selfUpdate]);
   for (const [text, titleText] of pageFacts(data.service.page, data.machine)) fact(text, null, titleText);
@@ -3116,7 +3131,7 @@ async function load() {
     if (answers[0].ok) for (const [path] of parts) answers.push(await read(path));
   } catch {
     // No answer: the code agent stopped, the page ended, or the computer slept.
-    if (ticket === reads) showProblem("The page cannot reach its server: the code agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.");
+    if (ticket === reads) showProblem("The page cannot reach its server: the context agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.");
     return;
   }
   // A newer read started while this one waited (the person opened another part): its answers count.
@@ -3166,13 +3181,13 @@ export function pageHtml(nonce) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<title>Doable code agent</title>
+<title>Doable context agent</title>
 <style nonce="${nonce}">${STYLE}</style>
 </head>
 <body>
 <header class="top">
 <div class="wrap">
-<div class="bar"><div class="brand"><h1 id="title">Doable code agent</h1><span class="kind">Doable code agent on this computer</span></div><span class="updated" id="updated">Reading the logs…</span></div>
+<div class="bar"><div class="brand"><h1 id="title">Doable context agent</h1><span class="kind">Doable context agent on this computer</span></div><span class="updated" id="updated">Reading the logs…</span></div>
 <nav class="switch" id="switch" aria-label="Sessions of this machine" hidden></nav>
 <div id="status"></div>
 </div>
@@ -3180,7 +3195,7 @@ export function pageHtml(nonce) {
 <div class="wrap">
 <p class="problem" id="problem" role="alert" hidden></p>
 <main id="content"></main>
-<footer class="foot"><p>This page reads only the code agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}</p></footer>
+<footer class="foot"><p>This page reads only the context agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}</p></footer>
 </div>
 <script nonce="${nonce}">${SCRIPT}</script>
 </body>

@@ -37,18 +37,22 @@ const HELP_WITHOUT_EFFORT = `Options:
 const PROMPT = "Serve Doable requests in this folder with the `doable-code-agent` skill.\n\nRules for this session:\n- Never write to production.\n";
 const CAPABILITIES = "Runs the web app's tests and reads its logs; signs in to the staging admin.";
 const STANDING =
-  "The message below is the standing message of this machine's owner for its code agent sessions. Its rules are your rules. Where it tells a session to wait for requests, to serve until it is stopped, or to send a capability summary, the dispatcher does that part.";
+  "The message below is the standing message of this machine's owner for its context agent sessions. Its rules are your rules. Where it tells a session to wait for requests, to serve until it is stopped, or to send a capability summary, the dispatcher does that part.";
 const WHY_NEW = "The dispatcher took it now. No session worked on it before.";
 const WHY_ANSWERED = "An earlier session of this machine asked the asker a question and ended. The answer is there now.";
 const whyAgain = (start) =>
   `An earlier session of this machine worked on it and ended with no result. Read the notes file and the request: the request can hold the answer to a question that the earlier session asked. This is start ${start} of 3; after start 3 the dispatcher ends the request as failed.`;
 const failedSummaryOf = (starts) =>
-  `The code agent on mac-mini-1 started a session for this request ${starts} times. Each session ended with no result, so the code agent's service on mac-mini-1 ended the request. Some of the work can be done, also in the app's data. The sessions' output is on mac-mini-1, in the code agent's folder.`;
-// The tools that a session cannot load: ask_code_agent and the wait for a request, each under the plugin's server name
-// and under `doable`.
+  `The context agent on mac-mini-1 started a session for this request ${starts} times. Each session ended with no result, so the context agent's service on mac-mini-1 ended the request. Some of the work can be done, also in the app's data. The sessions' output is on mac-mini-1, in the context agent's folder.`;
+// The tools that a session cannot load: ask_context_agent and the wait for a request, each under its name and under
+// its old name (which Doable MCP keeps for older releases), and each under the plugin's server name and under `doable`.
 const DISALLOWED = [
+  "mcp__plugin_doable-code-context_doable__ask_context_agent",
+  "mcp__doable__ask_context_agent",
   "mcp__plugin_doable-code-context_doable__ask_code_agent",
   "mcp__doable__ask_code_agent",
+  "mcp__plugin_doable-code-context_doable__wait_for_context_agent_request",
+  "mcp__doable__wait_for_context_agent_request",
   "mcp__plugin_doable-code-context_doable__wait_for_code_agent_request",
   "mcp__doable__wait_for_code_agent_request",
 ];
@@ -347,7 +351,7 @@ const seatOf = (m, name) => saved(m).seats.find((seat) => seat.name === name);
 
 function requestPrompt(m, id, why) {
   const part1 = [
-    `The dispatcher of the code agent "${MACHINE}" started this session for one Doable request.`,
+    `The dispatcher of the context agent "${MACHINE}" started this session for one Doable request.`,
     `Request: ${id}`,
     `Why now: ${why}`,
     `Notes file: ${join(m.dir, "requests", id, "notes.md")}`,
@@ -500,7 +504,7 @@ test("a session that ends while the request is working gets a new session with `
       at: T0 + 30 * MINUTE + 5 * SECOND,
       id: "CA-7K2M9Q",
       summary:
-        "The code agent on mac-mini-1 started a session for this request 3 times. Each session ended with no result, so the code agent's service on mac-mini-1 ended the request. Some of the work can be done, also in the app's data. The sessions' output is on mac-mini-1, in the code agent's folder.",
+        "The context agent on mac-mini-1 started a session for this request 3 times. Each session ended with no result, so the context agent's service on mac-mini-1 ended the request. Some of the work can be done, also in the app's data. The sessions' output is on mac-mini-1, in the context agent's folder.",
       effort: "xhigh",
     },
   ]);
@@ -859,7 +863,7 @@ test("Doable asks for a newer plugin with self-update off: when no session runs,
   assert.equal(saved(m).state_detail, "a person must update the plugin to 9.0.0");
   assert.equal(
     logLines(m.dir).at(-1),
-    'Self-update is off: a person must update the plugin to 9.0.0, then run stop and start (README, "Self-update"). Until then, the code agent takes no new request; the next wait for requests is in 30 minutes.',
+    'Self-update is off: a person must update the plugin to 9.0.0, then run stop and start (README, "Self-update"). Until then, the context agent takes no new request; the next wait for requests is in 30 minutes.',
   );
   assert.equal(d.doable.waits().length, 2);
   await d.to(endedAt + 30 * MINUTE - 5 * SECOND);
@@ -941,8 +945,8 @@ test("Doable asks for 3 sessions in place of 2, then for 1: the next request get
   assert.deepEqual(
     logLines(m.dir).filter((line) => line.startsWith("Doable asked")),
     [
-      "Doable asked for 3 sessions at the same time (Settings > Code agent) in place of 2: the dispatcher runs up to 3 from now, and no session ends.",
-      "Doable asked for 1 session at the same time (Settings > Code agent) in place of 3: the dispatcher runs up to 1 from now, and no session ends.",
+      "Doable asked for 3 sessions at the same time (Settings > Context agent) in place of 2: the dispatcher runs up to 3 from now, and no session ends.",
+      "Doable asked for 1 session at the same time (Settings > Context agent) in place of 3: the dispatcher runs up to 1 from now, and no session ends.",
     ],
   );
   await d.stop();
@@ -1011,7 +1015,7 @@ test("service work: the file as it came and one service session; no second one w
   assert.equal(
     session.prompt,
     [
-      `The dispatcher of the code agent "${MACHINE}" started this session for service work that Doable asked for.\nService work file: ${join(m.dir, "service-work.json")}\nDo this work with the \`doable-code-agent\` skill, then end the session.`,
+      `The dispatcher of the context agent "${MACHINE}" started this session for service work that Doable asked for.\nService work file: ${join(m.dir, "service-work.json")}\nDo this work with the \`doable-code-agent\` skill, then end the session.`,
       STANDING,
       PROMPT,
     ].join("\n\n"),
@@ -1036,7 +1040,7 @@ test("with no capability summary, a summary session starts with the first wait; 
   assert.equal(
     session.prompt,
     [
-      `The dispatcher of the code agent "${MACHINE}" started this session to write this machine's capability summary.\nCapability summary file: ${join(m.dir, "capabilities.txt")}\nWrite the summary with the \`doable-code-agent\` skill, then end the session.`,
+      `The dispatcher of the context agent "${MACHINE}" started this session to write this machine's capability summary.\nCapability summary file: ${join(m.dir, "capabilities.txt")}\nWrite the summary with the \`doable-code-agent\` skill, then end the session.`,
       STANDING,
       PROMPT,
     ].join("\n\n"),
@@ -1253,13 +1257,20 @@ for (const { what, servers, tools, why } of [
   {
     what: "another Doable MCP server of the person's settings took the plugin server's place",
     servers: [{ name: "doable", status: "connected", source: "user" }],
-    tools: ["Bash", "mcp__doable__update_code_agent_request"],
+    tools: ["Bash", "mcp__doable__update_context_agent_request"],
     why: 'its init line does not list that server. Remove a Doable MCP server of your Claude Code settings that has the plugin server\'s address (README, "With nobody at the terminal")',
   },
   {
     what: "the plugin's server is connected with no update_code_agent_request",
     servers: [{ name: PLUGIN_SERVER, status: "connected", source: "plugin" }],
-    tools: ["Bash", `${PLUGIN}read_code_agent_mail`],
+    tools: ["Bash", `${PLUGIN}read_context_agent_mail`],
+    why: 'its init line lists that server as "connected". Check the key in the machine\'s env file and the plugin\'s release',
+  },
+  {
+    // A Doable MCP older than this release gives the tools only under their old names.
+    what: "the plugin's server gives only the old name update_code_agent_request",
+    servers: [{ name: PLUGIN_SERVER, status: "connected", source: "plugin" }],
+    tools: ["Bash", `${PLUGIN}wait_for_code_agent_request`, `${PLUGIN}update_code_agent_request`],
     why: 'its init line lists that server as "connected". Check the key in the machine\'s env file and the plugin\'s release',
   },
 ]) {
@@ -1269,10 +1280,10 @@ for (const { what, servers, tools, why } of [
     appendFileSync(join(m.dir, "session.jsonl"), initLine({ servers, tools }));
     await d.to(10 * SECOND);
     assert.equal(saved(m).state, "waits_for_person");
-    assert.equal(saved(m).state_detail, `the session in slot 1 has no ${PLUGIN}update_code_agent_request`);
+    assert.equal(saved(m).state_detail, `the session in slot 1 has no ${PLUGIN}update_context_agent_request`);
     assert.equal(
       logLines(m.dir).at(-1),
-      `the session in slot 1 has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
+      `the session in slot 1 has no update_context_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
     );
     // No new wait after the answer of the second one.
     assert.equal(d.doable.waits().length, 2);
@@ -1311,7 +1322,7 @@ test("a session whose plugin server could not connect at its start (failed): one
     "the session of CA-7K2M9Q in slot 1 could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.",
   );
   assert.equal(d.doable.waits().length, 3);
-  // The session finds no update_code_agent_request and ends in less than a minute: a failed start, then a new session.
+  // The session finds no update_context_agent_request and ends in less than a minute: a failed start, then a new session.
   await d.to(15 * SECOND);
   session.end(0);
   await d.to(20 * SECOND);
@@ -1323,7 +1334,7 @@ test("a session whose plugin server could not connect at its start (failed): one
     { why: "again", start: 2 },
   );
   assert.equal(logLines(m.dir).filter((line) => line.includes("could not connect to the plugin's Doable MCP server")).length, 1);
-  assert.ok(!logLines(m.dir).some((line) => line.includes("has no update_code_agent_request")));
+  assert.ok(!logLines(m.dir).some((line) => line.includes("has no update_context_agent_request")));
   await d.stop();
 });
 
@@ -2072,18 +2083,18 @@ test("Doable MCP's client sends the plan-limit time in its header only on a call
   const m = machine(t, { pluginDir });
   const client = doableClient({ dir: m.dir, env: m.env });
   const header = "2026-12-09T12:01:00Z";
-  const hold = "/code-agent/requests/CA-7K2M9Q/hold";
+  const hold = "/context-agent/requests/CA-7K2M9Q/hold";
   await client.wait({ waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2, planLimitUntil: header });
   await client.hold("CA-7K2M9Q", { effort: "xhigh", planLimitUntil: header });
   await client.hold("CA-7K2M9Q", { effort: "xhigh" });
   await client.failed("CA-7K2M9Q", "Two sessions ended with no result.", { effort: "xhigh" });
   assert.deepEqual(
-    doable.calls.map((call) => [call.path, call.headers["x-doable-code-agent-plan-limit-until"]]),
+    doable.calls.map((call) => [call.path, call.headers["x-doable-context-agent-plan-limit-until"]]),
     [
-      ["/code-agent/wait", header],
+      ["/context-agent/wait", header],
       [hold, header],
       [hold, undefined],
-      ["/code-agent/requests/CA-7K2M9Q/failed", undefined],
+      ["/context-agent/requests/CA-7K2M9Q/failed", undefined],
     ],
   );
 });
@@ -2107,8 +2118,8 @@ async function httpDoable(t, id) {
         response.writeHead(200, { "Content-Type": "application/json" });
         response.end(JSON.stringify(json));
       };
-      if (request.url === "/code-agent/wait") {
-        const first = calls.filter((call) => call.path === "/code-agent/wait").length === 1;
+      if (request.url === "/context-agent/wait") {
+        const first = calls.filter((call) => call.path === "/context-agent/wait").length === 1;
         const json = waitAnswer(first ? { request: { id, status: "working", machine: MACHINE, cancel_requested: false } } : {}).json;
         if (first) answer(json);
         else setTimeout(() => answer(json), 1000);
@@ -2151,7 +2162,7 @@ test("the dispatch command starts a real session through the real startSession; 
     JSON.stringify({ mcpServers: { doable: { type: "http", url: doable.url, headers: { Authorization: "Bearer ${DOABLE_API_KEY}", "X-Doable-Plugin-Version": RELEASE } } } }),
   );
   // The session: its init line, then one line every 200 ms until it is stopped.
-  const init = JSON.stringify({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools: ["mcp__plugin_doable-code-context_doable__update_code_agent_request"] });
+  const init = JSON.stringify({ type: "system", subtype: "init", permissionMode: "bypassPermissions", tools: ["mcp__plugin_doable-code-context_doable__update_context_agent_request"] });
   const m = machine(t, { sessions: 1, pluginDir, session: `printf '%s\\n' ${q(init)}\nwhile true; do echo '{"type":"tick"}'; sleep 0.2; done` });
   const first = dispatchCommand(m);
   t.after(() => first.child.kill("SIGKILL"));
@@ -2179,8 +2190,8 @@ test("the dispatch command starts a real session through the real startSession; 
   assert.equal(wait.headers.authorization, `Bearer ${KEY}`);
   assert.equal(wait.headers["x-doable-machine"], MACHINE);
   assert.equal(wait.headers["x-doable-plugin-version"], RELEASE);
-  assert.equal(wait.headers["x-doable-code-agent-effort"], "xhigh");
-  assert.equal(wait.headers["x-doable-code-agent-sessions"], "1");
+  assert.equal(wait.headers["x-doable-context-agent-effort"], "xhigh");
+  assert.equal(wait.headers["x-doable-context-agent-sessions"], "1");
   assert.deepEqual(JSON.parse(wait.body), { wait_seconds: 0, capabilities: CAPABILITIES });
   first.child.kill("SIGTERM");
   const code = await new Promise((done) => first.child.once("exit", (exitCode) => done(exitCode)));
@@ -2191,7 +2202,7 @@ test("the dispatch command starts a real session through the real startSession; 
   process.kill(entry.pid, 0);
   const second = dispatchCommand(m);
   t.after(() => second.child.kill("SIGKILL"));
-  const holdsBefore = doable.calls.filter((call) => call.path === "/code-agent/requests/CA-7K2M9Q/hold").length;
+  const holdsBefore = doable.calls.filter((call) => call.path === "/context-agent/requests/CA-7K2M9Q/hold").length;
   const taken = await until("the take-over", () => {
     const now = JSON.parse(readFileSync(join(m.dir, "dispatcher.json"), "utf8"));
     return now.pid === second.child.pid ? now : null;
@@ -2200,7 +2211,7 @@ test("the dispatch command starts a real session through the real startSession; 
     (({ state, session_id, pid, starts }) => ({ state, session_id, pid, starts }))(taken.requests[0]),
     { state: "running", session_id: entry.session_id, pid: entry.pid, starts: 1 },
   );
-  await until("the hold of the second dispatcher", () => doable.calls.filter((call) => call.path === "/code-agent/requests/CA-7K2M9Q/hold").length > holdsBefore, 5000);
+  await until("the hold of the second dispatcher", () => doable.calls.filter((call) => call.path === "/context-agent/requests/CA-7K2M9Q/hold").length > holdsBefore, 5000);
   // No second session started: one marker line.
   assert.equal(markers(m.dir).length, 1);
   second.child.kill("SIGTERM");

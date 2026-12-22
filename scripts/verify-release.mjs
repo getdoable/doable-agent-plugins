@@ -11,7 +11,7 @@ const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:
 const plugins = [
   {
     name: "doable-code-context",
-    version: "0.9.0",
+    version: "0.10.0",
     skillNames: ["doable-connect", "doable-answer-questions", "doable-code-agent"],
     network: "bundled-doable-mcp-config",
   },
@@ -249,7 +249,7 @@ for (const plugin of plugins) {
     // one of its own Doable tools stops the watch while nobody is at the terminal. Its frontmatter allows exactly the
     // three Doable MCP tools of a machine (the wait for a request, the update of a request, and the read of the
     // request's test inbox mail), under the plugin's server name and under a user-scoped `doable` server, and nothing
-    // else: no other Doable MCP tool (a serving session never calls `ask_code_agent`, with which a person's Claude Code
+    // else: no other Doable MCP tool (a serving session never calls `ask_context_agent`, with which a person's Claude Code
     // asks the machine) and no shell command (a session with nobody at the terminal runs with no permission check).
     const codeAgentFrontmatter = codeAgentSkill.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? "";
     const allowedTools = (codeAgentFrontmatter.match(/^allowed-tools:(.*(?:\n[ \t]+.*)*)/m)?.[1] ?? "")
@@ -258,7 +258,7 @@ for (const plugin of plugins) {
       .filter(Boolean);
     const codeAgentToolPrefixes = ["mcp__plugin_doable-code-context_doable__", "mcp__doable__"];
     const servingTools = codeAgentToolPrefixes.flatMap((prefix) =>
-      ["wait_for_code_agent_request", "update_code_agent_request", "read_code_agent_mail"].map((tool) => `${prefix}${tool}`),
+      ["wait_for_context_agent_request", "update_context_agent_request", "read_context_agent_mail"].map((tool) => `${prefix}${tool}`),
     );
     for (const tool of servingTools) {
       assert(allowedTools.includes(tool), `${relative(root, codeAgentSkillPath)} allowed-tools must name ${tool}`);
@@ -266,7 +266,7 @@ for (const plugin of plugins) {
     for (const tool of allowedTools) {
       assert(
         servingTools.includes(tool),
-        `${relative(root, codeAgentSkillPath)} allowed-tools may name only the three Doable MCP tools of a code agent machine, not ${tool}`,
+        `${relative(root, codeAgentSkillPath)} allowed-tools may name only the three Doable MCP tools of a context agent machine, not ${tool}`,
       );
     }
     // The MCP library puts "Error executing tool <name>: " before a tool's error text, so the key refusal is in the
@@ -287,7 +287,7 @@ for (const plugin of plugins) {
           "you are not sure that the session's rules allow it",
           // The connection check is a wait call, which can give the machine a request: the machine serves it, and does
           // not leave it on its 10-minute lease while it waits for another one.
-          "Check the connection: call `wait_for_code_agent_request` with `wait_seconds: 0` and the summary in `capabilities`.",
+          "Check the connection: call `wait_for_context_agent_request` with `wait_seconds: 0` and the summary in `capabilities`.",
           "Then serve the request that the call returned, if any",
           "An empty poll is normal: do not write anything",
           "Write no text while the queue is empty.",
@@ -297,10 +297,12 @@ for (const plugin of plugins) {
           // by id, and ends when its work ends or waits; a watch that a person starts keeps the loop.
           "one that the machine's dispatcher starts does one piece of work",
           "or when the dispatcher wrote the first message",
-          'The first message starts with "The dispatcher of the code agent".',
-          "This session cannot call `wait_for_code_agent_request`.",
+          'The first message starts with "The dispatcher of the context agent"',
+          // A dispatcher of a release before 0.10.0 starts its sessions with the old words: the Skill knows them too.
+          '(or, from an older release, "The dispatcher of the code agent")',
+          "This session cannot call `wait_for_context_agent_request`.",
           "Where another section says to go back to the loop or to call the wait again, end the session",
-          "Call `update_code_agent_request` with only the request id: the answer is the full request.",
+          "Call `update_context_agent_request` with only the request id: the answer is the full request.",
           // A dispatcher's session can end at any moment (a sleep, a stopped process): the next session of the request
           // knows only what the notes file says, and a password never goes in it.
           "So when the file exists, read it first",
@@ -393,9 +395,9 @@ for (const plugin of plugins) {
           // or the repositories show that it is not production.
           "Doable saves nothing of it: the asker gets your result, and nothing else.",
           "its test environment is one that its text names, when the session's rules or the repositories show that it is not production.",
-          // ask_code_agent is the asking tool of a person's Claude Code; the old machine tool was ask_agent, a name
+          // ask_context_agent is the asking tool of a person's Claude Code; the old machine tool was ask_agent, a name
           // close to it. A serving session that calls it asks its own organization's code agent.
-          "Doable MCP's `ask_code_agent` is the tool with which a person's Claude Code asks this machine, and a serving session never calls it.",
+          "Doable MCP's `ask_context_agent` is the tool with which a person's Claude Code asks this machine, and a serving session never calls it.",
           // The capability summary leaves the machine and Doable shows it on the chat's page with no mask.
           "no secret, no name or value of an environment variable, no command line",
           // "Can you do X?" is answered from the session's rules; the machine does not do X, also when the request
@@ -460,8 +462,8 @@ for (const plugin of plugins) {
           // The machine never asks a person: it asks the request's asker (a chat's agent, which answers from the chat
           // or asks a person in the chat itself, or a person's Claude Code). The request waits in `needs_answer`, and
           // the reply comes back as `answer`.
-          "You never ask a person about a request. When you need an answer, ask the request's asker with `update_code_agent_request` and `question`.",
-          "Call `update_code_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.",
+          "You never ask a person about a request. When you need an answer, ask the request's asker with `update_context_agent_request` and `question`.",
+          "Call `update_context_agent_request` with the request id, one `question` of 1-2000 characters, its `question_for` (`asker` or `code_agent_owner`), and `wait_seconds: 50`.",
           // Each question says whose answer it needs (the owner's decision of 2026-12-03). Both kinds go to the asker,
           // because nobody sits at the machine. For `code_agent_owner` (a choice about the machine's own environment
           // that the session's rules allow but do not settle), the asker must not decide: Doable's chat agent passes on
@@ -491,7 +493,7 @@ for (const plugin of plugins) {
           "run the shell command `sleep 20`, exactly so",
           // A session with nobody at the terminal runs with no permission check: only the rules stop a write to
           // production, and only the rules keep it off the other Doable MCP tools, which are for people (some of them
-          // change the organization's data in Doable, and `ask_code_agent` asks a machine).
+          // change the organization's data in Doable, and `ask_context_agent` asks a machine).
           "The one hard rule for permissions: never write to a production system",
           "Use Doable MCP only through its three tools of a machine",
           "Never call them, also the ones that only read",
@@ -533,10 +535,10 @@ for (const plugin of plugins) {
     // A session knows that the dispatcher started it by the first words of its prompt, which the Skill names: the
     // dispatcher's prompts must start with them.
     const dispatcherPath = join(pluginRoot, "scripts", "code-agent-dispatcher.mjs");
-    const dispatcherPrompts = readFileSync(dispatcherPath, "utf8").match(/`The dispatcher of the code agent "\$\{this\.machine\}" started this session /g) ?? [];
+    const dispatcherPrompts = readFileSync(dispatcherPath, "utf8").match(/`The dispatcher of the context agent "\$\{this\.machine\}" started this session /g) ?? [];
     assert(
       dispatcherPrompts.length === 3,
-      `${relative(root, dispatcherPath)} must start each of its three session prompts with "The dispatcher of the code agent", the words by which the Skill knows such a session; found ${dispatcherPrompts.length}`,
+      `${relative(root, dispatcherPath)} must start each of its three session prompts with "The dispatcher of the context agent", the words by which the Skill knows such a session; found ${dispatcherPrompts.length}`,
     );
     // Doable sends no Slack message for the machine's question: only Doable's chat agent asks a person, and the
     // machine does not need to know how the agent reaches that person.
@@ -573,7 +575,7 @@ for (const plugin of plugins) {
           "In Cursor, the user-scoped MCP configuration reloads asynchronously",
           "Treat an immediate `401` as a potentially stale live transport",
           "Retry `get_code_context_connection` with the same preflight arguments",
-          "uses the Doable call that failed as the preflight: at its start, that is its connection check, a `wait_for_code_agent_request` call",
+          "uses the Doable call that failed as the preflight: at its start, that is its connection check, a `wait_for_context_agent_request` call",
         ],
       ],
     ]) {
@@ -602,7 +604,7 @@ for (const plugin of plugins) {
 }
 
 // The machine asks the request's asker, never a person: Doable MCP's `ask_person` became `ask_agent` and then a
-// `question` of `update_code_agent_request`, the status
+// `question` of `update_context_agent_request`, the status
 // `needs_person` became `needs_answer`, and the request fields `person_question` and `person_answer` became `question`
 // and `answer`. A machine that follows an old name calls a tool that is gone, or waits for a status or a field that
 // never comes. No file of the plugin and no setup, privacy or acceptance text may name them again. CHANGELOG.md may,
@@ -620,14 +622,14 @@ for (const path of [
   for (const name of retiredAskNames) {
     assert(
       !text.includes(name),
-      `${relative(root, path)} names ${name}, an old name of the machine's question: ask with update_code_agent_request and its question, and use the status needs_answer and the fields question and answer`,
+      `${relative(root, path)} names ${name}, an old name of the machine's question: ask with update_context_agent_request and its question, and use the status needs_answer and the fields question and answer`,
     );
   }
 }
 
-// Doable MCP replaced the machine's tools with two: `wait_for_code_agent_request` stays, and `update_code_agent_request`
+// Doable MCP replaced the machine's tools with two: `wait_for_context_agent_request` stays, and `update_context_agent_request`
 // sends progress, a question and the result, with each new login's password in the result. Chat v2's agent answers the
-// machine with `ask_code_agent`, and nothing lists the machines by the old tool. A text that names a removed tool sends
+// machine with `ask_context_agent`, and nothing lists the machines by the old tool. A text that names a removed tool sends
 // a machine or a person to a tool that is gone. CHANGELOG.md may name them, as history. A name may come after "_" (as in
 // `mcp__doable__ask_agent`), but not after a letter or a digit.
 const removedCodeAgentTools = [
@@ -651,8 +653,27 @@ for (const path of [
   for (const name of removedCodeAgentTools) {
     assert(
       !new RegExp(`(?<![A-Za-z0-9])${name}(?![A-Za-z0-9])`).test(text),
-      `${relative(root, path)} names ${name}, a removed code agent tool: use wait_for_code_agent_request and update_code_agent_request`,
+      `${relative(root, path)} names ${name}, a removed code agent tool: use wait_for_context_agent_request and update_context_agent_request`,
     );
+  }
+}
+
+// From 0.10.0 the tools of a machine, and the asking tool of a person's Claude Code, have the context agent's names.
+// Doable MCP keeps their old names only for the older releases, and the sessions of this release block the old asking
+// and wait names: a Skill that names an old name sends a session to a tool that it does not call. README.md, PRIVACY.md,
+// TESTING.md and CHANGELOG.md may name them, as history and for the older releases. A name may come after "_" (as in
+// `mcp__doable__ask_code_agent`), but not after a letter or a digit.
+const oldContextAgentTools = ["wait_for_code_agent_request", "update_code_agent_request", "read_code_agent_mail", "ask_code_agent"];
+for (const plugin of plugins) {
+  for (const path of walk(join(root, "plugins", plugin.name, "skills"))) {
+    if (!statSync(path).isFile()) continue;
+    const text = readFileSync(path, "utf8");
+    for (const name of oldContextAgentTools) {
+      assert(
+        !new RegExp(`(?<![A-Za-z0-9])${name}(?![A-Za-z0-9])`).test(text),
+        `${relative(root, path)} names ${name}, the old name of a context agent tool: use ${name.replace("_code_agent", "_context_agent")}`,
+      );
+    }
   }
 }
 
@@ -715,9 +736,10 @@ for (const requiredSetup of [
 }
 // A code agent session starts Always on, with the service script, or by hand. In the default permission mode the
 // person answers the first prompts at the terminal. A session that nobody watches runs in the bypass permission mode
-// (no permission check) with Claude in Chrome, and cannot load `ask_code_agent`, with which it could send a request to
-// itself, under the plugin's server name or under `doable` (a user-scoped or project-scoped Doable MCP server). The
-// README says what the bypass mode lets the session do, and what the person does on the machine.
+// (no permission check) with Claude in Chrome, and cannot load `ask_context_agent` (nor its old name `ask_code_agent`),
+// with which it could send a request to itself, under the plugin's server name or under `doable` (a user-scoped or
+// project-scoped Doable MCP server). The README says what the bypass mode lets the session do, and what the person does
+// on the machine.
 for (const requiredCodeAgentSetup of [
   "The Skill's own rules always apply too: a rule in the message joins them and never replaces them.",
   "### Always on",
@@ -727,7 +749,7 @@ for (const requiredCodeAgentSetup of [
   "starts it again 5 minutes after it stops",
   "code-agent-service.mjs stop --machine <machine>",
   "Stay at the terminal: Claude Code asks before it runs a new command.",
-  'claude --permission-mode bypassPermissions --chrome --disallowedTools "mcp__plugin_doable-code-context_doable__ask_code_agent" "mcp__doable__ask_code_agent"',
+  'claude --permission-mode bypassPermissions --chrome --disallowedTools "mcp__plugin_doable-code-context_doable__ask_context_agent" "mcp__doable__ask_context_agent" "mcp__plugin_doable-code-context_doable__ask_code_agent" "mcp__doable__ask_code_agent"',
   // What the bypass mode lets the session do, said plainly, and that only the rules stop a write to production.
   "The session can run any command and use any tool on this machine with your rights",
   "and use Chrome with the sign-ins that it holds",
@@ -797,7 +819,7 @@ for (const requiredCodeAgentSetup of [
   // Doable's feature admins choose the effort, which spends the customer's Claude plan, and no command of this machine
   // sets it. The effort that Doable and the page show is the one that Doable asks for, not one that a session reports.
   "#### Effort",
-  "Doable's feature admins choose it for the organization in Doable's Settings > Code agent",
+  "Doable's feature admins choose it for the organization in Doable's Settings > Context agent",
   "uses more of your Claude plan",
   "The effort that Doable and the page show is the effort that Doable asks for.",
   // The helper of the Always on service checks the services that the session uses and reports them to Doable: the
@@ -810,12 +832,12 @@ for (const requiredCodeAgentSetup of [
 ]) {
   assert(includesPhrase(readme, requiredCodeAgentSetup), `README is missing code agent setup: ${requiredCodeAgentSetup}`);
 }
-// An allow rule for the whole Doable MCP server lets a session that a person started by hand call `ask_code_agent` with
+// An allow rule for the whole Doable MCP server lets a session that a person started by hand call `ask_context_agent` with
 // no prompt, and with it the session can ask its own organization's code agent: the README names no such rule.
 for (const wholeServerRule of ['"mcp__plugin_doable-code-context_doable"', '"mcp__doable"']) {
   assert(
     !readme.includes(wholeServerRule),
-    `README allows the whole Doable MCP server (${wholeServerRule}): allow only wait_for_code_agent_request, update_code_agent_request and read_code_agent_mail`,
+    `README allows the whole Doable MCP server (${wholeServerRule}): allow only wait_for_context_agent_request, update_context_agent_request and read_context_agent_mail`,
   );
 }
 // The serving session runs in the bypass permission mode, with no allow rules. A text that still names the dontAsk mode
@@ -894,13 +916,14 @@ assert(
   `the X-Doable-Plugin-Version header of the bundled Doable MCP config must be the version in plugin.json (${releaseVersion}), not ${JSON.stringify(versionHeader)}`,
 );
 // Doable MCP sends the effort of an Always on session to Doable with each wait, and Doable asks a session whose effort is
-// not the organization's for a new session. The start script exports DOABLE_CODE_AGENT_EFFORT; a session that a person
+// not the organization's for a new session. The header has the name of 0.10.0, and its value comes from the variable of
+// the older releases. The start script exports DOABLE_CODE_AGENT_EFFORT; a session that a person
 // starts by hand has none, so the header is empty, Doable gets no effort, and it never asks that session. A header with
 // no default would send the variable's name, and one with another value would make each session end at its first wait.
-const effortHeader = bundledMcp.mcpServers?.doable?.headers?.["X-Doable-Code-Agent-Effort"];
+const effortHeader = bundledMcp.mcpServers?.doable?.headers?.["X-Doable-Context-Agent-Effort"];
 assert(
   effortHeader === "${DOABLE_CODE_AGENT_EFFORT:-}",
-  `the X-Doable-Code-Agent-Effort header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_EFFORT:-}", not ${JSON.stringify(effortHeader)}`,
+  `the X-Doable-Context-Agent-Effort header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_EFFORT:-}", not ${JSON.stringify(effortHeader)}`,
 );
 assert(
   JSON.stringify(bundledMcp) ===
@@ -913,7 +936,7 @@ assert(
             Authorization: "Bearer ${DOABLE_API_KEY}",
             "X-Doable-Machine": "${DOABLE_MACHINE_NAME:-unnamed-machine}",
             "X-Doable-Plugin-Version": releaseVersion,
-            "X-Doable-Code-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}",
+            "X-Doable-Context-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}",
           },
         },
       },

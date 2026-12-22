@@ -235,10 +235,10 @@ const dispatchLine = (node, update = true) =>
 // What the machine's config.json holds.
 const configOf = (dir) => JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
 
-const NOT_STARTED = 'The code agent "mac-mini-1": not started (DOABLE_CODE_AGENT_NO_LAUNCH is set).';
+const NOT_STARTED = 'The context agent "mac-mini-1": not started (DOABLE_CODE_AGENT_NO_LAUNCH is set).';
 // What setup, start and status say of the sessions of "mac-mini-1" with no --sessions (README, "Sessions").
 const SESSIONS_LINE =
-  'Sessions: 2 at the same time, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable\'s Settings > Code agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").';
+  'Sessions: 2 at the same time, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable\'s Settings > Context agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").';
 const KEEP_CHROME_OPEN =
   "It uses Claude in Chrome: keep Chrome open on this machine with the Claude in Chrome extension connected.";
 // The note of a machine on which the person chose no Chrome in Claude Code.
@@ -618,10 +618,10 @@ test("the launchd job starts the start script at login, with no KeepAlive, so th
 // Lines of `claude -p --output-format stream-json`, as Claude Code 2.1.326 writes them. The init line names each tool
 // and the permission mode. The line of a call comes before Claude Code checks its permission and before it runs; its
 // result line says whether it ran (`is_error`).
-const PLUGIN_WAIT = "mcp__plugin_doable-code-context_doable__wait_for_code_agent_request";
-const PLUGIN_UPDATE = "mcp__plugin_doable-code-context_doable__update_code_agent_request";
+const PLUGIN_WAIT = "mcp__plugin_doable-code-context_doable__wait_for_context_agent_request";
+const PLUGIN_UPDATE = "mcp__plugin_doable-code-context_doable__update_context_agent_request";
 const jsonLine = (event) => `${JSON.stringify(event)}\n`;
-const initLine = (permissionMode = "bypassPermissions", tools = ["Bash", PLUGIN_WAIT, PLUGIN_UPDATE, "mcp__doable__update_code_agent_request"]) =>
+const initLine = (permissionMode = "bypassPermissions", tools = ["Bash", PLUGIN_WAIT, PLUGIN_UPDATE, "mcp__doable__update_context_agent_request"]) =>
   jsonLine({ type: "system", subtype: "init", permissionMode, tools });
 const callLine = (id, name = PLUGIN_WAIT) =>
   jsonLine({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: { wait_seconds: 0 } }] } });
@@ -648,8 +648,8 @@ const server = createServer((request, response) => {
     appendFileSync(calls, JSON.stringify({ path: request.url, body, key: request.headers.authorization, machine: request.headers["x-doable-machine"] }) + "\\n");
     let status = 200;
     let json = { id: request.url.split("/")[3], status: "working", machine: "mac-mini-1", cancel_requested: false };
-    if (request.url === "/code-agent/wait") ({ status, body: json } = wait);
-    else if (request.url === "/code-agent/services") json = { told: [], check_now: [] };
+    if (request.url === "/context-agent/wait") ({ status, body: json } = wait);
+    else if (request.url === "/context-agent/services") json = { told: [], check_now: [] };
     response.writeHead(status, { "Content-Type": "application/json" });
     response.end(JSON.stringify(json));
   });
@@ -738,16 +738,20 @@ function endGroup(pid) {
   }
 }
 
-const STARTED = 'The code agent "mac-mini-1": started in the background; after a reboot, run `start` again.';
+const STARTED = 'The context agent "mac-mini-1": started in the background; after a reboot, run `start` again.';
 const CONNECTED = "It is connected: it waits for Doable's requests.";
 const SUMMARY_FIRST = "It writes its capability summary first, then it waits for Doable's requests.";
 const readLogs = (dir) => `Read ${join(dir, "session.jsonl")} and ${join(dir, "service.log")}.`;
 const readDispatcherLogs = (dir) => `Read ${join(dir, "service.log")} and ${join(dir, "dispatcher.json")}.`;
-// The tools that a session cannot load: ask_code_agent and the wait for a request, each under the plugin's server name
-// and under `doable`.
+// The tools that a session cannot load: ask_context_agent and the wait for a request, each under its name and under
+// its old name (which Doable MCP keeps for older releases), and each under the plugin's server name and under `doable`.
 const DISALLOWED = [
+  "mcp__plugin_doable-code-context_doable__ask_context_agent",
+  "mcp__doable__ask_context_agent",
   "mcp__plugin_doable-code-context_doable__ask_code_agent",
   "mcp__doable__ask_code_agent",
+  "mcp__plugin_doable-code-context_doable__wait_for_context_agent_request",
+  "mcp__doable__wait_for_context_agent_request",
   "mcp__plugin_doable-code-context_doable__wait_for_code_agent_request",
   "mcp__doable__wait_for_code_agent_request",
 ];
@@ -772,10 +776,10 @@ test("setup and start say that the code agent is connected once the dispatcher's
   );
   // The dispatcher called the fake Doable MCP of the development folder, with the machine's key and name, and its first
   // wait returns at once.
-  const [first] = m.doable.calls().filter((call) => call.path === "/code-agent/wait");
+  const [first] = m.doable.calls().filter((call) => call.path === "/context-agent/wait");
   assert.deepEqual([first.key, first.machine, JSON.parse(first.body)], [`Bearer ${KEY}`, "mac-mini-1", { wait_seconds: 0 }]);
   // The first session's command line: the development folder, no permission check, Claude in Chrome, the effort, no
-  // ask_code_agent and no wait for a request under either server name, and the session's id of the dispatcher's marker.
+  // ask_context_agent and no wait for a request under either server name, and the session's id of the dispatcher's marker.
   assert.deepEqual(readFileSync(join(m.base, "argv"), "utf8").trim().split("\n"), [
     "-p",
     "--plugin-dir",
@@ -848,13 +852,13 @@ test("setup says when the first session runs in another permission mode than the
 
   // A Doable MCP server of the person's settings with the plugin server's address takes the place of the plugin's
   // server: the session has the tools under that server's name only.
-  const other = await servedMachine(t, { output: initLine("bypassPermissions", ["Bash", "mcp__doable__wait_for_code_agent_request", "mcp__doable__update_code_agent_request"]) });
+  const other = await servedMachine(t, { output: initLine("bypassPermissions", ["Bash", "mcp__doable__wait_for_context_agent_request", "mcp__doable__update_context_agent_request"]) });
   setup({ folder: other.folder, machine: "mac-mini-1", promptFile: other.prompt, page: false }, other.env, () => {});
   assert.deepEqual(other.launched((print) => start("mac-mini-1", other.launching, print)), [
     STARTED,
     CHROME_NOTE,
     CONNECTED,
-    'Its first session has no update_code_agent_request of the plugin\'s Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server\'s address. Remove that server (README, "With nobody at the terminal"), then run stop and start.',
+    'Its first session has no update_context_agent_request of the plugin\'s Doable MCP server, so a session cannot serve a request, and the dispatcher takes no new request: another Doable MCP server of your Claude Code settings has the plugin server\'s address. Remove that server (README, "With nobody at the terminal"), then run stop and start.',
     SESSIONS_LINE,
   ]);
 });
@@ -885,7 +889,7 @@ test("start says nothing of a first session whose plugin server still connects a
     STARTED,
     CHROME_NOTE,
     CONNECTED,
-    `Its first session has no update_code_agent_request of the plugin's Doable MCP server, which its init line lists as "needs-auth", so a session cannot serve a request, and the dispatcher takes no new request. Check the key in the machine's env file and the plugin's release, then run stop and start.`,
+    `Its first session has no update_context_agent_request of the plugin's Doable MCP server, which its init line lists as "needs-auth", so a session cannot serve a request, and the dispatcher takes no new request. Check the key in the machine's env file and the plugin's release, then run stop and start.`,
     SESSIONS_LINE,
   ]);
 });
@@ -1024,7 +1028,7 @@ test(
         message: "Set DOABLE_API_KEY to an organization API key from Doable's Settings > API Keys (it starts with sk-doable-, not sk-doable-personal-).",
       });
       assert.throws(() => start("mac-mini-1", withoutLaunchd, () => {}, { uid: 0 }), {
-        message: 'No code agent "mac-mini-1" is set up on this machine: run setup first.',
+        message: 'No context agent "mac-mini-1" is set up on this machine: run setup first.',
       });
     }
     assert.equal(existsSync(serviceDir(m.env, "mac-mini-1")), false);
@@ -1036,7 +1040,7 @@ test("on a machine without launchd, setup and start refuse while the start scrip
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   assert.deepEqual(m.launched((print) => start("mac-mini-1", m.launching, print)), [STARTED, CHROME_NOTE, CONNECTED, SESSIONS_LINE]);
   const pid = readFileSync(join(m.dir, "pid"), "utf8").trim();
-  const refusal = new RegExp(`^Error: The code agent "mac-mini-1" runs \\(process ${pid}\\)\\. Run stop first: stop --machine mac-mini-1$`);
+  const refusal = new RegExp(`^Error: The context agent "mac-mini-1" runs \\(process ${pid}\\)\\. Run stop first: stop --machine mac-mini-1$`);
   const run = readFileSync(join(m.dir, "run.sh"), "utf8");
   assert.throws(() => m.launched(() => start("mac-mini-1", m.launching, () => {})), refusal);
   assert.throws(() => m.launched(() => setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.launching, () => {})), refusal);
@@ -1142,9 +1146,9 @@ test("on a machine without launchd, status says on while the start script runs, 
   const m = await servedMachine(t);
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt, page: false }, m.env, () => {});
   m.launched((print) => start("mac-mini-1", m.launching, print));
-  assert.equal(printedBy((print) => status("mac-mini-1", m.launching, print))[0], 'Code agent "mac-mini-1": on.');
+  assert.equal(printedBy((print) => status("mac-mini-1", m.launching, print))[0], 'Context agent "mac-mini-1": on.');
   writeFileSync(join(m.dir, "pid"), `${process.pid}\n`);
-  assert.equal(printedBy((print) => status("mac-mini-1", m.launching, print))[0], 'Code agent "mac-mini-1": not running.');
+  assert.equal(printedBy((print) => status("mac-mini-1", m.launching, print))[0], 'Context agent "mac-mini-1": not running.');
 });
 
 test("the command line takes the folder, the machine and the prompt file, and refuses an unknown option", () => {
@@ -1435,6 +1439,11 @@ test("with self-update off, the step of plugin 0.7.0's session loops says that D
     writeFileSync(log, `${callLine("toolu_2")}${jsonLine({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_2", content }] } })}`);
     assert.deepEqual(step(0), { code: ASKED_WAIT, printed: [asked, needs("Self-update is off")] });
   }
+  // A session of a release before 0.10.0 called the wait by its old name, under either server name: the ask counts.
+  for (const name of ["mcp__plugin_doable-code-context_doable__wait_for_code_agent_request", "mcp__doable__wait_for_code_agent_request"]) {
+    writeFileSync(log, `${callLine("toolu_2", name)}${resultLine("toolu_2", { text: askAnswer("9.9.9") })}`);
+    assert.deepEqual(step(0), { code: ASKED_WAIT, printed: [asked, needs("Self-update is off")] });
+  }
   assert.equal(readFileSync(join(dir, "update-asked"), "utf8"), "9.9.9\n");
   // Contrasts: the ask before the session's start (before `from`); an answer that holds a request whose text quotes
   // the words; that answer with the words in `update` too; a text that has the words after other words; a record with
@@ -1610,7 +1619,7 @@ const writeEffort = (dir, effort) => writeFileSync(join(dir, "config.json"), JSO
 const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // What `status` says of the effort.
 const effortStatus = (which) =>
-  `Effort: ${which}. Doable's feature admins choose it in Doable's Settings > Code agent; when they change it, Doable asks for it at the dispatcher's next wait for a request and the next sessions run at it, and service.log names the effort of each session (README, "Effort").`;
+  `Effort: ${which}. Doable's feature admins choose it in Doable's Settings > Context agent; when they change it, Doable asks for it at the dispatcher's next wait for a request and the next sessions run at it, and service.log names the effort of each session (README, "Effort").`;
 
 test("config.json's effort: setup writes xhigh and keeps a saved one, start keeps it, none means xhigh, status shows it, and each command refuses a value outside the six", () => {
   const m = machine();
@@ -1875,7 +1884,7 @@ test("an ask for a newer plugin wins over an ask for a new session, in one answe
 const pageAddress = (port) => `http://127.0.0.1:${port}/`;
 // What setup, and start with --page or --page-port, say about the page.
 const pageOn = (port) =>
-  `The page: ${pageAddress(port)}. It runs while the code agent runs, and stops with it (README, "The code agent's page"). Other computers cannot open it, but any account or program on this computer can, not only you. To turn it off, run stop, then start --machine mac-mini-1 --page off.`;
+  `The page: ${pageAddress(port)}. It runs while the context agent runs, and stops with it (README, "The context agent's page"). Other computers cannot open it, but any account or program on this computer can, not only you. To turn it off, run stop, then start --machine mac-mini-1 --page off.`;
 const PAGE_OFF = `The page is off. To turn it on, run stop, then start --machine mac-mini-1 --page on. To run it by hand until Ctrl-C: node ${script} page --machine mac-mini-1`;
 // The start script's line that starts the page of this release, with the node of its PATH: `port` is the page's port,
 // or `off` for the helper alone. The page finds the folder of all machines in the start script's export of
@@ -1888,12 +1897,12 @@ const STOP_PAGE = `${q(NODE)} ${q(script)} stop-page --dir "$dir" >> "$dir/servi
 // The page's command line, as ps shows the page that a start script of this release started.
 const pageCommand = (dir, port) => `${NODE} ${script} page --machine mac-mini-1 --port ${port} --pid-file ${join(dir, "page.pid")}`;
 const notRunning = (port) =>
-  `the page at ${pageAddress(port)} does not run (README, "The code agent's page"); the start script starts it again.`;
+  `the page at ${pageAddress(port)} does not run (README, "The context agent's page"); the start script starts it again.`;
 // What the page that the start script runs writes to page.log when its port is in use: the service's own steps.
 const portInUse = (port) =>
   `Port ${port} is in use on this computer. Run stop, then start --machine mac-mini-1 --page-port <number>, or stop the program that uses the port.`;
 // What status says of a page that is on and does not run while the code agent is stopped or not running.
-const ONLY_WHILE_ON = (port) => `The page: on, at ${pageAddress(port)}; it runs only while the code agent runs.`;
+const ONLY_WHILE_ON = (port) => `The page: on, at ${pageAddress(port)}; it runs only while the context agent runs.`;
 
 async function freePort() {
   const server = createServer();
@@ -2106,7 +2115,7 @@ test("the start script runs the page of its release next to the dispatcher, star
   const logged = logLines(dir);
   assert.deepEqual(logged.slice(0, 2), [started, dispatcherEnded(0)]);
   // The page's own lines are the last lines of its page.log: it was killed, and wrote no error.
-  const ended = `${notRunning(port)} The last lines of page.log: The page of the code agent "mac-mini-1": ${pageAddress(port)} | Other computers cannot open it`;
+  const ended = `${notRunning(port)} The last lines of page.log: The page of the context agent "mac-mini-1": ${pageAddress(port)} | Other computers cannot open it`;
   assert.ok(logged[2].startsWith(ended), logged[2]);
   assert.deepEqual(logged.slice(3), [started, `the page (process ${second.pid}) stopped.`]);
   // After the loop, no page runs.
@@ -2172,7 +2181,7 @@ while [ ! -f ${q(reported)} ] && [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1))
   assert.equal(home, `home=${dirname(dir)}`);
   assert.match(listed, /^vpn: Office VPN \(script check\); /);
   assert.equal(command, `${NODE} ${script} page --machine mac-mini-1 --port off --pid-file ${join(dir, "page.pid")}`);
-  assert.equal(readFileSync(join(dir, "page.log"), "utf8"), 'The helper of the code agent "mac-mini-1" runs, with the page off.\n');
+  assert.equal(readFileSync(join(dir, "page.log"), "utf8"), 'The helper of the context agent "mac-mini-1" runs, with the page off.\n');
   const logged = helperLogLines(dir);
   assert.equal(logged[0], "the helper starts, with the page off");
   assert.match(logged.at(-1), /^the helper \(process \d+\) stopped\.$/);
@@ -2180,7 +2189,7 @@ while [ ! -f ${q(reported)} ] && [ $i -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1))
   assert.equal(existsSync(join(dir, "page.pid")), false);
   // The report: to the development folder's Doable MCP, with the key of the machine's env file and its name.
   assert.ok(reports.length >= 1);
-  assert.equal(reports[0].path, "/code-agent/services");
+  assert.equal(reports[0].path, "/context-agent/services");
   assert.equal(reports[0].headers.authorization, `Bearer ${KEY}`);
   assert.deepEqual([reports[0].headers["x-doable-machine"], reports[0].headers["x-doable-plugin-version"]], ["mac-mini-1", RELEASE]);
   assert.deepEqual(reports[0].body.services.map((one) => [one.id, one.kind]), [["vpn", "script"]]);
@@ -2192,7 +2201,7 @@ test("status says whether the helper runs and lists the services with their stat
   const dir = serviceDir(m.env, "mac-mini-1");
   const lines = () => printedBy((print) => status("mac-mini-1", m.env, print));
   const helperLine = (words) => `The helper (it checks the services of this machine and reports them to Doable): ${words}`;
-  assert.ok(lines().includes(helperLine("it runs only while the code agent runs.")), lines().join("\n"));
+  assert.ok(lines().includes(helperLine("it runs only while the context agent runs.")), lines().join("\n"));
   assert.ok(lines().includes("Services: none is recorded."), lines().join("\n"));
   await service("save", { machine: "mac-mini-1", id: "vpn", label: "Office VPN", kind: "script", command: "exit 0" }, m.env, () => {});
   await service("save", { machine: "mac-mini-1", id: "crm", label: "CRM", kind: "none" }, m.env, () => {});
@@ -2329,12 +2338,12 @@ test("check-page says in one masked line that the page does not run, with the en
   writeFileSync(join(dir, "page.pid"), `${process.pid}\n`);
   writeFileSync(
     join(dir, "page.log"),
-    `The page of the code agent "mac-mini-1": ${pageAddress(47615)}\nError: could not read https://qa-bot:hunter2-secret@git.example.com/x.git\n    at read (${KEY})\n`,
+    `The page of the context agent "mac-mini-1": ${pageAddress(47615)}\nError: could not read https://qa-bot:hunter2-secret@git.example.com/x.git\n    at read (${KEY})\n`,
   );
   assert.deepEqual(check(), {
     code: PAGE_NOT_RUNNING,
     printed: [
-      `${notRunning(47615)} The last lines of page.log: The page of the code agent "mac-mini-1": ${pageAddress(47615)} | Error: could not read https://qa-bot:****@git.example.com/x.git | at read (sk-doable-****)`,
+      `${notRunning(47615)} The last lines of page.log: The page of the context agent "mac-mini-1": ${pageAddress(47615)} | Error: could not read https://qa-bot:****@git.example.com/x.git | at read (sk-doable-****)`,
     ],
   });
   rmSync(join(dir, "page.log"));
@@ -2343,13 +2352,24 @@ test("check-page says in one masked line that the page does not run, with the en
   // Contrast: a process that runs this machine's page command, whose page.log has the page's address line.
   const own = processWithCommand(t, "mac-mini-1");
   writeFileSync(join(dir, "page.pid"), `${own.pid}\n`);
-  writeFileSync(join(dir, "page.log"), `The page of the code agent "mac-mini-1": ${pageAddress(47615)}\n`);
+  writeFileSync(join(dir, "page.log"), `The page of the context agent "mac-mini-1": ${pageAddress(47615)}\n`);
   assert.deepEqual(check(), { code: 0, printed: [] });
+  // The address line of a page of a release before 0.10.0, and the line of its helper with the page off, say "code
+  // agent": check-page reads them too, and does not wait for a line of this release (up to 10 seconds).
+  for (const line of [
+    `The page of the code agent "mac-mini-1": ${pageAddress(47615)}`,
+    'The helper of the code agent "mac-mini-1" runs, with the page off.',
+  ]) {
+    writeFileSync(join(dir, "page.log"), `${line}\n`);
+    const began = Date.now();
+    assert.deepEqual(check(), { code: 0, printed: [] });
+    assert.ok(Date.now() - began < 5000, `check-page waited for another line than: ${line}`);
+  }
 });
 
 // What setup and start say of a page that does not run after the launch.
 const pageNotRunning = (port, why) =>
-  `The page at ${pageAddress(port)} does not run now. ${why} The code agent serves all the same, and its start script starts the page again before each session (README, "The code agent's page"). Other computers cannot open it, but any account or program on this computer can, not only you. To turn it off, run stop, then start --machine mac-mini-1 --page off.`;
+  `The page at ${pageAddress(port)} does not run now. ${why} The context agent serves all the same, and its start script starts the page again before each session (README, "The context agent's page"). Other computers cannot open it, but any account or program on this computer can, not only you. To turn it off, run stop, then start --machine mac-mini-1 --page off.`;
 
 // The processes that run the page command of mac-mini-1 at `port`: node, or a program that runs node.
 function pageProcesses(port) {
@@ -2466,11 +2486,11 @@ test("status says why the page does not run: the code agent is stopped or not ru
   const m = machine();
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
-  const lines = () => printedBy((print) => status("mac-mini-1", m.env, print)).filter((line) => /^(Code agent|The page)/.test(line));
+  const lines = () => printedBy((print) => status("mac-mini-1", m.env, print)).filter((line) => /^(Context agent|The page)/.test(line));
   // Nothing was launched, then stop: neither log says why, because the page runs only while the code agent runs.
-  assert.deepEqual(lines(), ['Code agent "mac-mini-1": not running.', ONLY_WHILE_ON(47615)]);
+  assert.deepEqual(lines(), ['Context agent "mac-mini-1": not running.', ONLY_WHILE_ON(47615)]);
   stop("mac-mini-1", m.env, () => {});
-  assert.deepEqual(lines(), ['Code agent "mac-mini-1": stopped.', ONLY_WHILE_ON(47615)]);
+  assert.deepEqual(lines(), ['Context agent "mac-mini-1": stopped.', ONLY_WHILE_ON(47615)]);
 
   // The code agent is on (the pid file names a process of its start script), and its page does not run.
   rmSync(join(dir, "stopped"));
@@ -2478,7 +2498,7 @@ test("status says why the page does not run: the code agent is stopped or not ru
   t.after(() => running.kill("SIGKILL"));
   writeFileSync(join(dir, "pid"), `${running.pid}\n`);
   assert.deepEqual(lines(), [
-    'Code agent "mac-mini-1": on.',
+    'Context agent "mac-mini-1": on.',
     `The page: on, at ${pageAddress(47615)}; it does not run now (service.log and ${join(dir, "page.log")} say why).`,
   ]);
 
@@ -2488,7 +2508,7 @@ test("status says why the page does not run: the code agent is stopped or not ru
   const { page: _page, pagePort: _pagePort, ...older } = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
   writeFileSync(join(dir, "config.json"), JSON.stringify(older));
   assert.deepEqual(lines(), [
-    'Code agent "mac-mini-1": on.',
+    'Context agent "mac-mini-1": on.',
     `The page: on, at ${pageAddress(47615)}, but the start script of this machine is from an older release, which runs no page. To start the page, run stop, then start --machine mac-mini-1 (a self-update starts it too).`,
   ]);
 });
@@ -2574,7 +2594,7 @@ test("with COLUMNS in the environment, whose width Linux's ps cuts a command lin
   const child = await childOf(wrapper.pid, "page --machine mac-mini-1 --port 47615");
   t.after(() => endPages([wrapper.pid, child]));
   writeFileSync(join(dir, "page.pid"), `${wrapper.pid}\n`);
-  writeFileSync(join(dir, "page.log"), `The page of the code agent "mac-mini-1": ${pageAddress(47615)}\n`);
+  writeFileSync(join(dir, "page.log"), `The page of the context agent "mac-mini-1": ${pageAddress(47615)}\n`);
   // Contrast: on Linux, ps without -ww cuts each of their command lines to 40 characters, also into a pipe, and so cuts
   // off the words by which the service knows them. macOS's ps prints the full line into a pipe whatever COLUMNS says,
   // so on macOS this test passes with or without -ww, and only its run on Linux proves the fix.
@@ -2587,8 +2607,8 @@ test("with COLUMNS in the environment, whose width Linux's ps cuts a command lin
   }
 
   const run = (words) => spawnSync(process.execPath, [script, ...words], { encoding: "utf8", env: narrow });
-  const said = run(["status", "--machine", "mac-mini-1"]).stdout.split("\n").filter((line) => /^(Code agent|The page)/.test(line));
-  assert.deepEqual(said, ['Code agent "mac-mini-1": on.', `The page: on, at ${pageAddress(47615)}; it runs now.`]);
+  const said = run(["status", "--machine", "mac-mini-1"]).stdout.split("\n").filter((line) => /^(Context agent|The page)/.test(line));
+  assert.deepEqual(said, ['Context agent "mac-mini-1": on.', `The page: on, at ${pageAddress(47615)}; it runs now.`]);
   const checked = run(["check-page", "--dir", dir]);
   assert.deepEqual([checked.status, checked.stdout], [0, ""]);
   // stop-page ends the program of page.pid and its child, the page (pageChildren).
@@ -2601,23 +2621,23 @@ test("a start script and a page that ended, and whose parent has not read their 
   const m = machine();
   setup({ folder: m.folder, machine: "mac-mini-1", promptFile: m.prompt }, m.env, () => {});
   const dir = serviceDir(m.env, "mac-mini-1");
-  const lines = () => printedBy((print) => status("mac-mini-1", m.env, print)).filter((line) => /^(Code agent|The page)/.test(line));
+  const lines = () => printedBy((print) => status("mac-mini-1", m.env, print)).filter((line) => /^(Context agent|The page)/.test(line));
   // This test process is the parent of both, and it has no await: it does not read their end.
   const startScript = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", join(dir, "run.sh")], { stdio: "ignore" });
   t.after(() => startScript.kill("SIGKILL"));
   writeFileSync(join(dir, "pid"), `${startScript.pid}\n`);
   const page = processWithCommand(t, "mac-mini-1");
   writeFileSync(join(dir, "page.pid"), `${page.pid}\n`);
-  writeFileSync(join(dir, "page.log"), `The page of the code agent "mac-mini-1": ${pageAddress(47615)}\n`);
+  writeFileSync(join(dir, "page.log"), `The page of the context agent "mac-mini-1": ${pageAddress(47615)}\n`);
   // Contrast: while they run, the code agent is on and its page runs.
-  assert.deepEqual(lines(), ['Code agent "mac-mini-1": on.', `The page: on, at ${pageAddress(47615)}; it runs now.`]);
+  assert.deepEqual(lines(), ['Context agent "mac-mini-1": on.', `The page: on, at ${pageAddress(47615)}; it runs now.`]);
   assert.equal(checkPage({ dir }, () => {}, maskSecrets), 0);
 
   startScript.kill("SIGKILL");
   page.kill("SIGKILL");
   untilZombie(startScript.pid);
   untilZombie(page.pid);
-  assert.deepEqual(lines(), ['Code agent "mac-mini-1": not running.', ONLY_WHILE_ON(47615)]);
+  assert.deepEqual(lines(), ['Context agent "mac-mini-1": not running.', ONLY_WHILE_ON(47615)]);
   assert.equal(checkPage({ dir }, () => {}, maskSecrets), PAGE_NOT_RUNNING);
   // stop-page finds no page to stop: it prints no line and does not wait.
   assert.equal(execFileSync(process.execPath, [script, "stop-page", "--dir", dir], { encoding: "utf8", env: m.env }), "");
@@ -2657,7 +2677,7 @@ test("the stop-page step of this release ends a page whose command line is the o
 // ---------------------------------------------------------------------------------------------------------------------
 
 const sessionsLine = (which) =>
-  `Sessions: ${which}, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable's Settings > Code agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").`;
+  `Sessions: ${which}, all under the name "mac-mini-1" in Doable: the dispatcher starts one session for each request. Doable's Settings > Context agent can set the number for the organization, and it then wins over --sessions. With no number there, to change it, run stop, then start --machine mac-mini-1 --sessions <1 to 4> (README, "Sessions").`;
 
 test("with no --sessions the dispatcher runs up to 2 sessions at the same time, all under the machine's name; setup and start take 1 to 4, and status shows the last activity of each slot", () => {
   const m = machine();

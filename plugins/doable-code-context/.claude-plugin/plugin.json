@@ -1,7 +1,7 @@
 {
   "name": "doable-code-context",
-  "version": "0.9.0",
-  "description": "Connect private code to Doable through MCP: resolve grounded context requests and serve Doable code agent requests from a machine.",
+  "version": "0.10.0",
+  "description": "Connect private code to Doable through MCP: resolve grounded context requests and serve Doable context agent requests from a machine.",
   "author": {
     "name": "Doable AI",
     "email": "support@getdoable.ai"
@@ -15,7 +15,8 @@
     "test-spec",
     "trd",
     "code-context",
-    "code-agent"
+    "code-agent",
+    "context-agent"
   ],
   "mcpServers": "./.mcp.json"
 }

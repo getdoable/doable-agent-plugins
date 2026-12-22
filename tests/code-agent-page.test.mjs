@@ -42,7 +42,7 @@ const URL_PASSWORD = "pw-db-4411";
 const BASIC_CREDENTIAL = "dXNlcjpwYXNz";
 const SECRETS = [KEY, BEARER_TOKEN, LOGIN_PASSWORD, NAMED_PASSWORD, DB_SECRET, SIGNING_KEY, LOG_PASSWORD, LOG_TOKEN, URL_PASSWORD, BASIC_CREDENTIAL];
 
-// What the page and its command say about who can open the page and what it hides (README, "The code agent's page").
+// What the page and its command say about who can open the page and what it hides (README, "The context agent's page").
 const PAGE_ACCESS = "Other computers cannot open it, but any account or program on this computer can, not only you.";
 const PAGE_MASK =
   "It shows **** in place of each password of a login in a result, each Doable API key, and secrets in known forms " +
@@ -52,6 +52,10 @@ const PAGE_MASK =
 
 const PLUGIN = "mcp__plugin_doable-code-context_doable__";
 const USER_SCOPED = "mcp__doable__";
+// The names of the Doable MCP tools of a machine, and their names before plugin 0.10.0, which the logs of a session of
+// an older release keep.
+const TOOL_NAMES = { wait: "wait_for_context_agent_request", update: "update_context_agent_request", mail: "read_context_agent_mail" };
+const OLD_TOOL_NAMES = { wait: "wait_for_code_agent_request", update: "update_code_agent_request", mail: "read_code_agent_mail" };
 const MODEL = "claude-opus-5-5";
 const CHAT_URL = "https://app.getdoable.ai/org/acme/suites/ts-kfpwqzra/chat/0199c1a2-7b1e-7c55-9c0f-3c1d5a6f2b90";
 // The routes of the page's data, and a path of each that the server answers.
@@ -111,10 +115,12 @@ function directTask(id, user, fields = {}) {
 // The lines of a serving session's output, as `claude -p --output-format stream-json --verbose` (Claude Code 2.1.326)
 // wrote them in recorded sessions: an init line with no time, assistant lines with a tool call or a text and the call's
 // input again in wire_tool_inputs, user lines with the call's result and that result again in tool_use_result, and
-// lines with no time (thinking tokens, rate limits). `prefix` is the Doable MCP server's prefix of the tool names.
+// lines with no time (thinking tokens, rate limits). `prefix` is the Doable MCP server's prefix of the tool names, and
+// `names` the names of its tools.
 class Log {
-  constructor(prefix = PLUGIN, start = "2026-11-25T09:00:01.000Z") {
+  constructor(prefix = PLUGIN, start = "2026-11-25T09:00:01.000Z", names = TOOL_NAMES) {
     this.prefix = prefix;
+    this.names = names;
     this.lines = [];
     this.clock = Date.parse(start);
     this.calls = 0;
@@ -143,7 +149,7 @@ class Log {
       subtype: "init",
       cwd: "/srv/repos/acme-timeoff",
       session_id: session,
-      tools: ["Bash", "Read", `${this.prefix}wait_for_code_agent_request`, `${this.prefix}update_code_agent_request`],
+      tools: ["Bash", "Read", `${this.prefix}${this.names.wait}`, `${this.prefix}${this.names.update}`],
       mcp_servers: [
         { name: server, status, source: "dynamic" },
         { name: "claude-in-chrome", status: "connected", source: "dynamic" },
@@ -196,20 +202,24 @@ class Log {
   }
 
   wait(found = null) {
-    return this.call(`${this.prefix}wait_for_code_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: found, capabilities_missing: false }));
+    return this.call(`${this.prefix}${this.names.wait}`, { wait_seconds: 290 }, JSON.stringify({ request: found, capabilities_missing: false }));
   }
 
   // A wait for a request whose result has not come yet: the session waits now.
   waiting() {
-    return this.call(`${this.prefix}wait_for_code_agent_request`, { wait_seconds: 290 }, undefined);
+    return this.call(`${this.prefix}${this.names.wait}`, { wait_seconds: 290 }, undefined);
   }
 
   update(input, answer) {
-    return this.call(`${this.prefix}update_code_agent_request`, input, JSON.stringify(answer));
+    return this.call(`${this.prefix}${this.names.update}`, input, JSON.stringify(answer));
   }
 
   refuse(input, reason) {
-    return this.call(`${this.prefix}update_code_agent_request`, input, reason, { isError: true });
+    return this.call(`${this.prefix}${this.names.update}`, input, reason, { isError: true });
+  }
+
+  mail(input, answer, options) {
+    return this.call(`${this.prefix}${this.names.mail}`, input, answer, options);
   }
 
   bash(description, command) {
@@ -312,7 +322,7 @@ function sixRequests() {
   // Chat request, done, with a refused result first.
   const login = task("CA-AAAAA1", { request: "Make a manager login with one pending request for the approval tests." });
   log.wait(login);
-  log.say("Serving Doable code agent requests under the rules you gave.");
+  log.say("Serving Doable context agent requests under the rules you gave.");
   log.update({ request_id: "CA-AAAAA1", progress: "Reading the seed script" }, login);
   log.bash("Make the login in Staging", command);
   log.say(`Made qa-new@acme.example with the password ${LOGIN_PASSWORD}; the old key ${KEY} is not used.`);
@@ -357,7 +367,7 @@ function sixRequests() {
   // Working now, with a read of the test inbox that Doable refused.
   log.wait(task("CA-FFFFF6"));
   log.update({ request_id: "CA-FFFFF6", progress: "Reading the holidays" }, task("CA-FFFFF6"));
-  log.call(`${PLUGIN}read_code_agent_mail`, { request_id: "CA-FFFFF6", to: "acme-tests+f@mail.getdoable.ai", wait_seconds: 60 }, "doable_error: no_test_inbox: The organization has no test inbox.", {
+  log.call(`${PLUGIN}read_context_agent_mail`, { request_id: "CA-FFFFF6", to: "acme-tests+f@mail.getdoable.ai", wait_seconds: 60 }, "doable_error: no_test_inbox: The organization has no test inbox.", {
     isError: true,
   });
   log.read("/srv/repos/acme-timeoff/config/holidays.json");
@@ -443,7 +453,7 @@ test("the page shows each request, newest first, with its asker, progress, quest
   assert.deepEqual(
     made.steps.map((step) => [step.kind, step.tool ?? null, step.target ?? step.text]),
     [
-      ["text", null, "Serving Doable code agent requests under the rules you gave."],
+      ["text", null, "Serving Doable context agent requests under the rules you gave."],
       ["tool", "Bash", "Make the login in Staging"],
       ["text", null, "Made qa-new@acme.example with the password ****; the old key sk-doable-**** is not used."],
       ["text", null, "CA-AAAAA1: done, made one login."],
@@ -461,7 +471,7 @@ test("the page shows each request, newest first, with its asker, progress, quest
 test("a state answer (Doable MCP gives it to 0.7.1 and later) has no request, accounts or tests, and the request keeps its text, its names and the answer from the wait and the later answers", (t) => {
   const m = machine(t);
   turnOn(t, m);
-  // The answer of update_code_agent_request after progress, a question or a result: the request's state and names.
+  // The answer of update_context_agent_request after progress, a question or a result: the request's state and names.
   const state = (fields) => {
     const { request, accounts, tests, ...kept } = task("CA-SSSSS1", fields);
     return kept;
@@ -694,7 +704,7 @@ test("the page finds the Doable tools under the plugin's server name and under a
       .init("s-1", { server: prefix === PLUGIN ? "plugin:doable-code-context:doable" : "doable", status: "failed" })
       .wait(task("CA-PPPPP1"))
       .update({ request_id: "CA-PPPPP1", progress: "Reading" }, task("CA-PPPPP1"))
-      .call(`${prefix}read_code_agent_mail`, { request_id: "CA-PPPPP1", to: "acme-tests+ca1@mail.getdoable.ai", wait_seconds: 60 }, "doable_error: no_test_inbox: The organization has no test inbox.", { isError: true })
+      .call(`${prefix}read_context_agent_mail`, { request_id: "CA-PPPPP1", to: "acme-tests+ca1@mail.getdoable.ai", wait_seconds: 60 }, "doable_error: no_test_inbox: The organization has no test inbox.", { isError: true })
       .update({ request_id: "CA-PPPPP1", result: { outcome: "failed", summary: "No mail came." } }, task("CA-PPPPP1", { status: "failed" }));
   const seen = [];
   for (const prefix of [PLUGIN, USER_SCOPED]) {
@@ -714,14 +724,45 @@ test("the page finds the Doable tools under the plugin's server name and under a
       ["refused", "read of the test inbox"],
       ["result", null],
     ],
-    [[`${PLUGIN}read_code_agent_mail`, "acme-tests+ca1@mail.getdoable.ai", true]],
+    [[`${PLUGIN}read_context_agent_mail`, "acme-tests+ca1@mail.getdoable.ai", true]],
   ]);
   assert.deepEqual(seen[1], [
     "CA-PPPPP1",
     "failed",
     seen[0][2],
-    [[`${USER_SCOPED}read_code_agent_mail`, "acme-tests+ca1@mail.getdoable.ai", true]],
+    [[`${USER_SCOPED}read_context_agent_mail`, "acme-tests+ca1@mail.getdoable.ai", true]],
   ]);
+});
+
+test("the page reads the Doable tools also by their names before 0.10.0, which the logs of an older release's sessions keep", (t) => {
+  const steps = (names) =>
+    new Log(PLUGIN, "2026-11-25T09:00:01.000Z", names)
+      .init("s-1")
+      .wait(task("CA-PPPPP1"))
+      .update({ request_id: "CA-PPPPP1", progress: "Reading" }, task("CA-PPPPP1"))
+      .mail({ request_id: "CA-PPPPP1", to: "acme-tests+ca1@mail.getdoable.ai", wait_seconds: 60 }, "doable_error: no_test_inbox: The organization has no test inbox.", { isError: true })
+      .update({ request_id: "CA-PPPPP1", result: { outcome: "failed", summary: "No mail came." } }, task("CA-PPPPP1", { status: "failed" }));
+  const seen = [];
+  for (const names of [TOOL_NAMES, OLD_TOOL_NAMES]) {
+    const m = machine(t);
+    writeFileSync(join(m.dir, "session.jsonl"), steps(names).text());
+    const { requests } = routes(m);
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    seen.push([request.id, request.status, request.events.map((event) => [event.kind, event.what]), request.steps.map((step) => [step.target, step.failed])]);
+  }
+  assert.deepEqual(seen[0], [
+    "CA-PPPPP1",
+    "failed",
+    [
+      ["taken", null],
+      ["progress", null],
+      ["refused", "read of the test inbox"],
+      ["result", null],
+    ],
+    [["acme-tests+ca1@mail.getdoable.ai", true]],
+  ]);
+  assert.deepEqual(seen[1], seen[0]);
 });
 
 test("a growing session.jsonl is read from where the last read ended, a half-written line waits, and a log that shrank is read again from its start", (t) => {
@@ -839,7 +880,7 @@ test("the header's state says what the session does now: working on a request, w
   );
   // Each wait for a request fails: the session cannot reach Doable, also when no wait ever worked. One wait that works
   // makes it serve again.
-  const failing = (log) => log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, "doable_server_error: 503 Service Unavailable", { isError: true });
+  const failing = (log) => log.call(`${PLUGIN}wait_for_context_agent_request`, { wait_seconds: 290 }, "doable_server_error: 503 Service Unavailable", { isError: true });
   assert.deepEqual(stateOf(failing(failing(done().wait(null))).text()), { state: "cannot reach Doable", requestId: null });
   assert.deepEqual(stateOf(failing(new Log().init("s-1")).bash("Wait before the next call", "sleep 20").text()), { state: "cannot reach Doable", requestId: null });
   assert.deepEqual(stateOf(failing(failing(done())).wait(null).text()), { state: "serving", requestId: null });
@@ -854,7 +895,7 @@ test("the page shows the version that Doable asked for while update-asked holds 
   turnOn(t, m);
   const log = new Log().init("s-1").wait(task("CA-AAAAA1", { request: ASK }));
   log.update({ request_id: "CA-AAAAA1", result: { outcome: "done", summary: "It is Doable's message to a machine." } }, task("CA-AAAAA1", { request: ASK, status: "done" }));
-  log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: null, capabilities_missing: false, update: ASK }));
+  log.call(`${PLUGIN}wait_for_context_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: null, capabilities_missing: false, update: ASK }));
   log.end("success", "Doable needs the plugin 0.6.4.", false);
   log.at("2026-11-25T09:40:01.000Z").init("s-2").wait(null);
   writeFileSync(join(m.dir, "session.jsonl"), log.text());
@@ -885,13 +926,13 @@ const restartAsk = (effort) =>
   `Doable asks for a new session at the effort ${effort}. End the session now, and call no other tool. An Always on service starts the session again at that effort; in a session that a person started, the person starts the session again.`;
 // What the header's effort fact says when a person holds the pointer on it.
 const EFFORT_NOTE =
-  "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Code agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
+  "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Context agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
 
 test("the page shows the effort at which the service started the newest session, read-only, and a session that ended at Doable's ask for a new session says so", async (t) => {
   const m = machine(t);
   turnOn(t, m);
   const log = new Log().init("s-1").wait(null);
-  log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: null, capabilities_missing: false, restart: restartAsk("high") }));
+  log.call(`${PLUGIN}wait_for_context_agent_request`, { wait_seconds: 290 }, JSON.stringify({ request: null, capabilities_missing: false, restart: restartAsk("high") }));
   log.end("success", "Doable asks for a new session at the effort high.", false);
   log.at("2026-11-25T09:40:01.000Z").init("s-2").wait(null);
   writeFileSync(join(m.dir, "session.jsonl"), log.text());
@@ -914,7 +955,7 @@ test("the page shows the effort at which the service started the newest session,
   // The header shows it with where it is set, and the Sessions tab the session that ended at the ask.
   const shown = await scriptPage(t, m, "#sessions");
   const fact = find(shown.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort"));
-  assert.deepEqual([fact.textContent, fact.title], ["Effort: high, set in Doable's Settings > Code agent", EFFORT_NOTE]);
+  assert.deepEqual([fact.textContent, fact.title], ["Effort: high, set in Doable's Settings > Context agent", EFFORT_NOTE]);
   // It wraps: on a phone it is wider than the window.
   assert.equal(fact.className, "long");
   assert.ok(!descendants(shown.parts.status).some((node) => node.tagName === "BUTTON" || node.tagName === "INPUT"));
@@ -924,7 +965,7 @@ test("the page shows the effort at which the service started the newest session,
   // The machine's own setting, and a Claude Code with no --effort, in words.
   serviceLog(sessionAt("09:45:00", "claude_code"));
   const own = await scriptPage(t, m);
-  assert.equal(find(own.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort")).textContent, "Effort: the machine's own Claude Code setting, set in Doable's Settings > Code agent");
+  assert.equal(find(own.parts.status, (node) => node.tagName === "LI" && node.textContent.startsWith("Effort")).textContent, "Effort: the machine's own Claude Code setting, set in Doable's Settings > Context agent");
   serviceLog(sessionAt("09:45:00", "unsupported"));
   assert.deepEqual(summaryOf(m).service.effort, { value: "unsupported", at: "2026-11-25T09:45:00.000Z" });
   // A start with no effort line after it (a start script of 0.6.4), and no service.log: no effort, and no fact.
@@ -1229,7 +1270,7 @@ test("the page command fails as the other commands do for a machine that is not 
   const m = machine(t);
   const unknown = runFailing(["page", "--machine", "nobody"], m.env);
   assert.equal(unknown.status, 1);
-  assert.equal(unknown.stderr.toString(), 'No code agent "nobody" is set up on this machine.\n');
+  assert.equal(unknown.stderr.toString(), 'No context agent "nobody" is set up on this machine.\n');
   const badName = runFailing(["page", "--machine", "bad name"], m.env);
   assert.match(badName.stderr.toString(), /^--machine must be 1 to 64 characters/);
   // '.' and '..' name the folder of all machines and the one above it: the page reads neither.
@@ -1268,9 +1309,9 @@ test("the page command prints its address and how to stop it, serves the page, a
   // computer can, and the mask finds secrets only in known forms.
   assert.equal(
     printed,
-    `The page of the code agent "${m.name}": http://127.0.0.1:${port}/\n` +
+    `The page of the context agent "${m.name}": http://127.0.0.1:${port}/\n` +
       `${PAGE_ACCESS}\n${PAGE_MASK}\n` +
-      "Stop the page with Ctrl-C. The code agent goes on.\n",
+      "Stop the page with Ctrl-C. The context agent goes on.\n",
   );
   const answer = await get(port, "/data.json");
   assert.equal(answer.status, 200);
@@ -1309,9 +1350,9 @@ test("the page that the start script runs (--pid-file) writes its own process id
   });
   assert.equal(
     printed,
-    `The page of the code agent "${m.name}": http://127.0.0.1:${port}/\n` +
+    `The page of the context agent "${m.name}": http://127.0.0.1:${port}/\n` +
       `${PAGE_ACCESS}\n${PAGE_MASK}\n` +
-      "The code agent's service runs this page: it stops when the code agent stops.\n",
+      "The context agent's service runs this page: it stops when the context agent stops.\n",
   );
   const pid = Number(readFileSync(pidFile, "utf8").trim());
   assert.notEqual(statSync(pidFile).ino, before);
@@ -1441,7 +1482,7 @@ test("a new login's password in a known form never shows, also before the result
 test("the README, the page and the page command say that any account of this computer can open the page and which secrets it hides, and claim no more", () => {
   const readme = readFileSync(join(root, "README.md"), "utf8").replace(/\s+/g, " ");
   const html = pageHtml("nonce");
-  assert.ok(html.includes(`This page reads only the code agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}`));
+  assert.ok(html.includes(`This page reads only the context agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}`));
   assert.ok(readme.includes(PAGE_ACCESS));
   assert.ok(readme.includes(PAGE_MASK.replace("It shows **** in place", "It shows `****` in place")), "the README's words of the mask");
   for (const text of [readme, html]) {
@@ -1459,14 +1500,14 @@ test("a request that Doable refuses as taken by another machine, cancelled, ende
   const m = machine(t);
   turnOn(t, m);
   // The MCP library can put words before Doable's text.
-  const before = "Error executing tool update_code_agent_request: doable_error: ";
+  const before = "Error executing tool update_context_agent_request: doable_error: ";
   const asking = task("CA-CCCCC1");
   const log = new Log().init("s-1").wait(asking);
   log.update({ request_id: "CA-CCCCC1", question: "Which role?", wait_seconds: 50 }, { ...asking, status: "needs_answer", question: "Which role?" });
   log.wait(task("CA-AAAAA1")).refuse({ request_id: "CA-AAAAA1", progress: "Reading" }, `${before}CA-AAAAA1 is claimed by another machine.`);
   log.wait(task("CA-BBBBB2"));
   log.call(
-    `${PLUGIN}read_code_agent_mail`,
+    `${PLUGIN}read_context_agent_mail`,
     { request_id: "CA-BBBBB2", to: "acme-tests+b@mail.getdoable.ai", wait_seconds: 60 },
     "doable_error: CA-BBBBB2 was cancelled: stop the work.",
     { isError: true },
@@ -1556,7 +1597,7 @@ test("the steps after a request ended and before the next request are the sessio
   // Two hours later Doable answers the waits with server errors, and the session waits 20 seconds after each (the Skill).
   log.at("2026-11-25T11:00:00.000Z");
   for (let i = 0; i < 3; i += 1) {
-    log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, "doable_server_error: 503 Service Unavailable", { isError: true });
+    log.call(`${PLUGIN}wait_for_context_agent_request`, { wait_seconds: 290 }, "doable_server_error: 503 Service Unavailable", { isError: true });
     log.bash("Wait before the next call", "sleep 20");
   }
   log.say("Doable has answered with server errors for more than 10 minutes.");
@@ -2348,14 +2389,14 @@ test("when the page cannot read its data, a note that stays in view says why, an
   // The words are true for the page that the service runs and for a page that a person ran by hand.
   assert.equal(
     problem.textContent,
-    "The page cannot reach its server: the code agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.",
+    "The page cannot reach its server: the context agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.",
   );
   assert.ok(content.classList.contains("stale"));
 
   // The server answers with its reason, for example after `remove`: the page shows only that reason.
-  page.fail = { status: 500, body: `No code agent "${m.name}" is set up on this machine.\n` };
+  page.fail = { status: 500, body: `No context agent "${m.name}" is set up on this machine.\n` };
   await page.load();
-  assert.equal(problem.textContent, `No code agent "${m.name}" is set up on this machine.`);
+  assert.equal(problem.textContent, `No context agent "${m.name}" is set up on this machine.`);
 
   page.fail = null;
   await page.load();
@@ -2441,7 +2482,7 @@ test("the page says whether self-update is on, and what happens when it is off, 
 
 test("the header says whether the service's page is on and its address, and whether the service runs this page or a person ran it by hand, and reads config.json again when it changes", async (t) => {
   const m = machine(t);
-  const readme = " (README, “The code agent's page”).";
+  const readme = " (README, “The context agent's page”).";
   const byHand = [
     "This page runs by hand",
     "A person started this page with the page command: it runs until Ctrl-C. While it uses the port of the service's page, the service's page cannot start.",
@@ -2457,14 +2498,14 @@ test("the header says whether the service's page is on and its address, and whet
   assert.deepEqual(await pageFactsOf({ byService: true }), [
     [
       "Service's page on (this page)",
-      `The Always on service runs this page at http://127.0.0.1:47615/ while the code agent runs, and stops it when the code agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, run stop, then start --machine ${m.name} --page off or --page-port <number>${readme}`,
+      `The Always on service runs this page at http://127.0.0.1:47615/ while the context agent runs, and stops it when the context agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, run stop, then start --machine ${m.name} --page off or --page-port <number>${readme}`,
     ],
   ]);
   // Contrast: the same choice, on a page that a person ran by hand.
   assert.deepEqual(await pageFactsOf({ byService: false }), [
     [
       "Service's page on, at http://127.0.0.1:47615/",
-      `The Always on service runs its page at http://127.0.0.1:47615/ while the code agent runs. To turn it off or to move it, run stop, then start --machine ${m.name} --page off or --page-port <number>${readme}`,
+      `The Always on service runs its page at http://127.0.0.1:47615/ while the context agent runs. To turn it off or to move it, run stop, then start --machine ${m.name} --page off or --page-port <number>${readme}`,
     ],
     byHand,
   ]);
@@ -2595,7 +2636,7 @@ test("a session whose waits for a request fail shows that it cannot reach Doable
   turnOn(t, m);
   const log = new Log().init("s-1").wait(null);
   for (let i = 1; i <= 4; i += 1) {
-    log.call(`${PLUGIN}wait_for_code_agent_request`, { wait_seconds: 290 }, `doable_server_error: 503 Service Unavailable (try ${i})`, { isError: true });
+    log.call(`${PLUGIN}wait_for_context_agent_request`, { wait_seconds: 290 }, `doable_server_error: 503 Service Unavailable (try ${i})`, { isError: true });
     log.bash("Wait before the next call", "sleep 20");
   }
   writeFileSync(join(m.dir, "session.jsonl"), log.text());
@@ -2866,7 +2907,7 @@ test("the page shows the services that the session recorded, as the helper check
   await new ServiceHelper({ dir: m.dir, machine: m.name, env: { ...reporting, DOABLE_API_KEY: KEY }, mask: (text) => maskSecrets(text) }).round();
   await page.load();
   const callout = find(page.parts.content, (node) => node.className === "callout" && node.textContent.startsWith("The report to Doable failed"));
-  assert.match(callout.textContent, new RegExp(`: http://127\\.0\\.0\\.1:${port}/code-agent/services could not be reached \\(ECONNREFUSED\\)\\. The helper sends it again every 30 seconds\\.$`));
+  assert.match(callout.textContent, new RegExp(`: http://127\\.0\\.0\\.1:${port}/context-agent/services could not be reached \\(ECONNREFUSED\\)\\. The helper sends it again every 30 seconds\\.$`));
 });
 
 test("a services.json that a person broke shows why in the Services part, and the rest of the page stays", async (t) => {

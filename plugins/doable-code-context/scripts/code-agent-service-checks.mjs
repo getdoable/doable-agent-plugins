@@ -2,7 +2,7 @@
 // work, for example a code host, a wiki, an issue tracker, an internal site, a VPN or a connector. The session records
 // each one with the `service` command of code-agent-service.mjs. The helper process (the process of the `page` command
 // that the start script runs, also with the page off) checks them and reports their states to Doable, which shows them
-// in Settings > Code agent. When a chat's request finds a key service down (one that Doable's feature admins watch),
+// in Settings > Context agent. When a chat's request finds a key service down (one that Doable's feature admins watch),
 // Doable tells the Doable team that the chat is blocked.
 //
 // The files in the machine's folder:
@@ -42,7 +42,7 @@
 // that Doable refuses with 422 makes it false. A blocked tell helps the chat only soon after it: the helper drops one
 // that Doable has not taken 1 hour after its time.
 //
-// The report: every 60 seconds, and at once after a change, the helper posts to Doable MCP's /code-agent/services (on
+// The report: every 60 seconds, and at once after a change, the helper posts to Doable MCP's /context-agent/services (on
 // the origin of the address in the plugin's .mcp.json) with the organization API key of the machine's env file. It
 // holds each service's id, label, description, kind, state, since, last check and note, and the tells: never a
 // command, the look words or a check's output. Doable's answer names the tells that it took (`told`), the script checks
@@ -692,7 +692,7 @@ export function seatStates(dir, now) {
 // The helper
 // ---------------------------------------------------------------------------------------------------------------------
 
-// Where the helper sends its report: Doable MCP's /code-agent/services, on the origin of the address in the .mcp.json
+// Where the helper sends its report: Doable MCP's /context-agent/services, on the origin of the address in the .mcp.json
 // of `pluginRoot`, with the version that the serving session sends in its X-Doable-Plugin-Version header.
 export function reportTarget(pluginRoot) {
   const file = join(pluginRoot, ".mcp.json");
@@ -700,7 +700,7 @@ export function reportTarget(pluginRoot) {
   if (typeof server?.url !== "string" || typeof server.headers?.["X-Doable-Plugin-Version"] !== "string") {
     fail(`${file} names no Doable MCP server with an address and a plugin version.`);
   }
-  return { url: new URL("/code-agent/services", server.url).href, version: server.headers["X-Doable-Plugin-Version"] };
+  return { url: new URL("/context-agent/services", server.url).href, version: server.headers["X-Doable-Plugin-Version"] };
 }
 
 // A report that Doable did not take: a network error, an answer that is not 2xx (its `status`), or an answer that is
@@ -804,7 +804,7 @@ export class ServiceHelper {
       // The helper's loop outlives one round that fails (for example on a services.json that a person changed by hand):
       // service.log says why and page.log has the masked traceback, both at most once in 10 minutes (a failure that
       // stays must not fill page.log every 30 seconds), and the next round tries again. Until a round works, Doable
-      // gets no report, and Settings > Code agent says that the machine sends none (in an organization with key
+      // gets no report, and Settings > Context agent says that the machine sends none (in an organization with key
       // services).
       if (this.problemLine(`a round of the service checks failed: ${error.message}`)) console.error(this.mask(String(error?.stack ?? error)));
     }

@@ -6,11 +6,11 @@
 // no request: when it wakes, the dispatcher holds each request at once, which takes it back at Doable.
 //
 // It calls three plain routes of Doable MCP, on the origin of the address in the plugin's .mcp.json (the development
-// folder's for a setup with DOABLE_CODE_AGENT_PLUGIN_DIR): POST /code-agent/wait (one wait for a request, up to 50
-// seconds), POST /code-agent/requests/<id>/hold (the session's process still runs: a fresh lease, no other change) and
-// POST /code-agent/requests/<id>/failed (it ends a request whose sessions ended with no result). A hold answers the
+// folder's for a setup with DOABLE_CODE_AGENT_PLUGIN_DIR): POST /context-agent/wait (one wait for a request, up to 50
+// seconds), POST /context-agent/requests/<id>/hold (the session's process still runs: a fresh lease, no other change) and
+// POST /context-agent/requests/<id>/failed (it ends a request whose sessions ended with no result). A hold answers the
 // request's state: its id, its status, the machine that holds it and whether a person cancelled it. The request's text
-// never reaches the dispatcher: each session reads it with update_code_agent_request.
+// never reaches the dispatcher: each session reads it with update_context_agent_request.
 //
 // The seats (code-agent-seats.mjs, README "Seats"): each session runs on one Claude login of the plan, the first in the
 // order `default`, then the added seats of config.json, that has room. A session that ends at its seat's plan limit
@@ -101,7 +101,7 @@ const SUMMARY_LIMIT_MS = 600 * 1000;
 // After a failed call to Doable, the next try comes after 5, 10, 20, 40, then 60 seconds each.
 const RETRY_MS = [5, 10, 20, 40, 60].map((seconds) => seconds * 1000);
 // A state that a person must change (a refused key, an update that did not happen, a session whose init line shows that
-// it cannot get the plugin's update_code_agent_request: readInit), and an ask that this release cannot follow: the next
+// it cannot get the plugin's update_context_agent_request: readInit), and an ask that this release cannot follow: the next
 // try comes after 30 minutes.
 const PERSON_WAIT_MS = 1800 * 1000;
 // A tick that comes more than 30 seconds late means that the computer slept: no new wait opens for 45 seconds, so that a
@@ -135,7 +135,7 @@ const END_TEXT_CHARS = 200;
 // A request id as Doable gives it: it names a folder of the machine.
 const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
 // The tool that a session needs from the plugin's Doable MCP server: it reads the request and reports on it.
-const PLUGIN_UPDATE_TOOL = `${PLUGIN_TOOLS}update_code_agent_request`;
+const PLUGIN_UPDATE_TOOL = `${PLUGIN_TOOLS}update_context_agent_request`;
 const FORMAT = 1;
 const DISPATCHER_FILE = "dispatcher.json";
 const CAPABILITIES_FILE = "capabilities.txt";
@@ -154,11 +154,11 @@ const WHY_WORDS = {
 
 // The second part of each session prompt: the owner's standing message (prompt.md) follows it.
 const STANDING_MESSAGE =
-  "The message below is the standing message of this machine's owner for its code agent sessions. Its rules are your rules. Where it tells a session to wait for requests, to serve until it is stopped, or to send a capability summary, the dispatcher does that part.";
+  "The message below is the standing message of this machine's owner for its context agent sessions. Its rules are your rules. Where it tells a session to wait for requests, to serve until it is stopped, or to send a capability summary, the dispatcher does that part.";
 
 // The summary of the `failed` call for a request whose sessions all ended with no result.
 function failedSummary(machine, starts) {
-  return `The code agent on ${machine} started a session for this request ${starts} times. Each session ended with no result, so the code agent's service on ${machine} ended the request. Some of the work can be done, also in the app's data. The sessions' output is on ${machine}, in the code agent's folder.`;
+  return `The context agent on ${machine} started a session for this request ${starts} times. Each session ended with no result, so the context agent's service on ${machine} ended the request. Some of the work can be done, also in the app's data. The sessions' output is on ${machine}, in the context agent's folder.`;
 }
 
 function fail(message) {
@@ -264,9 +264,9 @@ export function doableClient({ dir, env }) {
   if (!key) fail("DOABLE_API_KEY is not set in the dispatcher's environment: the start script reads it from the machine's env file.");
   async function post(path, body, limitMs, effort, sessions = null, planLimitUntil = null) {
     const headers = { Authorization: `Bearer ${key}`, "X-Doable-Machine": config.machine, "X-Doable-Plugin-Version": target.version };
-    if (effort) headers["X-Doable-Code-Agent-Effort"] = effort;
-    if (sessions !== null) headers["X-Doable-Code-Agent-Sessions"] = String(sessions);
-    if (planLimitUntil !== null) headers["X-Doable-Code-Agent-Plan-Limit-Until"] = planLimitUntil;
+    if (effort) headers["X-Doable-Context-Agent-Effort"] = effort;
+    if (sessions !== null) headers["X-Doable-Context-Agent-Sessions"] = String(sessions);
+    if (planLimitUntil !== null) headers["X-Doable-Context-Agent-Plan-Limit-Until"] = planLimitUntil;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     let response;
     let text;
@@ -290,9 +290,9 @@ export function doableClient({ dir, env }) {
   }
   return {
     wait: ({ waitSeconds, capabilities, effort, sessions, planLimitUntil = null }) =>
-      post("/code-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort, sessions, planLimitUntil),
-    hold: (requestId, { effort, planLimitUntil = null }) => post(`/code-agent/requests/${requestId}/hold`, undefined, CALL_LIMIT_MS, effort, null, planLimitUntil),
-    failed: (requestId, summary, { effort }) => post(`/code-agent/requests/${requestId}/failed`, { summary }, CALL_LIMIT_MS, effort),
+      post("/context-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort, sessions, planLimitUntil),
+    hold: (requestId, { effort, planLimitUntil = null }) => post(`/context-agent/requests/${requestId}/hold`, undefined, CALL_LIMIT_MS, effort, null, planLimitUntil),
+    failed: (requestId, summary, { effort }) => post(`/context-agent/requests/${requestId}/failed`, { summary }, CALL_LIMIT_MS, effort),
   };
 }
 
@@ -552,7 +552,7 @@ class Dispatcher {
     const file = join(this.dir, DISPATCHER_FILE);
     if (!existsSync(file)) return null;
     const saved = JSON.parse(readFileSync(file, "utf8"));
-    if (saved?.format !== FORMAT) fail(`${file} is not of format ${FORMAT}: remove it while the code agent is stopped.`);
+    if (saved?.format !== FORMAT) fail(`${file} is not of format ${FORMAT}: remove it while the context agent is stopped.`);
     return saved;
   }
 
@@ -715,7 +715,7 @@ class Dispatcher {
   }
 
   // Reads the session's init line, once it is there, for the state of the plugin's Doable MCP server
-  // (pluginServerState). A session without the plugin's own update_code_agent_request cannot serve a request. Only a
+  // (pluginServerState). A session without the plugin's own update_context_agent_request cannot serve a request. Only a
   // state that a person must change makes the dispatcher take no new request: the init line does not list the server
   // (another Doable MCP server of the person's settings took its place), or lists it with no such tool. A server that
   // still connects ("pending", as after a wake from a sleep) changes nothing: the session loads the tool a few seconds
@@ -741,7 +741,7 @@ class Dispatcher {
             : `its init line lists that server as ${JSON.stringify(String(status).slice(0, 40))}. Check the key in the machine's env file and the plugin's release`;
         this.personWait(
           `the session in slot ${session.session} has no ${PLUGIN_UPDATE_TOOL}`,
-          `the session in slot ${session.session} has no update_code_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
+          `the session in slot ${session.session} has no update_context_agent_request of the plugin's Doable MCP server, so it cannot serve a request: the dispatcher takes no new request. ${why}, then run stop and start. The next try is in 30 minutes.`,
         );
       }
       return;
@@ -1116,7 +1116,7 @@ class Dispatcher {
     const why = selfUpdateOf(this.config) === "development folder" ? "The session loads the plugin from a development folder" : "Self-update is off";
     this.personWait(
       `a person must update the plugin to ${asked}`,
-      `${why}: a person must update the plugin to ${asked}, then run stop and start (README, "Self-update"). Until then, the code agent takes no new request; the next wait for requests is in 30 minutes.`,
+      `${why}: a person must update the plugin to ${asked}, then run stop and start (README, "Self-update"). Until then, the context agent takes no new request; the next wait for requests is in 30 minutes.`,
     );
   }
 
@@ -1146,7 +1146,7 @@ class Dispatcher {
     this.effortNow();
   }
 
-  // The organization's number of sessions at the same time (Doable's Settings > Code agent), which Doable gives when it
+  // The organization's number of sessions at the same time (Doable's Settings > Context agent), which Doable gives when it
   // is not the number that the wait sent: config.json gets it, and the slots are that many from now. No session ends:
   // with fewer slots than sessions that run, no new one starts until fewer run (freeSlot). With a number that this
   // release does not know, the dispatcher keeps its own number and goes on, and service.log says so once.
@@ -1160,7 +1160,7 @@ class Dispatcher {
       return;
     }
     writeConfig(this.dir, { ...machineConfig(this.dir), sessions });
-    this.line(`Doable asked for ${sessions} session${sessions === 1 ? "" : "s"} at the same time (Settings > Code agent) in place of ${this.slots}: the dispatcher runs up to ${sessions} from now, and no session ends.`);
+    this.line(`Doable asked for ${sessions} session${sessions === 1 ? "" : "s"} at the same time (Settings > Context agent) in place of ${this.slots}: the dispatcher runs up to ${sessions} from now, and no session ends.`);
     this.slots = sessions;
   }
 
@@ -1380,7 +1380,7 @@ class Dispatcher {
 
   requestPrompt(id, why, start) {
     const part1 = [
-      `The dispatcher of the code agent "${this.machine}" started this session for one Doable request.`,
+      `The dispatcher of the context agent "${this.machine}" started this session for one Doable request.`,
       `Request: ${id}`,
       `Why now: ${WHY_WORDS[why](start)}`,
       `Notes file: ${join(this.dir, REQUESTS_DIR, id, "notes.md")}`,
@@ -1391,7 +1391,7 @@ class Dispatcher {
 
   serviceWorkPrompt() {
     const part1 = [
-      `The dispatcher of the code agent "${this.machine}" started this session for service work that Doable asked for.`,
+      `The dispatcher of the context agent "${this.machine}" started this session for service work that Doable asked for.`,
       `Service work file: ${join(this.dir, SERVICE_WORK_FILE)}`,
       "Do this work with the `doable-code-agent` skill, then end the session.",
     ].join("\n");
@@ -1400,7 +1400,7 @@ class Dispatcher {
 
   summaryPrompt() {
     const part1 = [
-      `The dispatcher of the code agent "${this.machine}" started this session to write this machine's capability summary.`,
+      `The dispatcher of the context agent "${this.machine}" started this session to write this machine's capability summary.`,
       `Capability summary file: ${join(this.dir, CAPABILITIES_FILE)}`,
       "Write the summary with the `doable-code-agent` skill, then end the session.",
     ].join("\n");
