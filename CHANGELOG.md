@@ -12,7 +12,17 @@ All notable changes to Doable Agent Plugins are documented here.
 ## [0.10.0] - 2026-12-21
 
 The code agent is now the context agent: Doable's new name for the machine that serves Doable's requests. The
-release changes names only, and nothing about what a session does.
+release changes names, and adds one header that tells Doable MCP that a dispatcher started a session (so that such a
+session gets no asking tool and no wait); a session does the same work as before.
+
+### Added
+
+- The bundled `.mcp.json` also sends `X-Doable-Context-Agent-Session`, from `DOABLE_CODE_AGENT_SESSION`, which each
+  dispatcher since 0.8.0 sets to the slot number of each session that it starts; in a person's session it holds no
+  number.
+  Doable MCP gives a session whose header holds a number no asking tool and no wait, under either name. So the
+  sessions of an older dispatcher that load an installed 0.10.0 cannot call the new names, which that dispatcher's
+  `--disallowedTools` does not block.
 
 ### Changed
 
@@ -49,7 +59,17 @@ release changes names only, and nothing about what a session does.
 ### Known limits
 
 - 0.10.0 needs a Doable MCP with the new names: with an older one, a session has no `update_context_agent_request`,
-  and each call of the dispatcher fails. Never roll Doable MCP back below that build after 0.10.0 is out.
+  and each call of the dispatcher fails. A revert of 0.10.0's merge only stops new installs: while any machine runs
+  0.10.0, never roll Doable MCP back below that build, and fix it forward.
+- Doable does not ask a machine to update to 0.10.0: a machine gets it by an update by hand or by Claude Code's
+  auto-update of the marketplace (then `stop` and `start`). Until `stop` and `start`, an older dispatcher (0.8.0 to
+  0.9.0) runs on, and its sessions on the machine's own seat load 0.10.0: Doable MCP gives them no asking tool and no
+  wait, so nothing new can be called, but the running page shows none of their requests (README, "Update from
+  0.9.0"). Session loops of 0.7.0
+  get no wait from Doable MCP under an installed 0.10.0, and take no request until `stop` and `start`.
+- A Doable MCP server of a person's own Claude Code settings sends no plugin version, so it gets the new names: on a
+  machine of 0.9.0 or older, the dispatcher does not block its `ask_context_agent` and `wait_for_context_agent_request`.
+  Remove such a server, or update the machine to 0.10.0 and run `stop` and `start`.
 
 ## [0.9.0] - 2026-12-21
 

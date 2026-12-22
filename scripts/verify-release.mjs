@@ -925,6 +925,17 @@ assert(
   effortHeader === "${DOABLE_CODE_AGENT_EFFORT:-}",
   `the X-Doable-Context-Agent-Effort header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_EFFORT:-}", not ${JSON.stringify(effortHeader)}`,
 );
+// Doable MCP gives a session whose session header holds a number no asking tool and no wait, under either name. Each
+// dispatcher since 0.8.0 sets DOABLE_CODE_AGENT_SESSION to the slot of each session that it starts, so the sessions of
+// an older dispatcher that load an installed 0.10.0 cannot ask a machine or take the dispatcher's requests: that
+// dispatcher's --disallowedTools blocks only the old names. A person's session has no such variable, so the header is
+// empty and that session keeps both tools. A header with no default would send the variable's name, and one with a
+// fixed value would take both tools from every session.
+const sessionHeader = bundledMcp.mcpServers?.doable?.headers?.["X-Doable-Context-Agent-Session"];
+assert(
+  sessionHeader === "${DOABLE_CODE_AGENT_SESSION:-}",
+  `the X-Doable-Context-Agent-Session header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_SESSION:-}", not ${JSON.stringify(sessionHeader)}`,
+);
 assert(
   JSON.stringify(bundledMcp) ===
     JSON.stringify({
@@ -937,11 +948,12 @@ assert(
             "X-Doable-Machine": "${DOABLE_MACHINE_NAME:-unnamed-machine}",
             "X-Doable-Plugin-Version": releaseVersion,
             "X-Doable-Context-Agent-Effort": "${DOABLE_CODE_AGENT_EFFORT:-}",
+            "X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION:-}",
           },
         },
       },
     }),
-  "bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header and the effort header",
+  "bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header, the effort header and the session header",
 );
 
 // The helper is a deterministic local boundary. All remote work belongs to

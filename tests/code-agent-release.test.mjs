@@ -404,7 +404,7 @@ test('the release verifier refuses an effort header that is not the start script
     // Another header beside it fails too: the config holds only the official endpoint and its known headers.
     const extra = verifyWith(directory, mcp, (text) => text.replace(header, `${header},\n        "X-Other": "1"`));
     assert.notEqual(extra.status, 0, 'an extra header must fail');
-    assert.ok(extra.stderr.includes('bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header and the effort header'), extra.stderr);
+    assert.ok(extra.stderr.includes('bundled Doable MCP config must contain only the official endpoint, the key variable, the machine name header, the plugin version header, the effort header and the session header'), extra.stderr);
 
     for (const rule of [
       'has no request (`request` is `null`) and its `restart` says that Doable asks for a new session at the effort <effort>',
@@ -429,6 +429,30 @@ test('the release verifier refuses an effort header that is not the start script
       const noPart = verifyWith(directory, 'README.md', (text) => text.replace(pattern, ''));
       assert.notEqual(noPart.status, 0, `a README without this must fail: ${part}`);
       assert.ok(noPart.stderr.includes(`README is missing code agent setup: ${part}`), noPart.stderr);
+    }
+  });
+});
+
+test('the release verifier refuses a session header that is not the dispatcher\'s session variable with an empty default', () => {
+  withReleaseCopy((directory) => {
+    const mcp = 'plugins/doable-code-context/.mcp.json';
+    const header = '"X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION:-}"';
+    assert.ok(readFileSync(join(directory, mcp), 'utf8').includes(header));
+    // Doable MCP takes the asking tool and the wait from a session whose header holds a number. With no default, Claude
+    // Code would send the variable's name; with a fixed value, every session, a person's too, would lose both tools; with
+    // no header, the sessions of an older dispatcher that load this release would keep the new names, which that
+    // dispatcher does not block.
+    for (const [change, found] of [
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Session": "${DOABLE_CODE_AGENT_SESSION}"'), '"${DOABLE_CODE_AGENT_SESSION}"'],
+      [(text) => text.replace(header, '"X-Doable-Context-Agent-Session": "1"'), '"1"'],
+      [(text) => text.replace(`,\n        ${header}`, ''), 'undefined'],
+    ]) {
+      const wrongHeader = verifyWith(directory, mcp, change);
+      assert.notEqual(wrongHeader.status, 0, `a session header of ${found} must fail`);
+      assert.ok(
+        wrongHeader.stderr.includes(`the X-Doable-Context-Agent-Session header of the bundled Doable MCP config must be "\${DOABLE_CODE_AGENT_SESSION:-}", not ${found}`),
+        wrongHeader.stderr,
+      );
     }
   });
 });

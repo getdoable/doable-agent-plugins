@@ -1046,6 +1046,9 @@ test("with no capability summary, a summary session starts with the first wait; 
     ].join("\n\n"),
   );
   assert.equal(markers(m.dir)[0].work, "capability_summary");
+  // A work session has its slot too: the bundled .mcp.json sends it as X-Doable-Context-Agent-Session, and Doable MCP
+  // gives such a session no asking tool and no wait.
+  assert.equal(session.env.DOABLE_CODE_AGENT_SESSION, "1");
   assert.deepEqual(d.doable.waits(), [{ route: "wait", at: T0, waitSeconds: 0, capabilities: null, effort: "xhigh", sessions: 2, planLimitUntil: null }]);
   writeFileSync(join(m.dir, "capabilities.txt"), `${CAPABILITIES}\n`);
   session.end(0);

@@ -168,6 +168,15 @@ request with no session also send the time when the first seat has room again
 (Cursor can send the variable's reference as written), and Doable MCP sends Doable no effort. The
 Codex manifest does not send this header either.
 
+From 0.10.0, in Cursor and Claude Code, the connection also sends the `X-Doable-Context-Agent-Session`
+header: the value of the environment variable `DOABLE_CODE_AGENT_SESSION`, which only the Always on
+dispatcher sets, to the slot number of each session that it starts (see [Sessions](#sessions)). Doable
+MCP gives a session whose header holds a number no `ask_context_agent` and no
+`wait_for_context_agent_request`, under their new or their old names: a session that the dispatcher
+starts never asks a machine and never waits for a request. In any other session, this header holds
+no number (it is empty, or Cursor sends the variable's reference as written), and the session keeps
+both tools. The Codex manifest does not send this header either.
+
 ### Host credential loading
 
 Cursor and Claude Code load `plugins/doable-code-context/.mcp.json`; the Codex manifest embeds the equivalent server using Codex's native bearer-token environment field. Cursor collects the required variable during installation. Codex and Claude Code expand `DOABLE_API_KEY` from the environment when the next task or session loads the plugin. If Claude Code updates an existing connection during a request, open `/mcp` and reconnect `doable` once; the Skill then retries the original preflight and continues without another copy-paste.
@@ -611,13 +620,24 @@ Release 0.10.0 also needs, in step 1, the Doable MCP that gives the context agen
 tools `wait_for_context_agent_request`, `update_context_agent_request`, `read_context_agent_mail`
 and `ask_context_agent`, the dispatcher's and the helper's routes under `/context-agent/`, and the
 headers `X-Doable-Context-Agent-Effort`, `X-Doable-Context-Agent-Sessions` and
-`X-Doable-Context-Agent-Plan-Limit-Until`. That Doable MCP keeps the old names (the tools
-`wait_for_code_agent_request`, `update_code_agent_request`, `read_code_agent_mail` and
-`ask_code_agent`, the routes under `/code-agent/` and the headers `X-Doable-Code-Agent-*`) for the
-older releases, and gives a session of an older release only the old tool names. With an older
-Doable MCP, a 0.10.0 session has no `update_context_agent_request` and each call of the dispatcher
-fails, so after 0.10.0 is out, never roll the Doable MCP back below that build. Step 3 is not
-needed for 0.10.0: the older releases keep working.
+`X-Doable-Context-Agent-Plan-Limit-Until`. It also reads the session header
+`X-Doable-Context-Agent-Session` (see [Connect Doable MCP](#connect-doable-mcp)), and gives a
+session whose header holds a number no asking tool and no wait, under either name. That Doable MCP
+keeps the old names (the tools `wait_for_code_agent_request`, `update_code_agent_request`,
+`read_code_agent_mail` and `ask_code_agent`, the routes under `/code-agent/` and the headers
+`X-Doable-Code-Agent-*`) for the older releases, and gives a session of an older release only the
+old tool names. With an older Doable MCP, a 0.10.0 session has no `update_context_agent_request`
+and each call of the dispatcher fails. After the merge of 0.10.0, a revert of that merge only stops
+new installs: a machine that installed 0.10.0 keeps it. So while any machine runs 0.10.0, never
+roll the Doable MCP back below that build: fix it forward. Step 3 is not needed for 0.10.0: the
+older releases keep working, and Doable does not ask a machine to update. A machine gets 0.10.0 by
+an update by hand or by Claude Code's own auto-update of the marketplace: then run `stop` and
+`start` (see [Update from 0.9.0](#update-from-090)). A Doable MCP server of a person's own Claude
+Code settings sends no plugin version, so it gets the new names: on a machine that runs 0.9.0 or
+an older release, the dispatcher does not block that server's `ask_context_agent` and
+`wait_for_context_agent_request`. Remove such a server (see
+[With nobody at the terminal](#with-nobody-at-the-terminal)), or update the machine to 0.10.0 and
+run `stop` and `start`.
 
 #### Effort
 
@@ -1196,6 +1216,33 @@ you. They let it change nothing in production, and nothing in the work tools unl
 yours names that action. From production, a result holds no real person's data. From the work
 tools, it leaves out what a source says about people, and all that comes from a private message,
 mail or a page with restricted access.
+
+### Update from 0.9.0
+
+0.10.0 gives the code agent its new name, the context agent: its sessions call Doable MCP's tools by
+their new names, and its dispatcher calls Doable MCP's routes under `/context-agent/` (see
+[Self-update](#self-update)). Doable does not ask a machine to update to 0.10.0: 0.9.0 keeps working.
+
+- When 0.10.0 gets installed on a machine whose dispatcher runs 0.9.0 (or another release from
+  0.8.0 on), by any route (an update by hand, or Claude Code's own auto-update of the marketplace), run
+  `stop`, then `start` from the new `installPath`. Until then, the 0.9.0 dispatcher keeps running,
+  and each session that it starts on the machine's own seat loads the installed 0.10.0 plugin (a
+  session on an added seat loads the dispatcher's own 0.9.0 folder, with `--plugin-dir`). That dispatcher's
+  `--disallowedTools` blocks only the old names of the asking tool and the wait, but Doable MCP
+  gives these sessions neither tool, under either name, because their connection sends the session
+  header (see [Connect Doable MCP](#connect-doable-mcp)). So they serve requests as before, and
+  nothing new can be called. But the running 0.9.0 page reads only the old tool names, so it shows
+  none of the requests of these sessions.
+- A Doable MCP server of your own Claude Code settings sends no plugin version, so Doable MCP gives
+  it the new names `ask_context_agent` and `wait_for_context_agent_request`. On a machine that runs
+  0.9.0 or an older release, the dispatcher's sessions can load them: its `--disallowedTools` blocks
+  only the old names. Remove such a server (see
+  [With nobody at the terminal](#with-nobody-at-the-terminal)), or update the machine to 0.10.0 and
+  run `stop` and `start`: 0.10.0 blocks both names.
+- A machine that still runs the session loops of 0.7.0 (see [Update from 0.7.0](#update-from-070))
+  gets no wait from Doable MCP once 0.10.0 is installed, because those loops set the same variable
+  as the dispatcher: it takes no request until you run `stop` and `start`.
+- The session's prompt (`prompt.md`) needs no new line.
 
 ### Update from 0.7.0
 
