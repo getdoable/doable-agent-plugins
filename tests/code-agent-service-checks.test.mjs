@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1061,12 +1061,17 @@ test("a read of the Claude plan's usage that fails keeps the last one with its t
 // A fake `claude` of the machine `m` for its seats `seats` (config.json gets them): it writes, for each run, the folder
 // of its login ("default" for the machine's own) and two credential variables (or "none") to the file that `runs()`
 // reads, then gives the answer of `/usage` with `percent` used of the 5 hours for that login (`percents`, by folder).
+// The machine's own login gets a config folder of its own (CLAUDE_CONFIG_DIR, in `m.env`): the helper compares each
+// added seat's files with it, never with the files of the person who runs the tests.
 function seatClaude(m, seats, percents) {
   const calls = join(m.base, "seat-calls");
   const claude = join(m.base, "claude");
+  const own = join(m.base, "claude-default");
+  mkdirSync(own, { recursive: true });
+  m.env = { ...m.env, CLAUDE_CONFIG_DIR: own };
   writeFileSync(
     claude,
-    `#!/bin/sh\nlogin="\${CLAUDE_CONFIG_DIR:-default}"\necho "$login|\${CLAUDE_CODE_OAUTH_TOKEN:-none}|\${ANTHROPIC_AUTH_TOKEN:-none}" >> '${calls}'\ncat "${join(m.base, "answers")}/$(echo "$login" | tr / _).json"\n`,
+    `#!/bin/sh\nlogin="\${CLAUDE_CONFIG_DIR:-default}"\n[ "$login" = '${own}' ] && login=default\necho "$login|\${CLAUDE_CODE_OAUTH_TOKEN:-none}|\${ANTHROPIC_AUTH_TOKEN:-none}" >> '${calls}'\ncat "${join(m.base, "answers")}/$(echo "$login" | tr / _).json"\n`,
     { mode: 0o755 },
   );
   mkdirSync(join(m.base, "answers"));
@@ -1110,9 +1115,9 @@ test("with added seats, the helper reads each seat's plan usage on its own login
   const usage = doable.requests.at(-1).body.claude_usage;
   assert.deepEqual(usage.limits, sessionWindow(10));
   assert.deepEqual(usage.seats, [
-    { name: "default", limits: sessionWindow(10), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: false },
-    { name: "b", limits: sessionWindow(50), limits_read_at: at(T0), plan_limit_until: at(T0 + 2 * HOUR), needs_sign_in: false },
-    { name: "c", limits: sessionWindow(70), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: true },
+    { name: "default", limits: sessionWindow(10), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: false, differs: [] },
+    { name: "b", limits: sessionWindow(50), limits_read_at: at(T0), plan_limit_until: at(T0 + 2 * HOUR), needs_sign_in: false, differs: [] },
+    { name: "c", limits: sessionWindow(70), limits_read_at: at(T0), plan_limit_until: null, needs_sign_in: true, differs: [] },
   ]);
   assert.deepEqual(readServiceState(m.dir).plan_limits_by_seat, { b: { limits: sessionWindow(50), read_at: at(T0) }, c: { limits: sessionWindow(70), read_at: at(T0) } });
   // Each seat again 10 minutes after its last read.
@@ -1136,13 +1141,14 @@ test("with added seats, the helper reads each seat's plan usage on its own login
   await roundAndRead(m, helper, 20 * MINUTE);
   assert.deepEqual(claude.runs().slice(6), ["default|oauth-token-test|auth-token-test", `${b}|none|none`]);
 
-  // A Doable that does not say that it takes the seats: no `seats` in the report, and only default is read.
+  // A Doable that does not say that it takes the seats: no `seats` in the report, and each seat is still read (the
+  // dispatcher chooses the seat of each session by the reads).
   takesSeats = undefined;
   await roundAndRead(m, helper, 21 * MINUTE);
   await roundAndRead(m, helper, 22 * MINUTE);
   assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
   await roundAndRead(m, helper, 30 * MINUTE);
-  assert.deepEqual(claude.runs().slice(8), ["default|oauth-token-test|auth-token-test"]);
+  assert.deepEqual(claude.runs().slice(8), ["default|oauth-token-test|auth-token-test", `${b}|none|none`]);
 
   // Contrast: a Doable that takes the seats, on a machine with no added seat, gets no `seats`.
   takesSeats = true;
@@ -1180,6 +1186,49 @@ test("a report with the seats that Doable refuses with 422 turns them off, until
   assert.equal(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"), false);
   await roundAndRead(m, helper, 3 * MINUTE + 30 * 1000);
   assert.ok(Object.hasOwn(doable.requests.at(-1).body.claude_usage, "seats"));
+});
+
+test("the report's differs holds only the kinds in which an added seat differs from default (its files now, and its last session's init line against default's): never a name, a path or a value; default's is empty", async (t) => {
+  const doable = await fakeDoable(t, () => ({ status: 200, json: { told: [], check_now: [], takes_claude_usage: true, takes_claude_usage_seats: true } }));
+  const m = machine(t, doable.url);
+  const b = join(m.base, "seat-b");
+  const c = join(m.base, "seat-c");
+  seatClaude(m, [{ name: "b", configDir: b }, { name: "c", configDir: c }], { default: 10, [b]: 20, [c]: 30 });
+  const own = m.env.CLAUDE_CONFIG_DIR;
+  // The default login: a settings.json, a skills folder, and the trust of the workspace folder.
+  writeFileSync(join(own, "settings.json"), "{}\n");
+  mkdirSync(join(own, "skills"));
+  writeFileSync(join(own, ".claude.json"), JSON.stringify({ projects: { [m.folder]: { hasTrustDialogAccepted: true } } }));
+  // b: a settings.json of its own and no skills, no trust; c: links to default's and the trust.
+  mkdirSync(b);
+  writeFileSync(join(b, "settings.json"), "{}\n");
+  mkdirSync(c);
+  symlinkSync(join(own, "settings.json"), join(c, "settings.json"));
+  symlinkSync(join(own, "skills"), join(c, "skills"));
+  writeFileSync(join(c, ".claude.json"), JSON.stringify({ projects: { [m.folder]: { hasTrustDialogAccepted: true } } }));
+  // The init lines of the last sessions: b lacks the MCP server tracker and has a skill that default lacks.
+  const digest = (fields) => ({ mcp_servers: [], plugins: [], skills: [], agents: [], output_style: null, model: null, browser: true, ...fields });
+  const init = (fields) => ({ at: at(T0), digest: digest(fields) });
+  const seat = (name, fields) => ({ name, plan_limit_until: null, plan_limit_type: null, sign_in_until: null, init: init(fields) });
+  writeSeatStates(m, [seat("default", { mcp_servers: [{ name: "tracker", status: "connected" }] }), seat("b", { skills: ["release-notes"] }), seat("c", { mcp_servers: [{ name: "tracker", status: "connected" }] })]);
+  const helper = helperOf(m);
+  await roundAndRead(m, helper, 0);
+  await roundAndRead(m, helper, 30 * 1000);
+  const body = doable.requests.at(-1).body;
+  assert.deepEqual(
+    body.claude_usage.seats.map((one) => [one.name, one.differs]),
+    [
+      ["default", []],
+      ["b", ["settings", "mcp_servers", "skills", "folder_trust"]],
+      ["c", []],
+    ],
+  );
+  const text = JSON.stringify(body);
+  for (const word of ["tracker", "release-notes", "settings.json", b, own, m.folder]) assert.ok(!text.includes(word), word);
+  // Contrast: with no init line of default's, only the files count.
+  writeSeatStates(m, [seat("b", { skills: ["release-notes"] })]);
+  await roundAndRead(m, helper, 90 * 1000);
+  assert.deepEqual(doable.requests.at(-1).body.claude_usage.seats[1].differs, ["settings", "skills", "folder_trust"]);
 });
 
 test("a report with no seats that Doable refuses with 422 still turns off the blocked tells, the Claude plan usage and the seats", async (t) => {

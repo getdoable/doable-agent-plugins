@@ -43,7 +43,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-import { DEFAULT_SEAT, SEAT_NAME } from "./code-agent-seats.mjs";
+import { DEFAULT_SEAT, DIFFER_WORDS, SEAT_NAME } from "./code-agent-seats.mjs";
 import { ServiceHelper, servicesKey, servicesView } from "./code-agent-service-checks.mjs";
 import {
   ANY_DOABLE_KEY,
@@ -51,6 +51,7 @@ import {
   helperRunsLine,
   pageSetting,
   runsDispatcher,
+  seatDifferKinds,
   selfUpdateState,
   serviceDir,
   serviceState,
@@ -1476,6 +1477,9 @@ function dispatcherView(dir) {
   return maskAll(view, (text) => maskSecrets(text));
 }
 
+// How often /data.json reads again what differs between the seats (MachineData.seats).
+const SEATS_READ_EVERY_MS = 60 * 1000;
+
 // The data of each session of one machine (README, "Sessions"), made at the first read of that session. The sessions
 // are those of config.json at each read, and a higher one while it still runs after Doable set a lower number: from
 // plugin 0.8.0, the dispatcher's slots, whose folders keep the names of plugin 0.7.0's sessions as the routes' keys.
@@ -1483,6 +1487,19 @@ export class MachineData {
   constructor({ machine, env, now = Date.now, byService = false }) {
     this.options = { machine, env, now, byService };
     this.views = new Map();
+    // The last seatDifferKinds and its time: { at, seats }, or null.
+    this.seatsRead = null;
+  }
+
+  // The kinds in which each added seat differs from `default` (seatDifferKinds), read again at most once a minute: each
+  // read parses each seat's .claude.json and the default login's, which can be large, and each open page asks every 5
+  // seconds.
+  seats() {
+    const now = this.options.now();
+    if (this.seatsRead === null || now - this.seatsRead.at >= SEATS_READ_EVERY_MS || now < this.seatsRead.at) {
+      this.seatsRead = { at: now, seats: seatDifferKinds(this.options.machine, this.options.env) };
+    }
+    return this.seatsRead.seats;
   }
 
   names() {
@@ -1497,13 +1514,14 @@ export class MachineData {
     return this.views.get(session);
   }
 
-  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch) and what
-  // the machine's dispatcher does.
+  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch), what
+  // the machine's dispatcher does, and the kinds in which each added seat differs from `default` (seatDifferKinds).
   json(name) {
     const names = this.names();
     const own = this.of(name, names);
     const sessions = names.map((each) => this.of(each, names).serving());
-    return `{"sessions":${JSON.stringify(sessions)},"dispatcher":${JSON.stringify(dispatcherView(own.dir))},${own.json().slice(1)}`;
+    const seats = this.seats();
+    return `{"sessions":${JSON.stringify(sessions)},"dispatcher":${JSON.stringify(dispatcherView(own.dir))},"seats":${JSON.stringify(seats)},${own.json().slice(1)}`;
   }
 }
 
@@ -1945,6 +1963,8 @@ const PAGE_SIZES = [10, 25, 50];
 const STEP_PAGE = 50;
 const NOW_LINES = 4;
 const EXPIRED = ${JSON.stringify(EXPIRED)};
+// The words of each kind in which an added seat can differ from default (README, "Seats").
+const DIFFER_WORDS = ${JSON.stringify(DIFFER_WORDS)};
 // Where this tab keeps the search's words through a reload (the address does not hold them).
 const SEARCH_KEY = "doable-code-agent-search";
 const TABS = [["requests", "Requests"], ["sessions", "Sessions"], ["log", "Service log"]];
@@ -2577,6 +2597,14 @@ function renderAttention(data) {
       items.push(add(needItem("attention:doable", "bad", "Doable MCP was not connected at the session's start"), el("p", null, doableWords(session.doableServers))));
     }
   }
+  for (const seat of data.seats) {
+    const differs = seatDiffers(seat.name);
+    if (differs === null) continue;
+    const box = needItem("attention:seat:" + seat.name, "warn", "The seat " + seat.name + " differs from default");
+    add(box, el("p", null, "It differs from default in: " + differs + ". Its sessions may not work as default's do."));
+    add(box, el("p", "note", "On this machine, status shows what differs. README, \"Seats\", says how to make the seat match."));
+    items.push(box);
+  }
   if (!items.length) return null;
   const box = attr(el("section", "attention-part"), "aria-label", "Needs attention");
   return add(box, el("h2", "section-title", "Needs attention"), add(el("div", "attention"), ...items));
@@ -2906,11 +2934,19 @@ function sessionTone(session) {
   if (how.startsWith("ended at Doable's ask")) return ["Update asked", "warn"];
   return ["Ended", "muted"];
 }
+// The kinds in which the added seat named name differs from default now, in words ("MCP servers, skills"), or null when
+// it does not differ (or is no seat of config.json now). An unknown kind shows with "_" as a space.
+function seatDiffers(name) {
+  const seat = (got.data.seats || []).find((each) => each.name === name);
+  if (!seat || !seat.differs.length) return null;
+  return seat.differs.map((kind) => DIFFER_WORDS[kind] || kind.split("_").join(" ")).join(", ");
+}
 function sessionFacts(session) {
+  const differs = session.seat === null ? null : seatDiffers(session.seat);
   return facts([
     ["Started", session.startKnown ? when(session.startedAt) : when(session.startedAt) + " (its start is not in the logs)"],
     ["Work", session.work],
-    ["Seat", session.seat],
+    ["Seat", differs === null ? session.seat : session.seat + " (differs from default now in: " + differs + ")"],
     ["Last activity", when(session.lastActivity)],
     ["Doable MCP at its start", doableWords(session.doableServers)],
     ["Model", session.model],

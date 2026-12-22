@@ -720,8 +720,9 @@ node <installPath>/scripts/code-agent-service.mjs start --machine <machine> --se
   ("Session 1", "Session 2"), with a switch between them.
 - The dispatcher keeps its state in `~/.doable/code-agent/<machine>/dispatcher.json`: its state, its last wait for
   a request, for each request that it holds, its slot, its seat, its state, how many sessions started for it and why,
-  and for each seat, until when it is at its plan limit or waits for a sign-in (see [Seats](#seats)). The file holds no
-  request text and no key. `status` and the page show it.
+  and for each seat, until when it is at its plan limit or waits for a sign-in, and the names of the MCP servers,
+  plugins, skills and agents, the output style, the model and the browser at its last session's start (see
+  [Seats](#seats)). The file holds no request text and no key. `status` and the page show it.
 - Each request has a notes file, `~/.doable/code-agent/<machine>/requests/<request id>/notes.md`, which only you can
   read. Its session keeps it current: what it found, what it made, changed or deleted in the app (a login by its
   username, never a password), and what is left to do. A session can end at any moment, and the next session of the
@@ -825,10 +826,11 @@ seconds. Its process, the helper, also sends the service report to Doable (see
 - "Needs attention", only when something is there: a session that cannot start (with the last lines
   of its output), a session whose waits for a request fail (with the newest failed waits), a
   question that waits for the asker's answer, Doable's ask for a newer plugin, each call of the
-  request in progress that Doable refused, and a session that does not run in the bypass mode or had
-  no Doable MCP at its start. A question that no session serves and that got no answer in 24 hours
-  leaves this part: Doable has expired that request by its rules, or another machine took it after
-  the answer, so the page shows it as "Probably expired";
+  request in progress that Doable refused, a session that does not run in the bypass mode or had
+  no Doable MCP at its start, and an added seat that differs from `default` now, with the kinds in
+  which it differs (see [Seats](#seats)). A question that no session serves and that got no answer
+  in 24 hours leaves this part: Doable has expired that request by its rules, or another machine
+  took it after the answer, so the page shows it as "Probably expired";
 - "Now": the request in progress, with its text, how long the session has worked on it, its last
   question and the answer, its newest lines and its newest steps;
 - "Services", only when the session recorded a service or the last report to Doable failed: each
@@ -848,7 +850,8 @@ seconds. Its process, the helper, also sends the service report to Doable (see
   in pages, with its number (`#1` for the slot's first) and how it ended (for example with its exit
   code); a line opens its facts (the work that the dispatcher started it for, start, end, Doable MCP
   at its start, model, permission
-  mode, Claude Code, plan limit, and its seat when it is not `default`), the calls to Doable that
+  mode, Claude Code, plan limit, and its seat when it is not `default`, with the kinds in which that
+  seat differs from `default` now), the calls to Doable that
   failed and what it did outside a request.
   **Service log**: the lines of `service.log` (their times are UTC), newest at the bottom, in pages
   of 200 lines, and the last lines of the session's output that are not events (for example an
@@ -995,7 +998,9 @@ team. Doable keeps them in memory only, with the machine's last report.
   makes no model request and uses nothing of the plan. On a machine with added seats (see
   [Seats](#seats)), it reads each seat the same way, one read at a time, with that seat's folder in
   `CLAUDE_CONFIG_DIR`. Settings > Context agent then shows each seat by its name: its windows, until when
-  it is at its plan limit, and whether it needs a sign-in.
+  it is at its plan limit, whether it needs a sign-in, and the kinds in which it differs from
+  `default` (for example "MCP servers"; see [Seats](#seats)). The dispatcher also uses the reads to
+  spread the sessions over the seats.
 - **The tokens**: how many tokens the context agent's own sessions on this machine used in the last 24
   hours and the last 7 days, with their subagents: input, output, read from the cache and written to
   the cache, and the number of sessions. A session counts when it ends. A session that was stopped
@@ -1021,12 +1026,38 @@ login, the one of `claude auth login` for the user that runs the service, is alw
 `default`. You can add up to 8 more, each with its own Claude config folder. Use only seats that your
 organization's plan gives to this work.
 
-- **Fill first.** The dispatcher starts each session on the first seat with room: `default`, then
-  the added seats in the order that you added them. So while `default` has room, the machine works as
-  it does with no added seat, with one Chrome profile and its sign-ins.
+- **Spread.** The dispatcher spreads the sessions over the seats with room. It chooses the seat of
+  each session by these rules, one after the other:
+  1. A seat that the helper's last read (in the last 30 minutes) shows used up, at 100% of a plan
+     window of all models (the current session or the week of all models), comes after each other
+     seat with room whose use is below 100% or not known: it gets a session only when each other seat
+     with room is used up too. A session there would stop at the plan limit at once.
+  2. The seat with the fewest sessions that run now.
+  3. The seat with the most room left in its plan, as the helper last read it: the highest use of
+     its windows of all models. A seat with no such read comes after each seat with one.
+  4. The seat that waited longest since a session last started on it (a request's session, the
+     capability summary or service work). A seat with no start since the dispatcher started comes
+     first. So the seats take turns while their use is the same or not known. The dispatcher keeps
+     these times in memory only: each start of the dispatcher (also one by the start script, which
+     starts it again when it stops) starts the turns again.
+  5. The first in the order `default`, then the added seats in the order that you added them.
+
+  A week of one model (for example "Sonnet only") does not count in rules 1 and 3: a seat whose week
+  of one model is full can still run sessions on the other models. When a session ends at such a
+  limit, the seat gets no session until its reset (see "At a plan limit" below).
+
+  So every seat gets sessions: the Chrome profile of each seat must stay signed in to the sites that
+  the sessions use.
+- **Seats match.** Each seat must work as `default` does: the same instructions, settings, memory,
+  MCP servers, plugins, skills, agents, commands, output style, model and browser, and a trust of the
+  workspace folder. `add-seat` makes the seat's files match the default login's (see below). `status`
+  shows each added seat that differs from `default` now, and what differs: its files, and the start of
+  its last session next to `default`'s last one. `service.log` says it when the start of a seat's last
+  session differs from `default`'s, and the page shows it. Doable shows only the kinds that differ
+  (for example "MCP servers"), never a name, a path or a value.
 - **At a plan limit.** When a session ends at its seat's Claude plan limit, that start does not count
   among the 3 of its request (see [Sessions](#sessions)). No session starts on that seat until the
-  limit's reset, and the request waits for the next seat with room. When no seat has room, the
+  limit's reset, and the request waits for another seat with room. When no seat has room, the
   dispatcher takes no request and starts no session until the first seat has room again: Doable shows
   that time, and the page and `status` show it too. Doable ends a request that would wait more than 6
   hours, except one that a Jira or Zoom result waits for: that one waits.
@@ -1050,18 +1081,18 @@ For each seat that you add:
    `$HOME/claude-seats/bot2`). Type it the same way in steps 4 and 6 and at each later sign-in: Claude
    Code keeps the sign-in under the path exactly as typed, so another form of the path has no
    sign-in.
-4. Run `CLAUDE_CONFIG_DIR=<folder> claude --chrome`, with the same path, then `/chrome`, "Choose
-   browser", and choose that profile's Chrome.
-5. Give the seat the same user files, MCP servers and settings as the default login. A session on the
-   seat reads them only from its own folder, not from the default login's folder (`~/.claude`, or its
-   `CLAUDE_CONFIG_DIR`):
-   - Link or copy each of `settings.json`, `CLAUDE.md`, `rules/`, `skills/`, `agents/` and
-     `commands/` that the default login has, for example
-     `ln -s ~/.claude/CLAUDE.md <folder>/CLAUDE.md`.
+4. In the workspace folder (the folder of the service's repositories), run
+   `CLAUDE_CONFIG_DIR=<folder> claude --chrome`, with the same path. Accept the question whether you
+   trust the folder, then run `/chrome`, "Choose browser", choose that profile's Chrome, and run
+   `/exit`.
+5. Give the seat the default login's user MCP servers, and sign it in to them and to the connectors
+   (`add-seat` links the files in step 6). A session on the seat reads them only from its own folder's
+   `.claude.json`, which holds the seat's account and is never linked:
    - For each user MCP server, see it with `claude mcp get <name>`, and add it with
      `CLAUDE_CONFIG_DIR=<folder> claude mcp add-json --scope user <name> '<json>'`. Then run
      `CLAUDE_CONFIG_DIR=<folder> claude`, open `/mcp`, and sign in to each server that needs it.
-   - Turn on the connectors that the work needs on that account.
+   - Sign in to each claude.ai connector that the work uses, in `/mcp` on the seat: each member of
+     the organization signs in to each connector once.
 6. Add the seat, with the same path:
 
    ```bash
@@ -1073,9 +1104,59 @@ that is not absolute or that ends with "/", and a folder whose account is the ac
 seat: two seats of one account share one limit. It runs `claude auth status` on the folder, as typed,
 and refuses it when Claude Code finds no sign-in there (an older Claude Code with no
 `claude auth status` cannot check it: `add-seat` says so, and goes on). It reads the seat's plan usage
-once, and says what the seat lacks next to the default login: a chosen Chrome, user MCP servers (by
-name) and the user files above. The dispatcher and the helper take the new seat at once, with no
-`stop` and `start`.
+once, and says what the seat lacks next to the default login: a chosen Chrome and user MCP servers
+(by name). It refuses the default login's own folder (also by another spelling of its path, such as
+another case on macOS), a folder inside it and a folder that holds it.
+
+Then `add-seat` makes the seat's files match the default login's folder (`~/.claude`, or its
+`CLAUDE_CONFIG_DIR`), for each of them that the default login has:
+
+- The seat's `CLAUDE.md` becomes one line that imports the default login's (`@<default folder>/CLAUDE.md`),
+  so that the imports inside it are read from the default login's folder.
+- `rules`, `settings.json`, `skills`, `agents`, `commands`, `output-styles`, `plugins` and `projects`
+  (the memory) become links to the default login's.
+- A file or folder that the seat has of its own moves aside to `<item>.before-seat` (for example
+  `rules.before-seat`, or `rules.before-seat-2`, and so on, when that name is taken), and `add-seat`
+  says where.
+- A file or folder of the seat that the default login's item is a link to stays as it is: both read
+  the same. One that the default login's item is a link into (a place inside it) stays too, since a
+  move would break the default login's, and `add-seat` says how to make it match.
+- When the default login's `settings.json` gives a Claude credential (`apiKeyHelper`, or one of
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the `CLAUDE_CODE_OAUTH_*` variables in its `env`),
+  the seat does not link it: Claude Code applies it to each session, where it wins over the seat's
+  own sign-in, so the seat's sessions would run on the default login's credential. The seat keeps a
+  `settings.json` of its own, or none, and a link that an earlier `add-seat` made goes. `add-seat`
+  and `status` name the credential (never its value), and the seat differs in its settings until you
+  take the credential out of the default login's `settings.json` and run `remove-seat` and
+  `add-seat` again.
+- A file that cannot be read (for example one with no read permission, or a folder in its place)
+  counts as one with nothing in it for the seat: a seat's `CLAUDE.md` as the seat's own (it moves
+  aside), the default login's `settings.json` as one with no credential, and a `.claude.json` as one
+  that trusts no folder. `status`, the page and the helper's report do the same, and the other seats
+  are not affected.
+
+It changes nothing in the default login's folder. A second `add-seat` of the seat (`remove-seat`,
+then `add-seat`) changes nothing that matches already. When the default login's Claude Code trusts
+the workspace folder (or a folder above it) and the seat's does not, a session on the seat runs
+without the repository's trusted settings (for example its `permissions.allow` and
+`additionalDirectories`), and `add-seat` gives the command of step 4 to run in that folder. The
+dispatcher and the helper take the new seat at once, with no `stop` and `start`.
+
+To make a seat match again (for example after the default login got a new item, or after `status`
+says that the seat differs), run `remove-seat`, then `add-seat` with the same name and folder: its
+sign-in stays. For MCP servers, the browser and the trust of the workspace folder, do steps 4 and 5
+again. When the seat's files and its trust match and it still differs in skills, plugins, agents,
+output style or model, that comes from its Claude account: on claude.ai, signed in as the seat's
+account, give it the same skills and plugins of its own, and turn off the same ones, as the default
+login's account; for the model, set `model` in the default login's `settings.json`, which every
+seat links (with none, each account takes its own default model). `status` says which of these
+applies. The start of the seat's last session can be older than a change of its files (for example
+the `add-seat` that `status` asked for): `status` then says that the next session on the seat shows
+whether it still differs. An MCP server that still connects at a session's start (`pending`, as
+just after a wake from a sleep) or that could not connect at that start (`failed`, for example while
+the server was down or a VPN was off) counts as no difference of its state: the two starts can be
+hours apart. A server that one of them lacks, or another state (for example `needs-auth`, when the
+seat is not signed in to that server), still counts.
 
 To sign a seat in again, open a terminal of the user that runs the service and run
 `CLAUDE_CONFIG_DIR=<folder> claude auth login`, with the seat's folder exactly as `status` shows it.
@@ -1091,9 +1172,11 @@ To take a seat out:
 node <installPath>/scripts/code-agent-service.mjs remove-seat --machine <machine> --name <name>
 ```
 
-A session that runs on it goes on to its end. The seat's folder and its sign-in stay. `status` shows
-one line for each seat: its folder, "no browser" when its folder has no chosen Chrome, whether it has
-room, is at its plan limit until a time, or needs a sign-in, and how many of its sessions run.
+A session that runs on it goes on to its end. The seat's folder, its files and its sign-in stay. `status`
+shows one line for each seat: its folder, "no browser" when its folder has no chosen Chrome, whether
+it has room, is at its plan limit until a time, or needs a sign-in, and how many of its sessions run.
+It shows one more line for each added seat that differs from `default`, with what differs and how to
+make it match.
 
 ### By hand
 
@@ -1170,7 +1253,8 @@ servers, and the connectors of your Claude login. In the bypass mode the session
 their tools with no prompt, for example a connector that writes to a work tool, or the Workflow
 tool when your settings turn on multi-agent workflows. A session on an added seat (see
 [Seats](#seats)) gets the settings, plugins and MCP servers of that seat's folder and the connectors
-of that seat's Claude account in their place: give each seat the ones that the work needs.
+of that seat's Claude account in their place: `add-seat` links the default login's settings and
+plugins to the seat, and you give the seat the MCP servers and the connectors that the work needs.
 
 ### A browser for a mail's link
 
@@ -1504,11 +1588,16 @@ See [CHANGELOG.md](CHANGELOG.md) for version history and [CONTRIBUTING.md](CONTR
   written only at the setup and at `start`: when that session writes no usable file, Doable holds no
   summary until the dispatcher's next start, and after a restart of the Doable server, a dispatcher
   whose slots are all busy sends the summary only when a slot is free.
-- Seats: the dispatcher learns of a seat's plan limit only when a session ends at it, so a session
-  can start on a seat that is near its limit. A limit of the whole organization (a spend limit, used up
+- Seats: the dispatcher learns of a seat's plan limit only when a session ends at it, and it chooses
+  a seat by the helper's last read of each seat's plan usage (every 10 minutes), so a session can
+  start on a seat that is near its limit. A limit of the whole organization (a spend limit, used up
   credits) is no seat's limit: such an end counts as any other end. Nothing signs a seat in again: a
   person must, about every 30 days (see [Seats](#seats)). On a machine with no added seat, a sign-in
-  that does not work ends the session as any other end.
+  that does not work ends the session as any other end. What differs at the start of a seat's
+  sessions is that of its last session: a plugin that a development folder (`--plugin-dir`) gives in
+  place of an installed one can show as a difference until the next session. An MCP server that was
+  still connecting or could not connect at one of the two starts shows no difference of its state, so
+  a server that fails at each start of one seat only is not shown.
 - The context agent's page is on by default: any account or program on this computer can open it at
   any time while the service runs. The start script checks the page only before each start of the
   dispatcher, so a page that ended stays down until the dispatcher starts again. Each context agent

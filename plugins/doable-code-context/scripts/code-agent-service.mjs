@@ -62,9 +62,10 @@
 // `add-seat` and `remove-seat` change the seats of the machine (README, "Seats"; code-agent-seats.mjs): the Claude
 // logins of the organization's plan that its sessions run on. The machine's own login is the seat `default`; an added
 // seat is the login of its own Claude config folder (DIR, where a person signed in with `CLAUDE_CONFIG_DIR=DIR claude
-// auth login`). The dispatcher starts a session on the first seat with room, and takes them from config.json at each
-// tick, so they need no stop and start. Doable shows each seat's name (SEAT) to the organization's members and to the
-// Doable team (Settings > Context agent), never its account.
+// auth login`). `add-seat` makes the seat match the default login: links to its files and folders, and a CLAUDE.md that
+// imports its CLAUDE.md. The dispatcher spreads the sessions over the seats with room, and takes them from config.json
+// at each tick, so they need no stop and start. Doable shows each seat's name (SEAT) to the organization's members and
+// to the Doable team (Settings > Context agent), never its account.
 //
 // `service` is the serving session's record of the services of this machine (README, "Services"), in the machine's
 // folder (DOABLE_CODE_AGENT_HOME, which the start script exports, else the default place); the machine is --machine,
@@ -106,17 +107,37 @@ import {
   openSync,
   readFileSync,
   readSync,
+  lstatSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_SEAT, MAX_ADDED_SEATS, SEAT_NAME, addedSeatsOf, seatsOf, windowWords } from "./code-agent-seats.mjs";
+import {
+  DEFAULT_SEAT,
+  DIFFER_WORDS,
+  MAX_ADDED_SEATS,
+  SEAT_NAME,
+  addedSeatsOf,
+  defaultConfigDir,
+  differKinds,
+  importLine,
+  readTextOrNull,
+  seatClaudeFile,
+  seatFileChecks,
+  seatFileDifferences,
+  holdsPath,
+  seatItemStates,
+  seatItemsChangedAt,
+  seatsOf,
+  windowWords,
+} from "./code-agent-seats.mjs";
 import {
   ANY_DOABLE_KEY,
   checkServiceNow,
@@ -126,6 +147,7 @@ import {
   removeService,
   saveResult,
   saveService,
+  seatDifferences,
   seatStates,
   serviceLines,
   serviceShowLines,
@@ -1477,6 +1499,14 @@ export function pageSetting(machine, env) {
   return { on: page.on, address: pageAddress(page.port) };
 }
 
+// What differs between each added seat of the machine `machine` and `default`, as [{ name, differs }], `differs` being
+// the kinds in DIFFER_KINDS' order (seatDifferences), for the page: the words that name items stay with `status`.
+export function seatDifferKinds(machine, env) {
+  const config = setupConfig(machine, env);
+  const differences = seatDifferences(serviceDir(env, machine), seatsOf(config), env, config.folder);
+  return [...differences].map(([name, found]) => ({ name, differs: differKinds(found) }));
+}
+
 // The page's key of each slot of the machine (shownSlots, sessionNames): the page shows one at a time.
 export function sessionsSetting(machine, env) {
   return sessionNames(machine, shownSlots(serviceDir(env, machine), sessionsOf(setupConfig(machine, env))));
@@ -1576,22 +1606,18 @@ function localTime(ms) {
   return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
 }
 
-// The config file of Claude Code at `file`, as parsed: null when there is none, undefined when it is not valid JSON
+// The config file of Claude Code at `file`, as parsed: null when there is none or it cannot be read (readTextOrNull:
+// Claude Code cannot read it either, so it holds no sign-in and no Chrome pairing), undefined when it is not valid JSON
 // (the error of JSON.parse quotes the text, which can hold keys of MCP servers, so it goes nowhere).
 function claudeConfigAt(file) {
-  if (!existsSync(file)) return null;
+  const text = readTextOrNull(file);
+  if (text === null) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    return JSON.parse(text);
   } catch (error) {
     if (error instanceof SyntaxError) return undefined;
     throw error;
   }
-}
-
-// The config file of Claude Code of the seat whose folder is `configDir`, or of the default login (null): the one of
-// this command's environment, as chosenBrowser reads it.
-function seatClaudeFile(configDir, env) {
-  return join(configDir ?? (env.CLAUDE_CONFIG_DIR || homedir()), ".claude.json");
 }
 
 // Each seat of `config` (`default` first) as `status` shows it (README, "Seats"): { name, configDir (null for
@@ -1618,8 +1644,79 @@ export function seatsStatus(dir, config, env, now = Date.now()) {
   });
 }
 
-// The lines of `status` for the seats of `config`: one for each seat, and one for each added seat that config.json
-// holds in a form that is not a seat's.
+// The kinds of a session's init line that, while the seat's files match, come from its Claude account: the skills and
+// plugins that the account has of its own on claude.ai or turned off there (plugins can also give agents and output
+// styles), and its default model when settings.json sets none. add-seat does not change them.
+const ACCOUNT_KINDS = ["plugins", "skills", "agents", "output_style", "model"];
+
+// The ways to make an added seat match `default` (README, "Seats"), in this order, for the kinds in which it differs
+// (`kinds`), with the checks of its files (`files`, seatFileChecks), as [{ way, items?, kinds?, credentials? }]:
+// - `inside`: give the default login its own `items` in place of its links into the seat's;
+// - `credential`: take the Claude credential (`credentials`) out of the default login's settings.json;
+// - `add_again`: run remove-seat, then add-seat, for its files;
+// - once its files and its trust match, for the `kinds` of ACCOUNT_KINDS: `account` (the seat's account on claude.ai)
+//   and `model` (the default login's settings.json); or, when the init of its last session came before a change of its
+//   items (`initBeforeFiles`), `next_session`: that init says nothing of the files now, and the next session shows it;
+// - `mcp` (its MCP servers and the claude.ai connectors in its own folder), `browser` (its Chrome) and `trust` (the
+//   trust of the workspace folder).
+export function seatMatchWays(kinds, files, initBeforeFiles) {
+  const fileKinds = differKinds(seatFileDifferences(files));
+  const inside = files.items.filter((one) => one.state === "inside").map((one) => one.item);
+  const credentials = files.items.find((one) => one.state === "credential")?.credentials ?? [];
+  // While a file or the trust differs, a skill or a plugin can differ for that reason (a settings.json of its own turns
+  // plugins on and off, and an untrusted folder skips the repository's own plugins): the account is a cause only after.
+  const fromAccount = fileKinds.length === 0 ? kinds.filter((kind) => ACCOUNT_KINDS.includes(kind)) : [];
+  const ways = [];
+  if (inside.length > 0) ways.push({ way: "inside", items: inside });
+  if (credentials.length > 0) ways.push({ way: "credential", credentials });
+  if (fileKinds.some((kind) => kind !== "folder_trust")) ways.push({ way: "add_again" });
+  if (fromAccount.length > 0 && initBeforeFiles) ways.push({ way: "next_session", kinds: fromAccount });
+  else {
+    const account = fromAccount.filter((kind) => kind !== "model");
+    if (account.length > 0) ways.push({ way: "account", kinds: account });
+    if (fromAccount.includes("model")) ways.push({ way: "model" });
+  }
+  if (kinds.includes("mcp_servers")) ways.push({ way: "mcp" });
+  if (kinds.includes("browser")) ways.push({ way: "browser" });
+  if (kinds.includes("folder_trust")) ways.push({ way: "trust" });
+  return ways;
+}
+
+// "a", "a and b", "a, b and c".
+function listedWords(words) {
+  return words.length === 1 ? words[0] : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+}
+
+// What a person does to make the added seat whose folder is `configDir` match `default`, in words, for its `ways`
+// (seatMatchWays) and the workspace folder `folder`.
+function matchWords(configDir, ways, folder) {
+  const seat = `CLAUDE_CONFIG_DIR=${shellQuote(configDir)} claude`;
+  const words = {
+    inside: (one) => `give the default login its own ${one.items.join(", ")} in place of its links into the seat's folder`,
+    credential: (one) => `take ${one.credentials.join(", ")} out of the default login's settings.json, so that the seat can link it`,
+    add_again: () => "run remove-seat, then add-seat with the same name and folder (its sign-in stays)",
+    next_session: (one) =>
+      `what differs in ${listedWords(one.kinds.map((kind) => DIFFER_WORDS[kind]))} is from the start of its last session, before its files last changed: the next session on it shows whether it still differs`,
+    account: (one) =>
+      `what differs in ${listedWords(one.kinds.map((kind) => DIFFER_WORDS[kind]))} comes from its Claude account, since its files match: on claude.ai, signed in as the seat's account, have the same skills and plugins of its own, and the same ones turned off, as the default login's account`,
+    model: () => `set "model" in the default login's settings.json, which add-seat links to each seat: with none, each account takes its own default model`,
+    mcp: () => `add the default login's user MCP servers to it, and sign in to them and to the claude.ai connectors with /mcp in ${seat}`,
+    browser: () => `choose the seat's Chrome with /chrome in ${seat} --chrome`,
+    trust: () => `in ${folder}, run ${seat} --chrome, accept the trust question, then /exit`,
+  };
+  return `To make it match: ${ways.map((one) => words[one.way](one)).join("; ")} (README, "Seats").`;
+}
+
+// Whether the init of the last session of the added seat `seat` (seatStates) came before the newest change of its items
+// (seatItemsChangedAt): for example before the add-seat that status asked for.
+function initBeforeFiles(state, seat) {
+  const changed = seatItemsChangedAt(seat.configDir);
+  return state?.initAt != null && changed !== null && state.initAt < changed;
+}
+
+// The lines of `status` for the seats of `config`: one for each seat, one for each added seat that config.json holds in
+// a form that is not a seat's, and one for each added seat that differs from `default` (seatDifferences: its files now,
+// and the init line of its last session), with what differs and how to make it match (seatMatchWays).
 function seatLines(dir, config, env) {
   const lines = seatsStatus(dir, config, env).map((seat) => {
     const where = [seat.configDir ?? "the machine's own Claude login"];
@@ -1633,6 +1730,19 @@ function seatLines(dir, config, env) {
     return `Seat ${seat.name} (${where.join(", ")}): ${states.join(" and ")}; ${sessions}.`;
   });
   for (const problem of addedSeatsOf(config).problems) lines.push(`A seat of config.json is left out: ${problem} (README, "Seats").`);
+  const seats = seatsOf(config);
+  const states = seatStates(dir, Date.now());
+  for (const [name, differences] of seatDifferences(dir, seats, env, config.folder)) {
+    if (differences.length === 0) continue;
+    const words = differences.map((one) => `${DIFFER_WORDS[one.kind]}: ${one.words}`).join("; ");
+    const seat = seats.find((one) => one.name === name);
+    const ways = seatMatchWays(
+      differences.map((one) => one.kind),
+      seatFileChecks(seat, env, config.folder),
+      initBeforeFiles(states.get(name), seat),
+    );
+    lines.push(`Seat ${name} differs from default: ${words}. ${matchWords(seat.configDir, ways, config.folder)}`);
+  }
   return lines;
 }
 
@@ -1701,9 +1811,10 @@ function claudeAccount(file) {
 // Refuses the seat `name` with the folder `configDir` for the machine of `config` (add-seat, README "Seats"): a name
 // that is not a seat's or that is taken, a machine with MAX_ADDED_SEATS added seats, a folder that is not an absolute
 // path of a folder or that is another seat's, a folder with no Claude sign-in, and a sign-in of the same account as
-// another seat's (two seats of one account share one limit). `env` gives the default login's folder. Claude Code keeps
-// a sign-in under the folder's path exactly as typed, so the refusal of a path that is not absolute, or that ends with
-// "/", says to sign in again with the path in its one form.
+// another seat's (two seats of one account share one limit), and the default login's own folder, a folder inside it or
+// one that holds it (add-seat would move or change its files). `env` gives the default login's folder. Claude Code
+// keeps a sign-in under the folder's path exactly as typed, so the refusal of a path that is not absolute, or that ends
+// with "/", says to sign in again with the path in its one form.
 function checkNewSeat(config, name, configDir, env) {
   if (name === DEFAULT_SEAT) fail(`The seat "${DEFAULT_SEAT}" is the machine's own Claude login. Give the seat another name.`);
   if (!SEAT_NAME.test(name)) fail('--name must be 1 to 32 letters, digits, ".", "_" or "-".');
@@ -1725,6 +1836,14 @@ function checkNewSeat(config, name, configDir, env) {
     );
   }
   if (!existsSync(configDir) || !statSync(configDir).isDirectory()) fail(`--config-dir must be a folder: ${configDir} is not one.`);
+  // By device and inode (holdsPath), not by the paths: on macOS another case of the path, or a firmlink, is the same
+  // folder.
+  const defaultDir = defaultConfigDir(env);
+  if (holdsPath(configDir, defaultDir) || holdsPath(defaultDir, configDir)) {
+    fail(
+      `${configDir} is the folder of the default login (the seat "${DEFAULT_SEAT}"), a folder inside it or a folder that holds it. Give the seat a folder of its own, out of the default login's, signed in as another account of the plan (README, "Seats").`,
+    );
+  }
   const sameFolder = seats.find((seat) => seat.configDir === configDir);
   if (sameFolder !== undefined) fail(`${configDir} is the folder of the seat "${sameFolder.name}" already.`);
   const account = claudeAccount(seatClaudeFile(configDir, env));
@@ -1749,9 +1868,66 @@ function windowLines(limits) {
     .join("; ");
 }
 
-// The files and folders of a Claude config folder that a session reads from its own folder only: a session on an added
-// seat does not get those of the default login (README, "Seats").
-const USER_FILES = ["settings.json", "CLAUDE.md", "rules", "skills", "agents", "commands"];
+// The first free name for a seat's own item `path` that add-seat moves aside: `<item>.before-seat`, else
+// `<item>.before-seat-2`, `-3`, and so on.
+function movedAsideName(path) {
+  const first = `${path}.before-seat`;
+  if (lstatSync(first, { throwIfNoEntry: false }) === undefined) return first;
+  for (let n = 2; ; n += 1) {
+    const next = `${first}-${n}`;
+    if (lstatSync(next, { throwIfNoEntry: false }) === undefined) return next;
+  }
+}
+
+// Makes the seat folder `seatDir` match the default login's folder `defaultDir` (README, "Seats"): for each item of
+// seatItemStates that the default login has, a seat that has its own item gets it moved aside (movedAsideName), with
+// one printed line each, and a seat that lacks it gets the import file (CLAUDE.md) or a symbolic link to the default
+// login's item. An item that matches stays, so a second run changes nothing. An item of the seat that the default
+// login's is a link to, or into, stays too, with one printed line: a move would break the default login's. A
+// settings.json that gives a Claude credential is not linked (a link of an earlier add-seat goes), with one printed
+// line. Nothing in `defaultDir` changes. Returns the items that match now (`matched`) and the items that still differ
+// (`left`: the ones that the default login's links into, and such a settings.json), in seatItemStates' order.
+function matchSeatFiles(defaultDir, seatDir, print) {
+  const matched = [];
+  const left = [];
+  for (const one of seatItemStates(defaultDir, seatDir)) {
+    const { item, state } = one;
+    if (state === "absent") continue;
+    const path = join(seatDir, item);
+    if (state === "credential") {
+      // A link to the default login's is only the seat's entry: its removal changes nothing in the default login's.
+      if (one.linked) rmSync(path);
+      const kept = lstatSync(path, { throwIfNoEntry: false }) === undefined ? `has no ${item}` : `keeps its own ${item}`;
+      print(
+        `The seat ${kept}: the default login's gives a Claude credential (${one.credentials.join(", ")}), which wins over the seat's own sign-in, so a session on the seat would run on the default login's credential. To link it, take those out of the default login's ${item}, then run remove-seat and add-seat again (README, "Seats").`,
+      );
+      left.push(item);
+      continue;
+    }
+    if (state === "shared") {
+      print(`The default login's ${item} is a link to this seat's own (${path}): both read the same, so add-seat leaves it as it is.`);
+      continue;
+    }
+    if (state === "inside") {
+      print(
+        `Left the seat's own ${item} (${path}) as it is: the default login's ${item} is a link to a place inside it, which a move would break. To make the seat match, give the default login a ${item} of its own in place of that link, then run remove-seat and add-seat again (README, "Seats").`,
+      );
+      left.push(item);
+      continue;
+    }
+    if (state === "own") {
+      const aside = movedAsideName(path);
+      renameSync(path, aside);
+      print(`Moved the seat's own ${item} aside to ${aside}: the seat now uses the default login's.`);
+    }
+    if (state !== "matches") {
+      if (item === "CLAUDE.md") writeFileSync(path, `${importLine(defaultDir)}\n`, { mode: 0o600 });
+      else symlinkSync(join(defaultDir, item), path);
+    }
+    matched.push(item);
+  }
+  return { matched, left };
+}
 
 // Refuses the seat `seat` when the machine's `claude` (with `env`) finds no Claude sign-in in its folder as typed
 // (readSignIn). When the check cannot say (for example an older Claude Code with no `claude auth status`), it refuses
@@ -1769,12 +1945,13 @@ async function checkSignIn(config, seat, env, print = null) {
   }
 }
 
-// `add-seat` (README, "Seats"): adds the Claude login of the folder `configDir` to the machine as the seat `name`, after
-// checkNewSeat and checkSignIn. It reads the seat's plan usage once and says what the seat lacks next to the default
-// login: a Chrome pairing, user MCP servers (by name only) and the user files of USER_FILES; none of these refuses it.
-// config.json is read again, and both checks run again, right before the write (the read of the usage can take 90
-// seconds), and every other key stays. The dispatcher and the helper take the seat at their next tick and round, also
-// while the service runs.
+// `add-seat` (README, "Seats"): adds the Claude login of the folder `configDir` to the machine as the seat `name`,
+// after checkNewSeat and checkSignIn. It reads the seat's plan usage once and says what the seat lacks next to the
+// default login: a Chrome pairing and user MCP servers (by name only); none of these refuses it. It then makes the
+// seat's files match the default login's (matchSeatFiles), and says how to make its Claude Code trust the workspace
+// folder when the default login's does and its own does not. config.json is read again, and both checks run again,
+// right before the write (the read of the usage can take 90 seconds), and every other key stays. The dispatcher and the
+// helper take the seat at their next tick and round, also while the service runs.
 export async function addSeat({ machine, name, configDir }, env, print = console.log) {
   const config = setupConfig(machine, env);
   const dir = serviceDir(env, machine);
@@ -1808,11 +1985,22 @@ export async function addSeat({ machine, name, configDir }, env, print = console
       `The default login has user MCP servers that this seat lacks: ${missing.join(", ")}. See each one with claude mcp get <name>, add it with CLAUDE_CONFIG_DIR=${shellQuote(configDir)} claude mcp add-json --scope user <name> '<json>', then sign in to it with /mcp in CLAUDE_CONFIG_DIR=${shellQuote(configDir)} claude (README, "Seats").`,
     );
   }
-  const defaultDir = env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
-  const lacking = USER_FILES.filter((file) => existsSync(join(defaultDir, file)) && !existsSync(join(configDir, file)));
-  if (lacking.length > 0) {
+  const defaultDir = defaultConfigDir(env);
+  const { matched, left } = matchSeatFiles(defaultDir, configDir, print);
+  if (matched.length > 0) {
+    const linked = matched.filter((item) => item !== "CLAUDE.md");
+    const parts = [];
+    if (linked.length > 0) parts.push(`links ${linked.join(", ")} to the default login's (${defaultDir})`);
+    if (matched.includes("CLAUDE.md")) parts.push("its CLAUDE.md imports the default login's");
+    const except = left.length === 0 ? "" : `, except its ${left.join(", ")} (above)`;
     print(
-      `The default login has user files that this seat lacks: ${lacking.join(", ")}. Link or copy each one from ${defaultDir} to ${configDir}, for example: ln -s ${shellQuote(join(defaultDir, lacking[0]))} ${shellQuote(join(configDir, lacking[0]))} (README, "Seats").`,
+      `The seat ${parts.join(", and ")}: its sessions read the same instructions, settings, skills, agents, commands, output styles, plugins and memory as the default login's, of each that the default login has${except}.`,
+    );
+  }
+  const trust = seatFileChecks(seat, env, config.folder).trust;
+  if (trust.default && !trust.seat) {
+    print(
+      `Its Claude Code does not trust the workspace folder, as the default login's does, so its sessions run without the repository's trusted settings (its permissions.allow and additionalDirectories, and the hooks of its project subagents). In ${config.folder}, run CLAUDE_CONFIG_DIR=${shellQuote(configDir)} claude --chrome, accept the trust question, choose the seat's Chrome with /chrome, then /exit (README, "Seats").`,
     );
   }
 
@@ -1823,7 +2011,7 @@ export async function addSeat({ machine, name, configDir }, env, print = console
   now.seats = [...listedSeats(now), seat];
   writeConfig(dir, now);
   print(
-    `Added the seat "${name}" (${configDir}) to the context agent "${machine}". The dispatcher starts a session on it when the seats before it have no room, from its next tick: no stop and start is needed. Doable shows the name "${name}" to your organization's members and to the Doable team (Settings > Context agent).`,
+    `Added the seat "${name}" (${configDir}) to the context agent "${machine}". From its next tick, the dispatcher spreads the sessions over it and the other seats with room: no stop and start is needed. Doable shows the name "${name}" to your organization's members and to the Doable team (Settings > Context agent).`,
   );
 }
 
