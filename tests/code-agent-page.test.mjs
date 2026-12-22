@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import { runInNewContext } from "node:vm";
 
 import {
   DEFAULT_PORT,
+  MachineData,
   PageData,
   SessionLogs,
   maskSecrets,
@@ -17,6 +18,7 @@ import {
   pageView,
   startPageServer,
 } from "../plugins/doable-code-context/scripts/code-agent-page.mjs";
+import { DIFFER_WORDS } from "../plugins/doable-code-context/scripts/code-agent-seats.mjs";
 import { ServiceHelper, saveResult, saveService } from "../plugins/doable-code-context/scripts/code-agent-service-checks.mjs";
 import { parseArgs, serviceDir } from "../plugins/doable-code-context/scripts/code-agent-service.mjs";
 
@@ -3041,4 +3043,133 @@ test("/data.json gives what dispatcher.json says, and the header shows the dispa
   writeFileSync(join(m.dir, "stopped"), "now\n");
   assert.equal((await data()).dispatcher.state, "doable_calls_fail");
   assert.equal(rowOf(await scriptPage(t, m)), null);
+});
+
+test("a session that the dispatcher started on an added seat shows that seat in its facts; a session on default, or of a marker with no seat, shows none", async (t) => {
+  const seatOf = (fields) => {
+    const m = machine(t);
+    turnOn(t, m);
+    const log = new Log();
+    marker(log, "d-1", { work: "request", request_id: "CA-AAAAA1", why: "new", start: 1, ...fields });
+    log.init("d-1").update({ request_id: "CA-AAAAA1" }, task("CA-AAAAA1"));
+    writeFileSync(join(m.dir, "session.jsonl"), log.text());
+    return { m, seat: routes(m).current.seat };
+  };
+  const added = seatOf({ seat: "b" });
+  assert.equal(added.seat, "b");
+  // Contrast: default, a marker of plugin 0.8.6 (no seat), and a seat that is no seat's name.
+  for (const fields of [{ seat: "default" }, {}, { seat: "../x" }, { seat: 7 }]) assert.equal(seatOf(fields).seat, null, JSON.stringify(fields));
+  // The Sessions tab: the opened session's facts name the seat.
+  const page = await scriptPage(t, added.m);
+  buttonOf(page.parts.content, "Sessions1").click();
+  await page.idle();
+  headOf(byKey(page, "session:d-1")).click();
+  await page.idle();
+  assert.equal(factOf(byKey(page, "session:d-1"), "Seat"), "b");
+});
+
+test("an added seat that differs from default gets an item that needs attention and the kinds in words in its sessions' Seat fact; a seat that matches gets neither", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  // The default login of this test (never the developer's own) has a settings.json. Seat b lacks it; seat c links it.
+  const defaultDir = join(m.base, "claude-default");
+  mkdirSync(defaultDir);
+  writeFileSync(join(defaultDir, "settings.json"), "{}\n");
+  m.env.CLAUDE_CONFIG_DIR = defaultDir;
+  const [b, c] = ["seat-b", "seat-c"].map((name) => join(m.base, name));
+  for (const folder of [b, c]) mkdirSync(folder);
+  symlinkSync(join(defaultDir, "settings.json"), join(c, "settings.json"));
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, folder: join(m.base, "repos"), seats: [{ name: "b", configDir: b }, { name: "c", configDir: c }] }));
+  const log = new Log();
+  marker(log, "d-1", { work: "request", request_id: "CA-AAAAA1", why: "new", start: 1, seat: "b" });
+  log.init("d-1").update({ request_id: "CA-AAAAA1" }, task("CA-AAAAA1"));
+  writeFileSync(join(m.dir, "session.jsonl"), log.text());
+  const page = await scriptPage(t, m);
+  // The data holds only the kinds: no path of a seat or of the default login.
+  const data = JSON.parse(new MachineData({ machine: m.name, env: m.env, now: CLOCK }).json(null));
+  assert.deepEqual(data.seats, [
+    { name: "b", differs: ["settings"] },
+    { name: "c", differs: [] },
+  ]);
+  assert.ok(!JSON.stringify(data.seats).includes(m.base));
+  assert.notEqual(byKey(page, "attention:seat:b"), undefined);
+  assert.equal(byKey(page, "attention:seat:c"), undefined);
+  buttonOf(page.parts.content, "Sessions1").click();
+  await page.idle();
+  headOf(byKey(page, "session:d-1")).click();
+  await page.idle();
+  const fact = factOf(byKey(page, "session:d-1"), "Seat");
+  assert.ok(fact.split(/[\s(),;:.]+/).includes("b") && fact.includes(DIFFER_WORDS.settings), fact);
+  // Contrast: once b links the settings.json too, neither shows.
+  symlinkSync(join(defaultDir, "settings.json"), join(b, "settings.json"));
+  const matched = await scriptPage(t, m);
+  assert.equal(byKey(matched, "attention:seat:b"), undefined);
+  buttonOf(matched.parts.content, "Sessions1").click();
+  await matched.idle();
+  headOf(byKey(matched, "session:d-1")).click();
+  await matched.idle();
+  assert.equal(factOf(byKey(matched, "session:d-1"), "Seat"), "b");
+});
+
+test("the page's data reads again what differs between the seats at most once a minute: a change shows a minute after the last read", (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  const defaultDir = join(m.base, "claude-default");
+  mkdirSync(defaultDir);
+  writeFileSync(join(defaultDir, "settings.json"), "{}\n");
+  m.env.CLAUDE_CONFIG_DIR = defaultDir;
+  const b = join(m.base, "seat-b");
+  mkdirSync(b);
+  symlinkSync(join(defaultDir, "settings.json"), join(b, "settings.json"));
+  const config = JSON.parse(readFileSync(join(m.dir, "config.json"), "utf8"));
+  writeFileSync(join(m.dir, "config.json"), JSON.stringify({ ...config, folder: join(m.base, "repos"), seats: [{ name: "b", configDir: b }] }));
+  let now = CLOCK();
+  const data = new MachineData({ machine: m.name, env: m.env, now: () => now });
+  const differs = () => JSON.parse(data.json(null)).seats;
+  assert.deepEqual(differs(), [{ name: "b", differs: [] }]);
+  rmSync(join(b, "settings.json"));
+  now += 59 * 1000;
+  assert.deepEqual(differs(), [{ name: "b", differs: [] }]);
+  now += 1000;
+  assert.deepEqual(differs(), [{ name: "b", differs: ["settings"] }]);
+});
+
+test("at the plan limit of every seat, the header's dispatcher row shows the state and the time until which no seat has room", async (t) => {
+  const m = machine(t);
+  turnOn(t, m);
+  writeFileSync(join(m.dir, "session.jsonl"), new Log().init("s-1").wait(null).text());
+  // A process whose command line is the dispatcher's of this machine.
+  const fake = spawn("/bin/bash", ["-c", "sleep 120; true", "bash", "dispatch", "--dir", m.dir], { detached: true, stdio: "ignore" });
+  fake.unref();
+  t.after(() => {
+    try {
+      process.kill(-fake.pid, "SIGTERM");
+    } catch {
+      // It ended already.
+    }
+  });
+  const until = "2026-11-25T15:00:00.000Z";
+  const saved = {
+    format: 1,
+    plugin: "0.9.0",
+    pid: fake.pid,
+    started_at: "2026-11-25T08:59:00.000Z",
+    state: "plan_limit",
+    state_since: "2026-11-25T11:00:00.000Z",
+    state_detail: `until ${until}`,
+    last_wait: { at: "2026-11-25T11:59:30.000Z", status: 200, code_word: null },
+    requests: [],
+    other_work: null,
+    seats: [{ name: "default", plan_limit_until: until, plan_limit_type: "five_hour", sign_in_until: null }],
+    takes_plan_limit: true,
+  };
+  writeFileSync(join(m.dir, "dispatcher.json"), `${JSON.stringify(saved, null, 2)}\n`);
+  const page = await scriptPage(t, m);
+  const row = page.parts.status.childNodes.find((node) => node.textContent.startsWith("Dispatcher:"));
+  const pill = find(row, (node) => node.className?.startsWith("pill"));
+  assert.deepEqual([pill.textContent, pill.className], ["Plan limit", "pill warn"]);
+  // The time shows as a time, not as the detail's words; its full form is the time's title.
+  assert.ok(!row.textContent.includes(saved.state_detail), row.textContent);
+  assert.ok(descendants(row).some((node) => node.title === new Date(until).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" })), row.textContent);
 });

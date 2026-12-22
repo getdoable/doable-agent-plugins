@@ -43,6 +43,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
+import { DEFAULT_SEAT, DIFFER_WORDS, SEAT_NAME } from "./code-agent-seats.mjs";
 import { ServiceHelper, servicesKey, servicesView } from "./code-agent-service-checks.mjs";
 import {
   ANY_DOABLE_KEY,
@@ -50,6 +51,7 @@ import {
   helperRunsLine,
   pageSetting,
   runsDispatcher,
+  seatDifferKinds,
   selfUpdateState,
   serviceDir,
   serviceState,
@@ -576,6 +578,9 @@ function dispatchOf(event) {
     why: textOf(event.why),
     start: Number.isInteger(event.start) ? event.start : null,
     at: textOf(event.at),
+    // The seat that the session runs on (README, "Seats"): a marker of plugin 0.8.6 or older has none, and its session
+    // ran on `default`.
+    seat: typeof event.seat === "string" && SEAT_NAME.test(event.seat) ? event.seat : null,
   };
 }
 
@@ -984,6 +989,8 @@ function sessionView(session, pair, ended, fileTime, mask, n, ref, withSteps) {
     restartAsked: session.restartAsked,
     requests: session.requestIds.length,
     work: workWords(session.dispatch),
+    // Only an added seat: on `default`, the machine's own Claude login, as before seats.
+    seat: session.dispatch !== null && session.dispatch.seat !== DEFAULT_SEAT ? session.dispatch.seat : null,
     failedCalls: session.failedCalls.map((call) => ({ at: call.at, what: call.what, text: cut(mask(call.text ?? ""), REASON_CHARS) })),
     stepCount: session.steps.length + session.stepsLeftOut,
   };
@@ -1455,6 +1462,9 @@ function dispatcherView(dir) {
   return maskAll(view, (text) => maskSecrets(text));
 }
 
+// How often /data.json reads again what differs between the seats (MachineData.seats).
+const SEATS_READ_EVERY_MS = 60 * 1000;
+
 // The data of each session of one machine (README, "Sessions"), made at the first read of that session. The sessions
 // are those of config.json at each read, and a higher one while it still runs after Doable set a lower number: from
 // plugin 0.8.0, the dispatcher's slots, whose folders keep the names of plugin 0.7.0's sessions as the routes' keys.
@@ -1462,6 +1472,19 @@ export class MachineData {
   constructor({ machine, env, now = Date.now, byService = false }) {
     this.options = { machine, env, now, byService };
     this.views = new Map();
+    // The last seatDifferKinds and its time: { at, seats }, or null.
+    this.seatsRead = null;
+  }
+
+  // The kinds in which each added seat differs from `default` (seatDifferKinds), read again at most once a minute: each
+  // read parses each seat's .claude.json and the default login's, which can be large, and each open page asks every 5
+  // seconds.
+  seats() {
+    const now = this.options.now();
+    if (this.seatsRead === null || now - this.seatsRead.at >= SEATS_READ_EVERY_MS || now < this.seatsRead.at) {
+      this.seatsRead = { at: now, seats: seatDifferKinds(this.options.machine, this.options.env) };
+    }
+    return this.seatsRead.seats;
   }
 
   names() {
@@ -1476,13 +1499,14 @@ export class MachineData {
     return this.views.get(session);
   }
 
-  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch) and what
-  // the machine's dispatcher does.
+  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch), what
+  // the machine's dispatcher does, and the kinds in which each added seat differs from `default` (seatDifferKinds).
   json(name) {
     const names = this.names();
     const own = this.of(name, names);
     const sessions = names.map((each) => this.of(each, names).serving());
-    return `{"sessions":${JSON.stringify(sessions)},"dispatcher":${JSON.stringify(dispatcherView(own.dir))},${own.json().slice(1)}`;
+    const seats = this.seats();
+    return `{"sessions":${JSON.stringify(sessions)},"dispatcher":${JSON.stringify(dispatcherView(own.dir))},"seats":${JSON.stringify(seats)},${own.json().slice(1)}`;
   }
 }
 
@@ -1924,6 +1948,8 @@ const PAGE_SIZES = [10, 25, 50];
 const STEP_PAGE = 50;
 const NOW_LINES = 4;
 const EXPIRED = ${JSON.stringify(EXPIRED)};
+// The words of each kind in which an added seat can differ from default (README, "Seats").
+const DIFFER_WORDS = ${JSON.stringify(DIFFER_WORDS)};
 // Where this tab keeps the search's words through a reload (the address does not hold them).
 const SEARCH_KEY = "doable-code-agent-search";
 const TABS = [["requests", "Requests"], ["sessions", "Sessions"], ["log", "Service log"]];
@@ -1964,6 +1990,7 @@ const DISPATCHER = {
   doable_calls_fail: ["Calls to Doable fail", "bad", "Its calls to Doable MCP fail: it tries again, and the sessions go on."],
   drains_for_update: ["Waits to update", "info", "Doable asked for a newer plugin: it takes no new request, and updates when no session runs."],
   waits_for_person: ["Needs a person", "bad", "It cannot go on until a person acts: the Service log tab says what to do. It tries again every 30 minutes."],
+  plan_limit: ["Plan limit", "warn", "No seat of this machine has room. The dispatcher takes no request and starts no session until the time below."],
 };
 // Each status of a request: its pill, its color, and its group of the filter.
 const STATUS = {
@@ -2425,7 +2452,10 @@ function dispatcherRow(data) {
     return add(row, pill("Not running", "bad"), el("span", "state-words", "The start script starts it again, 5 seconds after it ended, or 5 minutes after a run of less than a minute. The Service log tab says why it ended."));
   }
   const [label, tone, words] = DISPATCHER[dispatcher.state] || [dispatcher.state, "muted", ""];
-  add(row, pill(label, tone), el("span", "state-words", words + (dispatcher.detail ? " (" + dispatcher.detail + ")" : "")));
+  // At a plan limit, the detail is the time until which no seat has room: the row shows it as a time.
+  const until = dispatcher.state === "plan_limit" ? /^until (\S+)$/.exec(dispatcher.detail || "") : null;
+  add(row, pill(label, tone), el("span", "state-words", words + (dispatcher.detail && !until ? " (" + dispatcher.detail + ")" : "")));
+  if (until) add(row, add(el("span", "state-words"), el("span", null, "Until "), timeOf(until[1]), el("span", null, ", "), liveTime(until[1], ago)));
   if (dispatcher.since) add(row, add(el("span", "state-words"), el("span", null, "Since "), liveTime(dispatcher.since, ago)));
   return row;
 }
@@ -2551,6 +2581,14 @@ function renderAttention(data) {
     if (!session.doableServers.some((server) => server.status === "connected" || server.status === "pending")) {
       items.push(add(needItem("attention:doable", "bad", "Doable MCP was not connected at the session's start"), el("p", null, doableWords(session.doableServers))));
     }
+  }
+  for (const seat of data.seats) {
+    const differs = seatDiffers(seat.name);
+    if (differs === null) continue;
+    const box = needItem("attention:seat:" + seat.name, "warn", "The seat " + seat.name + " differs from default");
+    add(box, el("p", null, "It differs from default in: " + differs + ". Its sessions may not work as default's do."));
+    add(box, el("p", "note", "On this machine, status shows what differs. README, \"Seats\", says how to make the seat match."));
+    items.push(box);
   }
   if (!items.length) return null;
   const box = attr(el("section", "attention-part"), "aria-label", "Needs attention");
@@ -2881,10 +2919,19 @@ function sessionTone(session) {
   if (how.startsWith("ended at Doable's ask")) return ["Update asked", "warn"];
   return ["Ended", "muted"];
 }
+// The kinds in which the added seat named name differs from default now, in words ("MCP servers, skills"), or null when
+// it does not differ (or is no seat of config.json now). An unknown kind shows with "_" as a space.
+function seatDiffers(name) {
+  const seat = (got.data.seats || []).find((each) => each.name === name);
+  if (!seat || !seat.differs.length) return null;
+  return seat.differs.map((kind) => DIFFER_WORDS[kind] || kind.split("_").join(" ")).join(", ");
+}
 function sessionFacts(session) {
+  const differs = session.seat === null ? null : seatDiffers(session.seat);
   return facts([
     ["Started", session.startKnown ? when(session.startedAt) : when(session.startedAt) + " (its start is not in the logs)"],
     ["Work", session.work],
+    ["Seat", differs === null ? session.seat : session.seat + " (differs from default now in: " + differs + ")"],
     ["Last activity", when(session.lastActivity)],
     ["Doable MCP at its start", doableWords(session.doableServers)],
     ["Model", session.model],

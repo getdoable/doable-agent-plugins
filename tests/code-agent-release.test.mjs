@@ -515,3 +515,23 @@ test('the release verifier refuses a skill without the rules of a session that t
     assert.ok(renamed.stderr.includes('the words by which the Skill knows such a session; found 2'), renamed.stderr);
   });
 });
+
+test('each version file of the release names the version of plugin.json, so that a release bump leaves none behind', () => {
+  const read = (path) => readFileSync(join(root, path), 'utf8');
+  const version = JSON.parse(read('plugins/doable-code-context/.claude-plugin/plugin.json')).version;
+  const named = {
+    'package.json': JSON.parse(read('package.json')).version,
+    'plugins/doable-code-context/.codex-plugin/plugin.json': JSON.parse(read('plugins/doable-code-context/.codex-plugin/plugin.json')).version,
+    'plugins/doable-code-context/.cursor-plugin/plugin.json': JSON.parse(read('plugins/doable-code-context/.cursor-plugin/plugin.json')).version,
+    'plugins/doable-code-context/.mcp.json': JSON.parse(read('plugins/doable-code-context/.mcp.json')).mcpServers.doable.headers['X-Doable-Plugin-Version'],
+    'plugins/doable-code-context/scripts/doable-code-context.mjs': /version: "([^"]+)"/.exec(read('plugins/doable-code-context/scripts/doable-code-context.mjs'))?.[1],
+    'scripts/verify-release.mjs': /version: "([^"]+)"/.exec(read('scripts/verify-release.mjs'))?.[1],
+    // The README's table of plugins, and the header's example; PRIVACY's example of the header.
+    'README.md table': /^\| `doable-code-context` \| `([^`]+)` \|/m.exec(read('README.md'))?.[1],
+    'README.md example': /`X-Doable-Plugin-Version` header \(for example `([^`]+)`\)/.exec(read('README.md'))?.[1],
+    'PRIVACY.md example': /\(`X-Doable-Plugin-Version`, for example `([^`]+)`\)/.exec(read('PRIVACY.md'))?.[1],
+  };
+  assert.deepEqual(named, Object.fromEntries(Object.keys(named).map((path) => [path, version])));
+  // The changelog has an entry for the release.
+  assert.match(read('CHANGELOG.md'), new RegExp(`^## \\[${version.replaceAll('.', '\\.')}\\] - \\d{4}-\\d\\d-\\d\\d$`, 'm'));
+});

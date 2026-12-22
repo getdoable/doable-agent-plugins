@@ -9,6 +9,85 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.9.0] - 2026-12-21
+
+An Always on machine no longer fails a request at a Claude plan limit, and it can run its sessions on more than one
+Claude login of the organization's plan (seats).
+
+### Added
+
+- Seats (README, "Seats"): `add-seat --machine M --name N --config-dir D` adds the Claude login of the folder D, where a
+  person signed in with `CLAUDE_CONFIG_DIR=D claude auth login`. The machine's own login is the seat `default`; up to 8
+  more. `add-seat` refuses a folder with no sign-in and a folder whose account is another seat's (two seats of one
+  account share one limit). It runs `claude auth status` on the folder as typed and refuses it when Claude Code finds no
+  sign-in there: Claude Code keeps a sign-in under the folder's path exactly as typed, so a sign-in made with another
+  form of the path (a "/" at its end, a relative path) does not count. An older Claude Code with no `claude auth status`
+  cannot check it: `add-seat` says so and goes on. It refuses the default login's own folder (by device and inode, so
+  also another case of its path on macOS, or a firmlink), a folder inside it and one that holds it. It reads the seat's
+  plan usage once, and says when the seat has no chosen Chrome and which user MCP servers of the default login it lacks.
+  `remove-seat` takes a seat out. Both work while the service runs. `setup` keeps the seats.
+- Seats match (README, "Seats"): `add-seat` makes the seat's files match the default login's. The seat's `CLAUDE.md`
+  becomes one line that imports the default login's, and `rules`, `settings.json`, `skills`, `agents`, `commands`,
+  `output-styles`, `plugins` and `projects` (the memory) become links to the default login's, for each that the default
+  login has. A file or folder of the seat's own moves aside to `<item>.before-seat` (`-2`, `-3`, ... when that name is
+  taken), except one that the default login's item is a link to or into, which stays. A default `settings.json` that
+  gives a Claude credential (`apiKeyHelper`, or a credential variable in its `env`) is not linked, and a link of an
+  earlier `add-seat` goes: the seat keeps its own or none, and differs in its settings until the credential is out of
+  it. It changes nothing in the default login's folder, and a second `add-seat` of the seat (`remove-seat`, then
+  `add-seat`) changes nothing that matches already. When the default login's Claude Code trusts the workspace folder (or
+  a folder above it) and the seat's does not, it says that the seat's sessions run without the repository's trusted
+  settings, and gives the command to run there. A file that cannot be read (no read permission, a folder in its place)
+  counts as one with nothing in it for the seat: a seat's `CLAUDE.md` as the seat's own, the default login's
+  `settings.json` as one with no credential, and a `.claude.json` as one that trusts no folder. So one seat's bad file
+  does not stop the helper's report, the page or `status`.
+- The dispatcher spreads the sessions over the seats with room. A seat that the helper's last read (in the last 30
+  minutes) shows used up, at 100% of the current session or of the week of all models, comes after each other seat with
+  room whose use is below 100% or not known; then the seat with the fewest sessions that run now (the capability summary
+  and service work count on `default`), then the one with the most room left in its plan as that read gives it (its
+  windows of all models), then the one that waited longest since a session last started on it (any session; so the seats
+  take turns while their use is the same or not known; these times are kept in the dispatcher's memory only, and each
+  start of the dispatcher starts the turns again), then the order of config.json (`default` first). A week of one model
+  (for example "Sonnet only") counts in neither: a seat whose week of one model is full can still run sessions on the
+  other models, and a session that ends at that limit marks the seat as any plan limit does. So each seat's Chrome
+  profile must stay signed in to the sites that the sessions use. A session that ends at its seat's plan limit does not
+  count among the 3 of its request: no session starts on that seat until the limit's reset, and the request waits for
+  another seat. When no seat has room, the dispatcher's state is `plan_limit`: it takes no request and starts no session
+  until the first seat has room, and its waits and holds send that time to Doable
+  (`X-Doable-Code-Agent-Plan-Limit-Until`) while Doable says that it takes it; until a wait's answer says whether it
+  does, one wait carries it to find out (again 30 minutes after Doable refused it). When a seat has room again before
+  that time, one wait tells Doable within 30 seconds, also while every slot is busy. On a machine with added seats, a
+  seat whose sign-in does not work is held for 30 minutes.
+- The capability summary and the service work run only on `default`.
+- `status` shows one line for each seat (its folder, "no browser", its state, its sessions), and the seat of each
+  slot's session on a machine with added seats. The page shows the `plan_limit` state with its time, and the seat of
+  a session on an added seat. `setup` and `start` say when every seat is at its limit.
+- What differs between an added seat and `default` (README, "Seats"): its files now (each item of the matching that is
+  missing or the seat's own, and the trust of the workspace folder), and the init line of its last session next to
+  `default`'s (MCP servers and their states, plugins and their versions, skills, agents, output style, model, and
+  whether it has Claude in Chrome). `dispatcher.json` keeps a short form of each seat's last init line (`init`).
+  `service.log` says it when the init differences of a seat change, `status` gives one line for each seat that
+  differs, with how to make it match (once its files and its trust match, a skill, a plugin or the model that still
+  differs comes from the seat's Claude account, and `status` says what to change on claude.ai or in the default
+  login's `settings.json`), and the page shows an item that needs attention and the kinds in the session's Seat fact.
+- The helper reads the plan usage of each seat while Doable takes the plan usage (the dispatcher uses the reads to
+  choose a seat), and its report adds `claude_usage.seats` (each seat's name, windows, plan-limit time, whether it
+  needs a sign-in, and `differs`: the kinds in which it differs from `default`, never a name, a path or a value; never
+  its account) while Doable says that it takes it. `usage.jsonl` lines hold the seat.
+
+### Known limits
+
+- The dispatcher learns of a seat's plan limit only when a session ends at it, and the helper's reads of the plan
+  usage are up to 10 minutes old. A limit of the whole organization (a spend limit, credits) holds no seat. Nothing
+  signs a seat in again: a person must, about every 30 days.
+- The init differences are those of each seat's last session: a plugin that a development folder (`--plugin-dir`) gives
+  in place of an installed one can show as a difference until the next session. A server that still connects (`pending`)
+  or could not connect (`failed`) at either session's start counts as no difference of its state, since the two starts
+  can be hours apart: a server that fails at each start of one seat only does not show. A server that one of them lacks,
+  or another state (`needs-auth`), still counts. When that session started before the seat's items last changed,
+  `status` says that the next session shows whether it still differs, in place of the account's or the model's way; a
+  change of the seat's trust alone does not count as such a change. User MCP servers and the sign-ins of the connectors
+  are not linked: a person adds them on each seat.
+
 ## [0.8.6] - 2026-12-17
 
 A request that Doable no longer holds is dropped at once, and the machine takes new requests again right away.

@@ -12,10 +12,22 @@
 // request's state: its id, its status, the machine that holds it and whether a person cancelled it. The request's text
 // never reaches the dispatcher: each session reads it with update_code_agent_request.
 //
+// The seats (code-agent-seats.mjs, README "Seats"): each session runs on one Claude login of the plan, spread over the
+// seats with room (chooseSeat): a seat that the helper's last read of its usage (service-state.json) shows used up
+// comes after the others; then the seat with the fewest sessions that run now, then the one with the most room left by
+// that read, then the one with the longest time since a session last started on it (so the seats take turns), then the
+// first in the order `default`, then the added seats of config.json. A session that ends at its seat's plan limit marks
+// that seat until its reset and does not count as one of its request's starts; the request gets another seat with room.
+// While no seat has room and one is at its plan limit, no session starts and no request is taken, and the waits and the
+// holds of the requests that wait for a seat tell Doable until when (when Doable says that it takes it; while that is
+// not known, one wait carries the time and its answer says). When a seat has room again before that time, one wait with
+// no time tells Doable.
+//
 // The files in the machine's folder:
 // - dispatcher.json: what the dispatcher does now, for `status`, setup, start and the page, and for the next dispatcher
 //   (it takes over the sessions that still run). Format 1, written by a rename, readable only by its owner. It never
-//   holds a request's text or the key.
+//   holds a request's text or the key. For each seat, it also keeps the digest of the init line of the seat's last
+//   session (initDigest), which `status`, the page and the helper compare with `default`'s.
 // - requests/<id>/notes.md: written by the sessions of the request; the next session of the request reads it. The
 //   dispatcher makes the folder and deletes it when the request leaves dispatcher.json.
 // - service-work.json: Doable's service work, as it came, for the service session.
@@ -62,7 +74,8 @@ import {
   sessionsOf,
   writeConfig,
 } from "./code-agent-service.mjs";
-import { USAGE_FILE, sessionTokens, usageWith } from "./code-agent-usage.mjs";
+import { DEFAULT_SEAT, DIFFER_WORDS, addedSeatsOf, chooseSeat, initDifferences, initDigest, mergedDifferences, seatEnv, seatUse, windowWords } from "./code-agent-seats.mjs";
+import { USAGE_FILE, sessionEndOf, sessionTokens, usageWith } from "./code-agent-usage.mjs";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -108,6 +121,20 @@ const CAPABILITIES_CHARS = 600;
 const INIT_READ_BYTES = 1024 * 1024;
 // How much of the end of an ended session's output the dispatcher reads for its newest result event.
 const TOKENS_READ_BYTES = 4 * 1024 * 1024;
+// A seat whose session ended at its plan limit gets no session until the reset and one minute more (Claude Code rounds
+// the reset to the minute), or for one hour when the end gave no reset in the future.
+const RESET_MARGIN_MS = 60 * 1000;
+const UNKNOWN_RESET_MS = 3600 * 1000;
+// A reset more than 8 days ahead (longer than the longest window, a week) is not one in epoch seconds: no reset.
+const MAX_RESET_AHEAD_MS = 8 * 24 * 3600 * 1000;
+// A seat whose sign-in does not work gets no session for 30 minutes (only on a machine with added seats).
+const SIGN_IN_HOLD_MS = 1800 * 1000;
+// While every seat is at its plan limit and Doable takes the plan-limit time, a wait opens at most every 30 seconds.
+const PLAN_LIMIT_WAIT_EVERY_MS = 30 * 1000;
+// After a 422 to a call that carried the plan-limit time, the next wait that carries it goes 30 minutes later.
+const PLAN_LIMIT_TRY_AGAIN_MS = 1800 * 1000;
+// A sign-in failure's text in service.log: at most this many characters.
+const END_TEXT_CHARS = 200;
 
 // A request id as Doable gives it: it names a folder of the machine.
 const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
@@ -115,6 +142,8 @@ const REQUEST_ID = /^CA-[0-9A-HJKMNP-TV-Z]{6}$/;
 const PLUGIN_UPDATE_TOOL = `${PLUGIN_TOOLS}update_code_agent_request`;
 const FORMAT = 1;
 const DISPATCHER_FILE = "dispatcher.json";
+// The helper's file (code-agent-service-checks.mjs): its last read of each seat's plan usage.
+const SERVICE_STATE_FILE = "service-state.json";
 const CAPABILITIES_FILE = "capabilities.txt";
 const SERVICE_WORK_FILE = "service-work.json";
 const REQUESTS_DIR = "requests";
@@ -192,6 +221,13 @@ function codeWordOf(json) {
   return /^([A-Za-z0-9_]+)(?::|$)/.exec(detail)?.[1] ?? null;
 }
 
+// Whether a 422 refuses the plan-limit time: Doable MCP's own refusal of the header (its code word plan_limit_invalid),
+// or a Doable from before the time, which refuses the field plan_limit_until that Doable MCP sends it. A 422 for another
+// reason, such as the refusal of a capability summary that went in the same wait, is not one.
+function planLimitRefused(json) {
+  return codeWordOf(json) === "plan_limit_invalid" || (typeof json?.detail === "string" && json.detail.includes("plan_limit_until"));
+}
+
 function detailOf(json) {
   const detail = json?.detail;
   if (typeof detail !== "string") return "no reason";
@@ -224,17 +260,19 @@ export const realClock = {
 // The real calls to Doable MCP for the machine of `dir`, with the organization API key of `env` (the start script reads
 // it from the env file). Each call returns { status, json, why }: the HTTP status and the answer's JSON (null when it is
 // not JSON), or status null and why when Doable MCP gave no answer. The effort header is sent only with an effort (a
-// Claude Code with no --effort sends none), and the sessions header only by a wait.
+// Claude Code with no --effort sends none), the sessions header only by a wait, and the plan-limit header (the time
+// until which every seat of the machine is at its plan limit, ISO 8601 in UTC) only by a wait or a hold that gets one.
 export function doableClient({ dir, env }) {
   const config = machineConfig(dir);
   const target = reportTarget(config.pluginDir || PLUGIN_ROOT);
   const origin = new URL(target.url).origin;
   const key = env.DOABLE_API_KEY;
   if (!key) fail("DOABLE_API_KEY is not set in the dispatcher's environment: the start script reads it from the machine's env file.");
-  async function post(path, body, limitMs, effort, sessions = null) {
+  async function post(path, body, limitMs, effort, sessions = null, planLimitUntil = null) {
     const headers = { Authorization: `Bearer ${key}`, "X-Doable-Machine": config.machine, "X-Doable-Plugin-Version": target.version };
     if (effort) headers["X-Doable-Code-Agent-Effort"] = effort;
     if (sessions !== null) headers["X-Doable-Code-Agent-Sessions"] = String(sessions);
+    if (planLimitUntil !== null) headers["X-Doable-Code-Agent-Plan-Limit-Until"] = planLimitUntil;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     let response;
     let text;
@@ -257,9 +295,9 @@ export function doableClient({ dir, env }) {
     return { status: response.status, json: parseJson(text), why: null };
   }
   return {
-    wait: ({ waitSeconds, capabilities, effort, sessions }) =>
-      post("/code-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort, sessions),
-    hold: (requestId, { effort }) => post(`/code-agent/requests/${requestId}/hold`, undefined, CALL_LIMIT_MS, effort),
+    wait: ({ waitSeconds, capabilities, effort, sessions, planLimitUntil = null }) =>
+      post("/code-agent/wait", capabilities ? { wait_seconds: waitSeconds, capabilities } : { wait_seconds: waitSeconds }, WAIT_LIMIT_MS, effort, sessions, planLimitUntil),
+    hold: (requestId, { effort, planLimitUntil = null }) => post(`/code-agent/requests/${requestId}/hold`, undefined, CALL_LIMIT_MS, effort, null, planLimitUntil),
     failed: (requestId, summary, { effort }) => post(`/code-agent/requests/${requestId}/failed`, { summary }, CALL_LIMIT_MS, effort),
   };
 }
@@ -350,6 +388,27 @@ class Dispatcher {
     // The effort of config.json, and what session-effort made of it (a level, the machine's own setting, or a Claude
     // Code with no --effort).
     this.effortCache = null;
+    // Each seat's state, by its name: { planLimitUntil, planLimitType, signInUntil } (times in ms, or null), `init`,
+    // the digest of the init line of its last session with its time ({ at, digest }, or null), and `lastStartAt`, the
+    // time of the last session start on it since this dispatcher's start (ms, or null; kept in memory only, for the
+    // seat choice's turns). Only the seats of config.json keep one.
+    this.seatStates = new Map();
+    // What differs between the init line of each added seat's last session and `default`'s, by the seat's name, as
+    // service.log said it last (the words, "" when nothing differs).
+    this.initDiffers = new Map();
+    // Whether service.log said that service-state.json is not valid JSON, since its last read that worked.
+    this.useProblem = false;
+    // The words of the seats of config.json that the dispatcher leaves out, as service.log has them.
+    this.seatProblems = "";
+    // Whether Doable takes the plan-limit time: true or false as its last wait answer said, or null while that is not
+    // known (no answer yet, or a 422 to a call that carried the time since). While it is not known, a wait at a plan
+    // limit carries the time to find out: at once, and 30 minutes after a 422 (`planLimitTryAt`, 0 when no 422 came).
+    this.takesPlanLimit = null;
+    this.planLimitTryAt = 0;
+    // The plan-limit time (ms) that Doable holds for the machine: the time that the last wait or hold that carried one
+    // gave it, with a 200. A wait with no time clears it at Doable, and a hold does not (DESIGN 1.5): so while it is
+    // ahead and a seat has room, one wait goes, also with no free slot.
+    this.planLimitAtDoable = null;
     this.exitCode = null;
     this.written = null;
   }
@@ -426,13 +485,26 @@ class Dispatcher {
     this.startedAt = this.now();
     this.line(`the dispatcher starts (plugin ${this.version}, process ${process.pid}, ${this.slots} slot${this.slots === 1 ? "" : "s"}).`);
     const saved = this.readFile();
+    // The seats' states first: an end found below can only make a seat's mark later.
+    this.restoreSeats(saved?.seats ?? []);
+    // What differs from `default` in the restored init lines was said already: service.log says only a change.
+    this.initDiffersChanged({ quiet: true });
+    // A dispatcher.json of plugin 0.8.6, or none, does not say whether Doable takes the plan-limit time: not known.
+    const takes = saved?.takes_plan_limit;
+    this.takesPlanLimit = typeof takes === "boolean" ? takes : null;
+    // Doable can still hold a plan-limit time that the dispatcher before this one sent: the latest of the seats'.
+    const limits = [...this.seatStates.values()].map((state) => state.planLimitUntil ?? 0).filter((until) => until > this.now());
+    if (this.takesPlanLimit === true && limits.length > 0) this.planLimitAtDoable = Math.max(...limits);
     for (const record of saved?.requests ?? []) {
       if (!REQUEST_ID.test(record.request_id)) fail(`${join(this.dir, DISPATCHER_FILE)} holds a request id that is not Doable's: ${JSON.stringify(String(record.request_id).slice(0, 40))}.`);
+      const withSession = ["starting", "running", "stopping"].includes(record.state);
       const entry = {
         request_id: record.request_id,
         state: record.state,
         session: record.session,
         session_id: record.session_id,
+        // An entry of plugin 0.8.6 has no seat: its session ran on the machine's own login.
+        seat: record.seat ?? (withSession ? DEFAULT_SEAT : null),
         pid: record.pid,
         starts: record.starts,
         why: record.why,
@@ -442,7 +514,7 @@ class Dispatcher {
         ...this.freshEntryState(),
       };
       this.entries.set(entry.request_id, entry);
-      if (["starting", "running", "stopping"].includes(entry.state) && entry.session_id) {
+      if (withSession && entry.session_id) {
         const pid = entry.pid !== null && runsSession(entry.pid, entry.session_id) ? entry.pid : findSession(entry.session_id);
         if (pid !== null) {
           this.adopt(entry, pid);
@@ -454,14 +526,14 @@ class Dispatcher {
           if (entry.state === "stopping") entry.stoppingSince = this.now();
         } else {
           // Its session ended while no dispatcher ran (or never started): handled as an end, with no exit code.
-          this.keepTokens(entry);
+          const { uncounted } = this.endOnSeat(entry.seat, this.sessionOver(entry));
           if (entry.state === "stopping") this.removeEntry(entry);
           else {
             if (entry.state === "running") this.slotLine(entry.session, "the serving session ended, exit code not known");
-            this.sessionEnded(entry, { failedStart: false });
+            this.sessionEnded(entry, { failedStart: false, uncounted });
           }
         }
-      } else if (["starting", "running", "stopping"].includes(entry.state)) {
+      } else if (withSession) {
         this.sessionEnded(entry, { failedStart: false });
       } else if (entry.state === "waits_for_slot" && entry.starts >= MAX_STARTS) {
         // Its last session ended, and the dispatcher before this one ended before Doable took the failed call (for
@@ -472,11 +544,13 @@ class Dispatcher {
     const other = saved?.other_work ?? null;
     if (other !== null && other.session_id) {
       const pid = other.pid !== null && runsSession(other.pid, other.session_id) ? other.pid : findSession(other.session_id);
+      const seat = other.seat ?? DEFAULT_SEAT;
       if (pid !== null) {
-        this.other = { work: other.work, session: other.session, session_id: other.session_id, pid, ...this.freshSessionState(), handle: { pid, adopted: true, sessionId: other.session_id } };
+        this.other = { work: other.work, session: other.session, session_id: other.session_id, pid, seat, ...this.freshSessionState(), handle: { pid, adopted: true, sessionId: other.session_id } };
       } else {
-        this.keepTokens({ ...other, ...this.freshSessionState() });
-        if (other.work === "capability_summary") this.summaryEnded();
+        const { held } = this.endOnSeat(seat, this.sessionOver({ ...other, seat, ...this.freshSessionState() }));
+        // A summary session that its seat's limit or sign-in ended starts again below, once `default` has room.
+        if (other.work === "capability_summary" && !held) this.summaryEnded();
       }
     }
     this.removeLeftNotes();
@@ -566,29 +640,34 @@ class Dispatcher {
       const handle = entry.handle;
       if (handle === null || !this.processEnded(handle)) continue;
       this.slotLine(entry.session, this.endWords(handle));
-      this.keepTokens(entry);
+      const { uncounted } = this.endOnSeat(entry.seat, this.sessionOver(entry));
       if (entry.state === "stopping") {
         this.removeEntry(entry);
         continue;
       }
-      this.sessionEnded(entry, { failedStart: this.now() - entry.startedMs < FAILED_START_MS });
+      this.sessionEnded(entry, { failedStart: this.now() - entry.startedMs < FAILED_START_MS, uncounted });
     }
     if (this.other !== null && this.processEnded(this.other.handle)) {
       this.slotLine(this.other.session, this.endWords(this.other.handle));
-      this.keepTokens(this.other);
+      const { held } = this.endOnSeat(this.other.seat, this.sessionOver(this.other));
       const work = this.other.work;
       this.other = null;
-      if (work === "capability_summary") this.summaryEnded();
+      // A summary session that its seat's limit or sign-in ended starts again once `default` has room.
+      if (work === "capability_summary" && held && this.capabilitiesText() === null) this.summaryPending = true;
+      else if (work === "capability_summary") this.summaryEnded();
     }
   }
 
-  // The line of usage.jsonl for a session that ended (a request's or other work's): the tokens that its own output gives.
-  // A session that gave no count, for example one that was stopped, adds none. Only the end of the output is read: its
-  // newest result event is there, and Node cannot hold an output of more than 512 MB as one text.
-  keepTokens({ session, session_id, outputFrom }) {
+  // A session ended (a request's or other work's): the line of usage.jsonl with the tokens that its own output gives,
+  // and how it ended (sessionEndOf). A session that gave no count, for example one that was stopped, adds no line. Only
+  // the end of the output is read: its newest result event is there, and Node cannot hold an output of more than 512 MB
+  // as one text.
+  sessionOver({ session, session_id, outputFrom, seat }) {
     const log = join(this.slotDir(session), "session.jsonl");
-    const tokens = sessionTokens(outputAfter(log, Math.max(outputFrom, sizeOf(log) - TOKENS_READ_BYTES)), session_id);
-    if (tokens !== null) writeAtomic(join(this.dir, USAGE_FILE), usageWith(this.dir, session_id, tokens, this.now()));
+    const output = outputAfter(log, Math.max(outputFrom, sizeOf(log) - TOKENS_READ_BYTES));
+    const tokens = sessionTokens(output, session_id);
+    if (tokens !== null) writeAtomic(join(this.dir, USAGE_FILE), usageWith(this.dir, session_id, tokens, this.now(), seat));
+    return sessionEndOf(output, session_id);
   }
 
   processEnded(handle) {
@@ -602,15 +681,21 @@ class Dispatcher {
     return `the serving session ended with code ${code}`;
   }
 
-  // A request's session ended (or never started): the request waits for a slot, and the next hold says what follows.
-  sessionEnded(entry, { failedStart }) {
+  // A request's session ended (or never started): the request waits for a slot, and the next hold says what follows. An
+  // end that does not count (`uncounted`: the seat's plan limit, or a sign-in that does not work while another seat can
+  // take the request) gives back its start at once, in the same write of dispatcher.json. A session that the dispatcher
+  // found still `starting` was not counted.
+  sessionEnded(entry, { failedStart, uncounted = false }) {
+    const counted = entry.state !== "starting";
     entry.handle = null;
     entry.pid = null;
     entry.session = null;
     entry.session_id = null;
+    entry.seat = null;
     entry.state = "waits_for_slot";
     if (entry.starts >= 1) entry.why = "again";
-    entry.ended = { failedStart };
+    if (uncounted && counted) entry.starts = Math.max(0, entry.starts - 1);
+    entry.ended = uncounted ? { uncounted: true } : { failedStart };
     entry.nextHoldAt = this.now();
   }
 
@@ -658,6 +743,7 @@ class Dispatcher {
       const event = parseJson(line);
       if (event?.type !== "system" || event.subtype !== "init") continue;
       session.initSeen = true;
+      this.keepInit(session.seat, event);
       const state = pluginServerState(event);
       if (state === "failed") {
         this.line(`${name} in slot ${session.session} could not connect to the plugin's Doable MCP server at its start, so it cannot call Doable. The dispatcher handles its end as the end of any other session.`);
@@ -724,9 +810,14 @@ class Dispatcher {
   // a restart, and a chat's request whose chat did not load comes back to the queue when its lease runs out, for this
   // machine's next wait. Holding it longer keeps its slot, and no wait opens meanwhile: Doable then sees no session of
   // the organization and refuses each new direct ask (409 no_session): 8 minutes of refused asks on 2026-12-16.
+  // The hold of a request that waits for a slot carries the plan-limit time while no seat has room; a hold of a request
+  // whose session runs never carries it.
   async hold(entry) {
-    const answer = await this.call(() => this.doable.hold(entry.request_id, { effort: this.headerEffort() }));
+    const planLimit = entry.state === "waits_for_slot" ? this.planLimitToSend({ forWait: false }) : null;
+    const planLimitUntil = planLimit === null ? null : logTime(planLimit);
+    const answer = await this.call(() => this.doable.hold(entry.request_id, { effort: this.headerEffort(), planLimitUntil }), { withPlanLimit: planLimitUntil !== null });
     if (answer.kind === "blocked" || answer.kind === "failed" || answer.kind === "refused") return;
+    if (answer.kind === "ok" && planLimit !== null) this.planLimitAtDoable = planLimit;
     entry.last_hold_at = iso(this.now());
     if (answer.kind === "not_found") {
       await this.notHeld(entry, `Doable does not hold it any more (${detailOf(answer.json)})`);
@@ -765,10 +856,12 @@ class Dispatcher {
 
   // A session of the request ended, and Doable says that the request is still working: the request gets a new session,
   // or after its last start it ends as failed. A session that ran less than a minute is a failed start: no wait and no
-  // session start for 5 minutes (30 after a request failed on three).
+  // session start for 5 minutes (30 after a request failed on three). An end that does not count (sessionEnded) is
+  // neither: the request waits for another seat with room.
   async endJudged(entry) {
-    const { failedStart } = entry.ended;
+    const { failedStart, uncounted = false } = entry.ended;
     entry.ended = null;
+    if (uncounted) return;
     if (failedStart) entry.failedStarts += 1;
     if (entry.starts >= MAX_STARTS) {
       if (failedStart) this.pauseAfterFailedStart(entry.failedStarts >= MAX_STARTS ? THREE_FAILED_STARTS_PAUSE_MS : FAILED_START_PAUSE_MS);
@@ -822,14 +915,27 @@ class Dispatcher {
   // One call, and what its answer is: ok (200), conflict (409), not_found (a 404 with Doable's detail), refused (401,
   // 403, 422: a person must act), failed (no answer, or another status: tried again after 5, 10, 20, 40, then 60 s), or
   // blocked (no call went out). For the wait (`isWait`), only 200 is an answer, and a 422 to a wait that carried the
-  // capability summary (`withCapabilities`) is Doable's refusal of that summary (capabilities_refused).
-  async call(run, { isWait = false, withCapabilities = false } = {}) {
+  // capability summary (`withCapabilities`) is Doable's refusal of that summary (capabilities_refused). A 422 to a call
+  // that carried the plan-limit time (`withPlanLimit`) and refuses that time (planLimitRefused) is a Doable that does not
+  // take it (an older one, or one rolled back): the holds go without it from now, one wait carries it again 30 minutes
+  // later, and this call goes again 5 seconds later without it. It does not count as a failed call: Doable answered,
+  // and the state stays the plan limit.
+  async call(run, { isWait = false, withCapabilities = false, withPlanLimit = false } = {}) {
     if (this.now() < this.callsBlockedUntil || (this.person?.blocksCalls && this.now() < this.person.until)) return { kind: "blocked" };
     const result = await run();
     const { status, json } = result;
     if (status === 200 && json !== null && typeof json === "object") return this.answered({ kind: "ok", json });
     if (!isWait && status === 409) return this.answered({ kind: "conflict", json });
     if (!isWait && status === 404 && typeof json?.detail === "string") return this.answered({ kind: "not_found", json });
+    if (withPlanLimit && status === 422 && planLimitRefused(json)) {
+      if (this.planLimitTryAt === 0) {
+        this.line(`Doable did not take the plan-limit time (422 ${codeWordOf(json) ?? "with no code word"}): the holds go without it, and one wait carries it again in 30 minutes.`);
+      }
+      this.takesPlanLimit = null;
+      this.planLimitTryAt = this.now() + PLAN_LIMIT_TRY_AGAIN_MS;
+      this.callsBlockedUntil = this.now() + RETRY_MS[0];
+      return { kind: "failed", status, json };
+    }
     if (isWait && withCapabilities && status === 422) return this.answered({ kind: "capabilities_refused", status, json });
     if ([401, 403, 422].includes(status)) {
       this.answered(null);
@@ -841,9 +947,14 @@ class Dispatcher {
       );
       return { kind: "refused", status, json };
     }
+    return this.failedCall(result);
+  }
+
+  // A failed call: the next call goes after 5, 10, 20, 40, then each 60 seconds.
+  failedCall({ status, json, why }) {
     this.failures += 1;
     this.callsBlockedUntil = this.now() + RETRY_MS[Math.min(this.failures, RETRY_MS.length) - 1];
-    const detail = status === null ? `no answer (${result.why})` : `${status} ${codeWordOf(json) ?? (status === 200 ? "not an answer of Doable" : "with no code word")}`;
+    const detail = status === null ? `no answer (${why})` : `${status} ${codeWordOf(json) ?? (status === 200 ? "not an answer of Doable" : "with no code word")}`;
     if (this.failures === 1) this.line(`Doable calls fail (${detail}): the dispatcher tries again after 5, 10, 20, 40, then each 60 seconds; the sessions go on.`);
     this.failDetail = detail;
     return { kind: "failed", status, json };
@@ -868,30 +979,50 @@ class Dispatcher {
 
   // ---- The wait for requests ----
 
+  // Whether a wait opens now. While a seat has room: with a free slot and no request that waits for one; and also with
+  // none while Doable holds a plan-limit time for the machine that is still ahead (an added seat, or a sign-in hold that
+  // ended, gave a seat room before it): that wait clears it. While no seat has room: at a plan limit, when Doable takes
+  // the plan-limit time (its wait then claims no request and keeps the machine connected), and once while that is not
+  // known (30 minutes after a 422); while every seat waits for a sign-in, none.
   mayOpenWait() {
     const now = this.now();
-    return (
+    const mayCall =
       !this.waitOpen &&
       this.person === null &&
       this.draining === null &&
       now >= this.callsBlockedUntil &&
       now >= this.failedStartUntil &&
       now >= this.sleepPauseUntil &&
-      now >= this.nextWaitAt &&
-      this.freeSlot() !== null &&
-      ![...this.entries.values()].some((entry) => entry.state === "waits_for_slot")
-    );
+      now >= this.nextWaitAt;
+    if (!mayCall) return false;
+    if (!this.seatHasRoom()) return this.planLimitToSend({ forWait: true }) !== null;
+    if (this.clearsPlanLimit()) return true;
+    return this.freeSlot() !== null && ![...this.entries.values()].some((entry) => entry.state === "waits_for_slot");
   }
 
+  // Whether Doable holds a plan-limit time for the machine that is still ahead.
+  clearsPlanLimit() {
+    return this.planLimitAtDoable !== null && this.planLimitAtDoable > this.now();
+  }
+
+  // A wait that carries the plan-limit time, and a wait that clears Doable's plan-limit time, last 0 seconds: a Doable
+  // that takes the time answers such a wait at once anyway, and an older Doable (or an older Doable MCP, which drops the
+  // header) can give it a request, which then waits for a seat or a slot: a wait of 0 seconds gives only a request that
+  // was there already.
   openWait() {
     const effort = this.effortNow();
     if (effort === null) return;
     const capabilities = this.sendCapabilities ? this.capabilitiesText() : null;
-    const carried = { capabilities, effort: this.headerEffort() };
-    const waitSeconds = this.firstWait ? 0 : WAIT_SECONDS;
+    const planLimit = this.planLimitToSend({ forWait: true });
+    const planLimitUntil = planLimit === null ? null : logTime(planLimit);
+    const carried = { capabilities, effort: this.headerEffort(), planLimit };
+    const clears = planLimit === null && this.clearsPlanLimit();
+    const waitSeconds = this.firstWait || planLimit !== null || clears ? 0 : WAIT_SECONDS;
     this.firstWait = false;
     this.waitOpen = true;
-    this.call(() => this.doable.wait({ waitSeconds, capabilities, effort: carried.effort, sessions: this.slots }), { isWait: true, withCapabilities: capabilities !== null }).then(
+    if (planLimitUntil !== null) this.nextWaitAt = Math.max(this.nextWaitAt, this.now() + PLAN_LIMIT_WAIT_EVERY_MS);
+    const wait = () => this.doable.wait({ waitSeconds, capabilities, effort: carried.effort, sessions: this.slots, planLimitUntil });
+    this.call(wait, { isWait: true, withCapabilities: capabilities !== null, withPlanLimit: planLimitUntil !== null }).then(
       (answer) => {
         this.waitAnswer = { answer, carried };
       },
@@ -902,7 +1033,10 @@ class Dispatcher {
   }
 
   // What a wait's answer asks for: another number of sessions at the same time, a request (rule: hold it when the
-  // dispatcher has it, else take it), a newer plugin, a new effort, service work, and the capability summary again.
+  // dispatcher has it, else take it; at a plan limit it waits for a seat), a newer plugin, a new effort, service work,
+  // and the capability summary again; and whether Doable takes the plan-limit time (an answer that does not say so, as
+  // an older Doable's, does not). A wait that carried the time, to a Doable that takes it, gave Doable that time; a wait
+  // with no time cleared Doable's.
   async waitAnswered({ answer, carried }) {
     if (answer.kind === "blocked") return;
     const json = answer.json;
@@ -916,6 +1050,10 @@ class Dispatcher {
       return;
     }
     if (answer.kind !== "ok") return;
+    this.takesPlanLimit = json.takes_plan_limit === true;
+    this.planLimitTryAt = 0;
+    if (carried.planLimit === null) this.planLimitAtDoable = null;
+    else if (this.takesPlanLimit) this.planLimitAtDoable = carried.planLimit;
     if (carried.capabilities !== null) this.sendCapabilities = false;
     if (json.capabilities_missing === true) this.sendCapabilities = this.capabilitiesText() !== null;
     if (json.sessions !== null && json.sessions !== undefined) this.sessionsAsked(json.sessions);
@@ -942,6 +1080,7 @@ class Dispatcher {
       state: "waits_for_slot",
       session: null,
       session_id: null,
+      seat: null,
       pid: null,
       starts: 0,
       why: "new",
@@ -970,8 +1109,10 @@ class Dispatcher {
     this.draining = version;
   }
 
+  // At a plan limit, a request that waits for a seat does not hold back the update: the next dispatcher keeps it.
   drainStep() {
-    const running = [...this.entries.values()].some((entry) => entry.handle !== null || entry.state === "waits_for_slot") || this.other !== null;
+    const atPlanLimit = this.planLimitUntil() !== null;
+    const running = [...this.entries.values()].some((entry) => entry.handle !== null || (entry.state === "waits_for_slot" && !atPlanLimit)) || this.other !== null;
     if (running) return;
     const asked = this.draining;
     this.draining = null;
@@ -1039,9 +1180,11 @@ class Dispatcher {
     this.slots = sessions;
   }
 
-  // Doable asks for service work: one service session in a free slot, when no other work runs; else Doable asks again.
+  // Doable asks for service work: one service session in a free slot, on the seat `default`, when no other work runs and
+  // `default` has room; else Doable asks again. (An added seat can lack the machine's own MCP servers and settings, so
+  // a check there could report a key service as failed when it works.)
   serviceWork(work) {
-    if (this.other !== null || this.exitCode !== null) return;
+    if (this.other !== null || this.exitCode !== null || !this.hasRoom(DEFAULT_SEAT)) return;
     const slot = this.freeSlot();
     if (slot === null) return;
     const effort = this.effortNow();
@@ -1053,7 +1196,7 @@ class Dispatcher {
   // ---- Sessions ----
 
   // Requests that wait for a slot get the free slots, before any new wait: a hold first (unless one said working in
-  // this tick), then the session.
+  // this tick), then the session, on the seat that seatForSession chooses.
   async startWaiting() {
     for (const entry of [...this.entries.values()]) {
       if (!this.mayStartSessions()) return;
@@ -1066,19 +1209,23 @@ class Dispatcher {
       if (effort === null) return;
       const slot = this.freeSlot();
       if (slot === null) return;
-      this.startRequest(entry, slot, effort);
+      // config.json is read again: a remove-seat since mayStartSessions can have taken out the seat with room.
+      const seat = this.seatForSession();
+      if (seat === null) return;
+      this.startRequest(entry, slot, effort, seat);
     }
   }
 
+  // Whether a session may start now: no pause, no person to wait for, and a seat with room.
   mayStartSessions() {
     const now = this.now();
-    return this.exitCode === null && this.person === null && now >= this.failedStartUntil && now >= this.sleepPauseUntil;
+    return this.exitCode === null && this.person === null && now >= this.failedStartUntil && now >= this.sleepPauseUntil && this.seatHasRoom();
   }
 
   // The capability summary session, when capabilities.txt was missing at the dispatcher's start: in a free slot, at the
-  // same time as the first wait.
+  // same time as the first wait, on the seat `default` once it has room (as service work: serviceWork).
   startSummary() {
-    if (!this.summaryPending || this.other !== null || !this.mayStartSessions()) return;
+    if (!this.summaryPending || this.other !== null || !this.mayStartSessions() || !this.hasRoom(DEFAULT_SEAT)) return;
     const slot = this.freeSlot();
     if (slot === null) return;
     const effort = this.effortNow();
@@ -1128,18 +1275,20 @@ class Dispatcher {
     return false;
   }
 
-  startRequest(entry, slot, effort) {
+  startRequest(entry, slot, effort, seat) {
     const start = entry.starts + 1;
     const why = entry.why;
     const sessionId = randomUUID();
-    // The session's id goes to dispatcher.json before the start: a dispatcher that ends then finds the session by it.
+    // The session's id and seat go to dispatcher.json before the start: a dispatcher that ends then finds the session by
+    // its id, and knows its seat.
     entry.state = "starting";
     entry.session = slot;
     entry.session_id = sessionId;
+    entry.seat = seat.name;
     entry.pid = null;
     this.writeFile();
     const prompt = this.requestPrompt(entry.request_id, why, start);
-    const handle = this.startProcess({ slot, sessionId, effort, prompt, marker: { work: "request", request_id: entry.request_id, why, start } });
+    const handle = this.startProcess({ slot, sessionId, effort, prompt, seat, marker: { work: "request", request_id: entry.request_id, why, start } });
     Object.assign(entry, this.freshSessionState(), { outputFrom: handle.outputFrom, lastOutputSize: handle.outputFrom });
     entry.handle = handle;
     entry.pid = handle.pid;
@@ -1151,31 +1300,38 @@ class Dispatcher {
     this.writeFile();
   }
 
+  // Other work (the capability summary, service work) runs on the seat `default`.
   startOther(work, slot, effort) {
     const sessionId = randomUUID();
-    this.other = { work, session: slot, session_id: sessionId, pid: null, ...this.freshSessionState(), handle: null };
+    const seat = this.seatList()[0];
+    this.other = { work, session: slot, session_id: sessionId, pid: null, seat: seat.name, ...this.freshSessionState(), handle: null };
     this.writeFile();
     const prompt = work === "capability_summary" ? this.summaryPrompt() : this.serviceWorkPrompt();
-    const handle = this.startProcess({ slot, sessionId, effort, prompt, marker: { work } });
+    const handle = this.startProcess({ slot, sessionId, effort, prompt, seat, marker: { work } });
     Object.assign(this.other, { pid: handle.pid, handle, outputFrom: handle.outputFrom, lastOutputSize: handle.outputFrom });
     this.writeFile();
   }
 
-  // Starts one session in `slot`: the 0.7.0 size rule of its session.jsonl, the marker line, the lines of service.log,
-  // then the process with the session's command line and environment. Returns the session's handle, with the size of
-  // session.jsonl after the marker (its output starts there).
-  startProcess({ slot, sessionId, effort, prompt, marker }) {
+  // Starts one session in `slot` on `seat`: the 0.7.0 size rule of its session.jsonl, the marker line, the lines of
+  // service.log, then the process with the session's command line and environment. Returns the session's handle, with
+  // the size of session.jsonl after the marker (its output starts there). A session on an added seat loads this plugin
+  // from the dispatcher's own folder: the seat's config folder can have plugins of its own. Where `add-seat` linked the
+  // default login's plugins, the plugin of --plugin-dir takes the place of the installed one of the same name, so the
+  // session loads it once. The start's time goes to the seat's state, for the seat choice's turns (seatForSession).
+  startProcess({ slot, sessionId, effort, prompt, seat, marker }) {
+    this.seatState(seat.name).lastStartAt = this.now();
     const folder = this.slotDir(slot);
     const log = join(folder, "session.jsonl");
     if (sizeOf(log) > LOG_MAX_BYTES) renameSync(log, join(folder, "session.1.jsonl"));
-    appendFileSync(log, `${JSON.stringify({ type: "doable_dispatch", session: slot, session_id: sessionId, ...marker, at: iso(this.now()) })}\n`, { mode: 0o600 });
+    appendFileSync(log, `${JSON.stringify({ type: "doable_dispatch", session: slot, session_id: sessionId, ...marker, seat: seat.name, at: iso(this.now()) })}\n`, { mode: 0o600 });
     this.slotLine(slot, "the serving session starts");
     this.slotLine(slot, `the session runs at the effort ${effort}`);
     const outputFrom = sizeOf(log);
+    const pluginDir = this.config.pluginDir || (seat.configDir === null ? null : PLUGIN_ROOT);
     const started = this.start({
       command: this.config.claude,
-      args: sessionArgs({ pluginDir: this.config.pluginDir, effort, sessionId }),
-      env: this.sessionEnv(slot, effort),
+      args: sessionArgs({ pluginDir, effort, sessionId }),
+      env: this.sessionEnv(slot, effort, seat),
       cwd: this.config.folder,
       prompt,
       promptFile: join(folder, "session-prompt.md"),
@@ -1191,17 +1347,22 @@ class Dispatcher {
   // The session's environment: the start script's (with the machine's env file), the machine's one name, its folder,
   // its slot, the saved PATH, no ANTHROPIC_API_KEY (the session runs on the Claude plan), and the effort as 0.7.0 gave
   // it: a level goes to Doable MCP and the session runs without the machine's CLAUDE_CODE_EFFORT_LEVEL (it wins over
-  // --effort); the machine's own setting keeps it; a Claude Code with no --effort sends Doable no effort.
-  sessionEnv(slot, effort) {
-    const env = {
-      ...this.env,
-      DOABLE_MACHINE_NAME: this.machine,
-      DOABLE_CODE_AGENT_HOME: dirname(resolve(this.dir)),
-      DOABLE_CODE_AGENT_MACHINE: this.machine,
-      DOABLE_CODE_AGENT_SESSION: String(slot),
-      MCP_CONNECTION_NONBLOCKING: "false",
-      PATH: this.config.path,
-    };
+  // --effort); the machine's own setting keeps it; a Claude Code with no --effort sends Doable no effort. On an added
+  // seat, its config folder and no Claude credential variable (seatEnv): such a variable would win over the seat's own
+  // sign-in.
+  sessionEnv(slot, effort, seat) {
+    const env = seatEnv(
+      {
+        ...this.env,
+        DOABLE_MACHINE_NAME: this.machine,
+        DOABLE_CODE_AGENT_HOME: dirname(resolve(this.dir)),
+        DOABLE_CODE_AGENT_MACHINE: this.machine,
+        DOABLE_CODE_AGENT_SESSION: String(slot),
+        MCP_CONNECTION_NONBLOCKING: "false",
+        PATH: this.config.path,
+      },
+      seat,
+    );
     delete env.ANTHROPIC_API_KEY;
     if (EFFORT_LEVELS.includes(effort)) {
       env.DOABLE_CODE_AGENT_EFFORT = effort;
@@ -1269,6 +1430,208 @@ class Dispatcher {
     return `${part1}\n\n${STANDING_MESSAGE}\n\n${readFileSync(join(this.dir, "prompt.md"), "utf8")}`;
   }
 
+  // ---- Seats ----
+
+  // The seats of config.json, `default` first, read at each call (as effortNow reads the effort): an add-seat or a
+  // remove-seat counts from the next tick, also while every seat is at its limit. An entry that cannot be a seat is left
+  // out, with one line in service.log. A seat that left config.json leaves its state.
+  seatList() {
+    const { seats, problems } = addedSeatsOf(machineConfig(this.dir));
+    const words = problems.join("; ");
+    if (words !== this.seatProblems) {
+      this.seatProblems = words;
+      if (words !== "") this.line(`config.json holds seats that the dispatcher leaves out (${words}): no session starts on them. Correct them in config.json, or remove them there (README, "Seats").`);
+    }
+    const list = [{ name: DEFAULT_SEAT, configDir: null }, ...seats];
+    for (const name of this.seatStates.keys()) {
+      if (!list.some((seat) => seat.name === name)) this.seatStates.delete(name);
+    }
+    return list;
+  }
+
+  seatState(name) {
+    if (!this.seatStates.has(name)) this.seatStates.set(name, { planLimitUntil: null, planLimitType: null, signInUntil: null, init: null, lastStartAt: null });
+    return this.seatStates.get(name);
+  }
+
+  // Whether the seat `name` has room: no plan limit and no sign-in hold in the future.
+  hasRoom(name) {
+    const state = this.seatStates.get(name);
+    const now = this.now();
+    return (state?.planLimitUntil ?? 0) <= now && (state?.signInUntil ?? 0) <= now;
+  }
+
+  // The seat of the next session (chooseSeat): among the seats with room, a seat that the helper's last read (30
+  // minutes at most) shows used up comes after the others; then the one with the fewest sessions that run now, then the
+  // one with the lowest use by that read, then the one with the longest time since a session last started on it (a seat
+  // with no start since the dispatcher's start first), then the first in the order `default`, then the added seats of
+  // config.json. So the sessions spread over the seats, and take turns while the use is the same or not known: each
+  // seat's Chrome profile is signed in to the sites that they use. Null when no seat has room. The helper's file is
+  // read only when more than one seat has room.
+  seatForSession() {
+    const seats = this.seatList().filter((seat) => this.hasRoom(seat.name));
+    if (seats.length <= 1) return seats[0] ?? null;
+    const state = this.serviceState();
+    const now = this.now();
+    return chooseSeat(seats, {
+      hasRoom: () => true,
+      sessions: (name) => this.sessionsOn(name),
+      use: (name) => seatUse(state, name, now),
+      lastStart: (name) => this.seatStates.get(name)?.lastStartAt ?? null,
+    });
+  }
+
+  // Whether a seat of config.json has room.
+  seatHasRoom() {
+    return this.seatList().some((seat) => this.hasRoom(seat.name));
+  }
+
+  // How many sessions run on the seat `name` now: the requests' sessions that start, run or stop on it, and the other
+  // work's.
+  sessionsOn(name) {
+    const requests = [...this.entries.values()].filter((entry) => ["starting", "running", "stopping"].includes(entry.state) && entry.seat === name).length;
+    return requests + (this.other?.seat === name ? 1 : 0);
+  }
+
+  // The helper's service-state.json, as parsed, or null when there is none. The helper writes it by a rename; a file
+  // that is not valid JSON (a person changed it by hand) gives no read of any seat, and service.log says so once: the
+  // seat choice then goes by the sessions, the last starts and the order (README, "Seats").
+  serviceState() {
+    const file = join(this.dir, SERVICE_STATE_FILE);
+    if (!existsSync(file)) return null;
+    let state;
+    try {
+      state = JSON.parse(readFileSync(file, "utf8"));
+    } catch (error) {
+      // The seat choice's own degraded way: no use of any seat (chooseSeat). The error quotes the file's text: it goes
+      // nowhere.
+      if (!(error instanceof SyntaxError)) throw error;
+      if (!this.useProblem) this.line(`${file} is not valid JSON: the dispatcher chooses each session's seat with no plan usage until the helper writes it again.`);
+      this.useProblem = true;
+      return null;
+    }
+    this.useProblem = false;
+    return state;
+  }
+
+  // Keeps the digest of a session's init line (initDigest) for its seat `name`, when that seat is in config.json, and
+  // says in service.log what differs from `default` now.
+  keepInit(name, event) {
+    if (!this.seatList().some((seat) => seat.name === name)) return;
+    this.seatState(name).init = { at: iso(this.now()), digest: initDigest(event) };
+    this.initDiffersChanged({ quiet: false });
+  }
+
+  // What differs between the init line of each added seat's last session and `default`'s, when both are known: one line
+  // of service.log for each seat whose differences changed (unless `quiet`), with what differs and that the seat must
+  // match (README, "Seats").
+  initDiffersChanged({ quiet }) {
+    const base = this.seatStates.get(DEFAULT_SEAT)?.init ?? null;
+    for (const seat of this.seatList().slice(1)) {
+      const own = this.seatStates.get(seat.name)?.init ?? null;
+      if (base === null || own === null) continue;
+      const differences = mergedDifferences(initDifferences(own.digest, base.digest));
+      const words = differences.map((one) => `${DIFFER_WORDS[one.kind]}: ${one.words}`).join("; ");
+      const before = this.initDiffers.get(seat.name);
+      this.initDiffers.set(seat.name, words);
+      if (quiet || words === (before ?? "")) continue;
+      this.line(
+        words === ""
+          ? `The seat ${seat.name}: its last session started as default's last session did.`
+          : `The seat ${seat.name} differs from default at its last session's start (${words}): make the seat match default (README, "Seats"). status shows what differs.`,
+      );
+    }
+  }
+
+  // The time (ms) until which no seat has room because of a plan limit: the earliest plan limit of the seats. Null while
+  // a seat has room, and while every seat waits for a sign-in.
+  planLimitUntil() {
+    const seats = this.seatList();
+    if (seats.some((seat) => this.hasRoom(seat.name))) return null;
+    const now = this.now();
+    const limits = seats.map((seat) => this.seatStates.get(seat.name)?.planLimitUntil ?? 0).filter((until) => until > now);
+    return limits.length === 0 ? null : Math.min(...limits);
+  }
+
+  // The plan-limit time (ms) that a wait or a hold carries (its header holds it in ISO 8601, in UTC, in whole seconds),
+  // or null: none while a seat has room, and none while Doable does not take it. While that is not known, a wait
+  // carries it (its answer says whether Doable takes it), from `planLimitTryAt` on, and a hold does not.
+  planLimitToSend({ forWait }) {
+    const sends = this.takesPlanLimit === true || (forWait && this.takesPlanLimit === null && this.now() >= this.planLimitTryAt);
+    return sends ? this.planLimitUntil() : null;
+  }
+
+  // A session on the seat `name` ended, as `end` says (sessionEndOf, or null). At the seat's plan limit, the seat gets
+  // no session until its reset. On a sign-in that does not work (or an account that cannot run sessions), on a machine
+  // with added seats, the seat gets no session for 30 minutes; with no added seat it is an ordinary end. Returns `held`
+  // (the seat got a mark) and `uncounted` (the end does not count as a start of its request: the plan limit, or a
+  // sign-in while another seat has no sign-in hold).
+  endOnSeat(name, end) {
+    if (end === null) return { held: false, uncounted: false };
+    const seats = this.seatList();
+    const listed = seats.some((seat) => seat.name === name);
+    const now = this.now();
+    if (end.kind === "plan_limit") {
+      // A reset that is not in the future (a stale record), or that is more than 8 days ahead, counts as no reset.
+      const reset = end.resetsAt === null ? null : end.resetsAt * 1000 + RESET_MARGIN_MS;
+      const known = reset !== null && reset > now && reset <= now + MAX_RESET_AHEAD_MS;
+      const until = Math.ceil((known ? reset : now + UNKNOWN_RESET_MS) / 1000) * 1000;
+      if (listed) {
+        const state = this.seatState(name);
+        if (state.planLimitUntil === null || until >= state.planLimitUntil) Object.assign(state, { planLimitUntil: until, planLimitType: end.limitType });
+        this.line(`The seat ${name} is at its Claude plan limit until ${logTime(state.planLimitUntil)} (${windowWords(state.planLimitType)}): no session starts on it until then.`);
+      }
+      return { held: listed, uncounted: true };
+    }
+    if (seats.length === 1) return { held: false, uncounted: false };
+    if (listed) {
+      this.seatState(name).signInUntil = now + SIGN_IN_HOLD_MS;
+      const plain = end.text.replace(/\s+/g, " ").trim() || "no text";
+      const text = plain.length > END_TEXT_CHARS ? `${plain.slice(0, END_TEXT_CHARS)}…` : plain;
+      this.line(
+        end.kind === "sign_in"
+          ? `The seat ${name}: its Claude sign-in does not work (${text}): sign in again as that seat's account (README, "Seats"). No session starts on it for 30 minutes.`
+          : `The seat ${name}: its Claude account cannot run sessions (${text}): a plan admin must act (README, "Seats"). No session starts on it for 30 minutes.`,
+      );
+    }
+    const otherSeatCanTakeIt = seats.some((seat) => seat.name !== name && (this.seatStates.get(seat.name)?.signInUntil ?? 0) <= now);
+    return { held: listed, uncounted: otherSeatCanTakeIt };
+  }
+
+  // The seats' states that the dispatcher before this one wrote (dispatcher.json `seats`), with the init digest of each
+  // seat's last session. A time that is not one counts as none.
+  restoreSeats(saved) {
+    if (!Array.isArray(saved)) return;
+    const time = (value) => {
+      const ms = typeof value === "string" ? Date.parse(value) : Number.NaN;
+      return Number.isFinite(ms) ? ms : null;
+    };
+    for (const seat of saved) {
+      if (typeof seat?.name !== "string") continue;
+      const planLimitUntil = time(seat.plan_limit_until);
+      const planLimitType = planLimitUntil !== null && typeof seat.plan_limit_type === "string" ? seat.plan_limit_type : null;
+      // An init digest of a dispatcher.json of 0.9.0 before the digests, or in another form, is none.
+      const at = time(seat.init?.at);
+      const init = at !== null && seat.init.digest !== null && typeof seat.init.digest === "object" ? { at: iso(at), digest: initDigest(seat.init.digest) } : null;
+      this.seatStates.set(seat.name, { planLimitUntil, planLimitType, signInUntil: time(seat.sign_in_until), init, lastStartAt: null });
+    }
+  }
+
+  // A seat's state as dispatcher.json has it: a time that passed is none; the init digest of its last session stays.
+  seatRecord(name) {
+    const now = this.now();
+    const state = this.seatStates.get(name);
+    const limit = (state?.planLimitUntil ?? 0) > now;
+    const signIn = (state?.signInUntil ?? 0) > now;
+    return {
+      name,
+      plan_limit_until: limit ? iso(state.planLimitUntil) : null,
+      plan_limit_type: limit ? state.planLimitType : null,
+      sign_in_until: signIn ? iso(state.signInUntil) : null,
+      init: state?.init ?? null,
+    };
+  }
+
   // ---- Sleep ----
 
   // A tick came late: the computer slept. Each request is held at once (which takes it back at Doable), no new wait
@@ -1290,19 +1653,30 @@ class Dispatcher {
 
   // ---- dispatcher.json ----
 
+  // The dispatcher's state, the first that holds: waits_for_person (also while every seat waits for a sign-in),
+  // drains_for_update, doable_calls_fail, plan_limit (no seat has room until the detail's time),
+  // paused_after_failed_start, paused_after_sleep, all_slots_busy, waits_for_requests.
   computeState() {
     const now = this.now();
+    const planLimitUntil = this.planLimitUntil();
     let state;
     let detail = null;
     if (this.person !== null) {
       state = "waits_for_person";
       detail = this.person.detail;
+    } else if (planLimitUntil === null && !this.seatHasRoom()) {
+      // The first sign-in hold that ends gives a seat with room again.
+      state = "waits_for_person";
+      detail = "every seat needs a sign-in";
     } else if (this.draining !== null) {
       state = "drains_for_update";
       detail = `Doable asked for the plugin ${this.draining}`;
     } else if (this.failures > 0) {
       state = "doable_calls_fail";
       detail = this.failDetail;
+    } else if (planLimitUntil !== null) {
+      state = "plan_limit";
+      detail = `until ${iso(planLimitUntil)}`;
     } else if (now < this.failedStartUntil) {
       state = "paused_after_failed_start";
       detail = `until ${iso(this.failedStartUntil)}`;
@@ -1334,6 +1708,7 @@ class Dispatcher {
         state: entry.state,
         session: entry.session,
         session_id: entry.session_id,
+        seat: entry.seat,
         pid: entry.pid,
         starts: entry.starts,
         why: entry.why,
@@ -1341,7 +1716,10 @@ class Dispatcher {
         session_started_at: entry.session_started_at,
         last_hold_at: entry.last_hold_at,
       })),
-      other_work: this.other === null ? null : { work: this.other.work, session: this.other.session, session_id: this.other.session_id, pid: this.other.pid },
+      other_work: this.other === null ? null : { work: this.other.work, session: this.other.session, session_id: this.other.session_id, pid: this.other.pid, seat: this.other.seat },
+      // Each seat of config.json, `default` first (format 1: an older release does not read these keys).
+      seats: this.seatList().map(({ name }) => this.seatRecord(name)),
+      takes_plan_limit: this.takesPlanLimit,
     };
     const text = `${JSON.stringify(data, null, 2)}\n`;
     if (text === this.written) return;
