@@ -1,7 +1,7 @@
 {
   "name": "doable-code-context",
-  "version": "0.6.5",
-  "description": "Connect private code to Doable through MCP: resolve grounded context requests and serve Doable code agent requests from a machine.",
+  "version": "0.10.0",
+  "description": "Connect private code to Doable through MCP: resolve grounded context requests and serve Doable context agent requests from a machine.",
   "author": {
     "name": "Doable AI",
     "email": "support@getdoable.ai",
@@ -17,7 +17,8 @@
     "testing",
     "code-context",
     "coding-agent",
-    "code-agent"
+    "code-agent",
+    "context-agent"
   ],
   "skills": "./skills/",
   "mcpServers": {
@@ -30,7 +31,7 @@
   "interface": {
     "displayName": "Doable Code Context",
     "shortDescription": "Answer Doable's requests from private code",
-    "longDescription": "Connect the current private workspace through the configured Doable MCP connection and answer frozen context requests with grounded findings; or, on a machine that holds the product's repositories, serve the requests a Doable chat sends in plain words (questions about the code and about what the machine can do, test data to make, backend state to read and failed runs to debug). Context answers keep exact source locations local; code agent results may hold file paths, line numbers and what the code does in words, never code, never secrets.",
+    "longDescription": "Connect the current private workspace through the configured Doable MCP connection and answer frozen context requests with grounded findings; or, on a machine that holds the product's repositories, serve the requests a Doable chat sends in plain words (questions about the code and about what the machine can do, test data to make, backend state to read and failed runs to debug). Context answers keep exact source locations local; context agent results may hold file paths, line numbers and what the code does in words, never code, never secrets.",
     "developerName": "Doable AI",
     "category": "Developer Tools",
     "capabilities": [
@@ -43,7 +44,7 @@
     "privacyPolicyURL": "https://qa.getdoable.ai/privacy-policy",
     "defaultPrompt": [
       "Resolve Doable context request DQ-7F3K for organization Acme (acme).",
-      "Serve Doable code agent requests on this machine.",
+      "Serve Doable context agent requests on this machine.",
       "Connect this workspace to Doable for code-context requests."
     ]
   }

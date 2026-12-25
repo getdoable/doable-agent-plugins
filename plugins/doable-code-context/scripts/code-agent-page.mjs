@@ -1,8 +1,18 @@
 // The page of an Always on code agent (`code-agent-service.mjs page --machine NAME [--port N]`, which the start script
 // runs with `--pid-file`): a web page on this computer that shows what the serving session does now, what needs a
-// person, and each request that it served. It reads only the files of the machine's folder (session.1.jsonl, then
-// session.jsonl, service.log, update-asked, the stop file through serviceState, and config.json through selfUpdateState
-// and pageSetting) and calls nothing on the network.
+// person, the services that the session recorded, and each request that it served. The page reads only the files of
+// the machine's folder (session.1.jsonl, then session.jsonl, service.log, update-asked, services.json,
+// service-state.json, dispatcher.json, the stop file through serviceState, and config.json through selfUpdateState and
+// pageSetting). From plugin 0.8.0 the machine's dispatcher starts the sessions, one per slot at a time, and writes a
+// marker line before each one into the slot's session.jsonl (what it started the session for). A machine with more
+// than one slot (README, "Sessions") keeps the logs and service.log of each slot after the first in its own folder
+// (sessionDir): the page shows one slot at a time, as "Session K", and each data route takes the slot's key (`name`,
+// plugin 0.7.0's name of that session in Doable).
+//
+// The process that the start script runs (`--pid-file`) is also the helper of code-agent-service-checks.mjs: it checks
+// the services and reports them to Doable MCP, with how much of the machine's Claude plan is used: the one call of this
+// process on the network. With the page off, the start script runs it with `--port off`: the helper alone, with no
+// server. A page that a person runs by hand runs no helper.
 //
 // The page reads /data.json every 5 seconds: the session's state, the request in progress and one short line of each
 // request. It reads the rest only for the part that the person opens: one request (/request.json?id=CA-...), a page of
@@ -33,7 +43,23 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, sta
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-import { ANY_DOABLE_KEY, DEFAULT_PAGE_PORT, pageSetting, selfUpdateState, serviceDir, serviceState, waitAnswerAsk } from "./code-agent-service.mjs";
+import { DEFAULT_SEAT, DIFFER_WORDS, SEAT_NAME } from "./code-agent-seats.mjs";
+import { ServiceHelper, servicesKey, servicesView } from "./code-agent-service-checks.mjs";
+import {
+  ANY_DOABLE_KEY,
+  DEFAULT_PAGE_PORT,
+  helperRunsLine,
+  pageSetting,
+  runsDispatcher,
+  seatDifferKinds,
+  selfUpdateState,
+  serviceDir,
+  serviceState,
+  sessionDir,
+  sessionNames,
+  sessionsSetting,
+  waitAnswerAsk,
+} from "./code-agent-service.mjs";
 
 // The port of the page command with no --port: the port of the page that the start script runs with no --page-port.
 export const DEFAULT_PORT = DEFAULT_PAGE_PORT;
@@ -57,9 +83,11 @@ const COMMAND_CHARS = 300;
 const TARGET_CHARS = 300;
 const MESSAGE_CHARS = 500;
 const REASON_CHARS = 1000;
-// What /data.json gives of each request: the start of its text, and of a question that waits for its answer.
+// What /data.json gives of each request: the start of its text, and a question that waits for its answer whole. Doable
+// takes a question of at most 2,000 characters (Doable MCP's `question`): before 0.6.7 the page cut it at 1,000, so a
+// longer question showed cut also after "Show more" (a customer's request of 2026-12-03 waited on a question of 1,323).
 const ROW_TEXT_CHARS = 300;
-const QUESTION_CHARS = 1000;
+const QUESTION_CHARS = 2000;
 // The newest steps of the request in progress that /data.json gives.
 const NOW_STEPS = 3;
 // The files that a result names (each with its repository, commit and path): Doable takes 50 or fewer.
@@ -78,13 +106,33 @@ const SEARCH_CHARS = 200;
 // "probably".
 const QUESTION_WAIT_MS = 24 * 60 * 60 * 1000;
 const EXPIRED = "probably expired: no answer in 24 hours";
-// The three Doable MCP tools of a machine, under any server name (mcp__doable__..., mcp__plugin_doable-code-context_doable__...).
-const DOABLE_TOOL = /^mcp__.+__(wait_for_code_agent_request|update_code_agent_request|read_code_agent_mail)$/;
-// A line that the start script writes to service.log before and after each session, and the line after the start
-// that names the session's effort (what the service's session-effort printed for it).
-const SERVICE_LINE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) the serving session (?:(starts)|ended with code (\d+))$/;
+// The three Doable MCP tools of a machine, under any server name (mcp__doable__..., mcp__plugin_doable-code-context_doable__...),
+// by their kind: the wait, the update and the mail. A session of a release before 0.10.0 called them by their old names
+// (`wait_for_code_agent_request`, `update_code_agent_request`, `read_code_agent_mail`), and the logs keep its calls.
+const DOABLE_TOOL = /^mcp__.+__(wait_for_(?:context|code)_agent_request|update_(?:context|code)_agent_request|read_(?:context|code)_agent_mail)$/;
+const DOABLE_TOOL_KINDS = new Map([
+  ["wait_for_context_agent_request", "wait"],
+  ["wait_for_code_agent_request", "wait"],
+  ["update_context_agent_request", "update"],
+  ["update_code_agent_request", "update"],
+  ["read_context_agent_mail", "mail"],
+  ["read_code_agent_mail", "mail"],
+]);
+
+// The kind of a Doable MCP tool of a machine (DOABLE_TOOL_KINDS) that `name` calls, or null for any other tool.
+function doableToolKind(name) {
+  const tool = DOABLE_TOOL.exec(name)?.[1];
+  return tool === undefined ? null : DOABLE_TOOL_KINDS.get(tool);
+}
+// A line that the service writes to service.log before and after each session (the dispatcher from 0.8.0, the start
+// script before), and the line after the start that names the session's effort (what the service's session-effort
+// printed for it). A dispatcher that took a running session over from the dispatcher before it cannot read the
+// session's exit code: its end line says that the code is not known.
+const SERVICE_LINE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) the serving session (?:(starts)|ended with code (\d+)|ended, exit code not known)$/;
 const EFFORT_LINE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) the session runs at the effort ([a-z_]+)$/;
 const EXIT_WORDS = { 0: "no error", 130: "it was interrupted", 137: "it was killed", 143: "it was stopped" };
+// What the dispatcher does now (code-agent-dispatcher.mjs), in the machine's folder.
+const DISPATCHER_FILE = "dispatcher.json";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Masks
@@ -210,8 +258,9 @@ function newState() {
   // name them, the passwords of the logins (for the mask only), the calls that wait for their result, the request to
   // which the session's steps go now (null: no request, the session's own steps), the request that ended just before
   // the session went to another one (its closing line stays with it), and the last lines of the output that are no
-  // event (the session's stderr: an error of Claude Code or of the shell).
-  return { sessions: [], requests: new Map(), passwords: new Set(), calls: new Map(), current: null, lastEnded: null, otherOutput: [] };
+  // event (the session's stderr: an error of Claude Code or of the shell). `dispatch` is the dispatcher's marker line
+  // that waits for the init line of the session that it names.
+  return { sessions: [], requests: new Map(), passwords: new Set(), calls: new Map(), current: null, lastEnded: null, otherOutput: [], dispatch: null };
 }
 
 function isDoableServer(name) {
@@ -246,6 +295,8 @@ function newSession(init) {
     failedCalls: [],
     steps: [],
     stepsLeftOut: 0,
+    // What the dispatcher started the session for (its marker line), or null for a session that waits for requests.
+    dispatch: null,
   };
 }
 
@@ -347,8 +398,7 @@ function parseJson(text) {
 
 // What the page shows of one tool call: the file, the pattern, the description and the command, or the URL.
 function stepTarget(name, input) {
-  const tool = DOABLE_TOOL.exec(name)?.[1];
-  if (tool === "read_code_agent_mail") return { target: keep(input.to) };
+  if (doableToolKind(name) === "mail") return { target: keep(input.to) };
   switch (name) {
     case "Read":
     case "Edit":
@@ -398,9 +448,9 @@ function keptResult(state, result) {
 function toolUse(state, session, part, at) {
   const name = textOf(part.name) ?? "";
   const input = part.input !== null && typeof part.input === "object" ? part.input : {};
-  const tool = DOABLE_TOOL.exec(name)?.[1];
+  const tool = doableToolKind(name);
   // A wait and an update are not steps: the request's lines show them.
-  if (tool === "wait_for_code_agent_request") {
+  if (tool === "wait") {
     // The session waits for its next request: what it does until then is no request's (for example a wait of 20 seconds
     // after a server error of Doable). The closing line of the last request comes before the wait.
     session.waits += 1;
@@ -409,7 +459,7 @@ function toolUse(state, session, part, at) {
     state.lastEnded = null;
     return;
   }
-  if (tool === "update_code_agent_request") {
+  if (tool === "update") {
     const what = input.result != null ? "result" : input.question != null ? "question" : input.progress != null ? "progress" : "check";
     state.calls.set(part.id, {
       kind: "update",
@@ -423,7 +473,7 @@ function toolUse(state, session, part, at) {
   }
   const step = { kind: "tool", at, tool: name, target: null, detail: null, ...stepTarget(name, input), failed: false };
   addStep(state, session, step);
-  state.calls.set(part.id, { kind: tool === "read_code_agent_mail" ? "mail" : "step", at, requestId: textOf(input.request_id), step });
+  state.calls.set(part.id, { kind: tool === "mail" ? "mail" : "step", at, requestId: textOf(input.request_id), step });
 }
 
 // How a request stands after Doable refused a call about it with one of its 409 texts (orchestration's
@@ -534,12 +584,57 @@ function toolResult(state, session, part, at) {
   followAnsweredRequest(state, session);
 }
 
+// The marker line that the dispatcher writes to the slot's log before it starts a session, as the page keeps it.
+function dispatchOf(event) {
+  return {
+    sessionId: textOf(event.session_id),
+    work: textOf(event.work),
+    requestId: isRequestId(event.request_id) ? event.request_id : null,
+    why: textOf(event.why),
+    start: Number.isInteger(event.start) ? event.start : null,
+    at: textOf(event.at),
+    // The seat that the session runs on (README, "Seats"): a marker of plugin 0.8.6 or older has none, and its session
+    // ran on `default`.
+    seat: typeof event.seat === "string" && SEAT_NAME.test(event.seat) ? event.seat : null,
+  };
+}
+
+// The line of a request when the dispatcher started a session for it, by the marker's `why`.
+function dispatchWords(dispatch) {
+  if (dispatch.why === "answered") return "The dispatcher started a session for it with the asker's answer.";
+  if (dispatch.why === "again") return `The dispatcher started a session for it again (start ${dispatch.start}): the session before ended with no result.`;
+  return "The dispatcher started a session for it.";
+}
+
+// A session that the dispatcher started. For a request, the request is the session's from its start: the session reads
+// it by id and waits for no request, and the dispatcher starts it only after Doable said that the request is working.
+function startDispatched(state, session, dispatch) {
+  session.dispatch = dispatch;
+  if (dispatch.work !== "request" || dispatch.requestId === null) return;
+  const request = requestOf(state, dispatch.requestId);
+  addEvent(request, { kind: request.takenAt === null ? "taken" : "taken again", at: dispatch.at, text: dispatchWords(dispatch) });
+  request.takenAt ??= dispatch.at;
+  request.status = "working";
+  request.sessionIndex = state.sessions.length - 1;
+  session.requestIds.push(request.id);
+  state.current = request.id;
+}
+
 function feedEvent(state, event) {
+  // The marker comes before its session's init line, and is no session of its own. A marker whose session wrote no init
+  // line (it could not start) gives way to the next one.
+  if (event.type === "doable_dispatch") {
+    state.dispatch = dispatchOf(event);
+    return;
+  }
   if (event.type === "system" && event.subtype === "init") {
-    state.sessions.push(newSession(event));
+    const session = newSession(event);
+    state.sessions.push(session);
     state.current = null;
     state.lastEnded = null;
     state.calls.clear();
+    if (state.dispatch !== null && state.dispatch.sessionId === session.id) startDispatched(state, session, state.dispatch);
+    state.dispatch = null;
     return;
   }
   if (state.sessions.length === 0) state.sessions.push(newSession(null));
@@ -838,8 +933,10 @@ function endingWords(session, end) {
     else words.push("It ended its turn.");
     if (session.result.text) words.push(`Its last message: ${session.result.text}`);
   }
-  if (end !== null) {
-    words.push(`The start script saw it end with code ${end.code}${EXIT_WORDS[end.code] ? ` (${EXIT_WORDS[end.code]})` : ""}.`);
+  if (end !== null && end.code === null) {
+    words.push("The service saw it end, but not its exit code: the dispatcher had started again while the session ran.");
+  } else if (end !== null) {
+    words.push(`The service saw it end with code ${end.code}${EXIT_WORDS[end.code] ? ` (${EXIT_WORDS[end.code]})` : ""}.`);
   }
   if (words.length === 0) words.push("Its log has no end: it was stopped, or Claude Code or the computer stopped it.");
   return words.join(" ");
@@ -853,7 +950,7 @@ function shortEnding(session, end) {
     if (session.planLimit?.status === "rejected") return "stopped at the plan limit";
     return session.result.isError || session.result.kind !== "success" ? "stopped with an error" : "ended its turn";
   }
-  if (end !== null) return `ended with code ${end.code}`;
+  if (end !== null) return end.code === null ? "ended, exit code not known" : `ended with code ${end.code}`;
   return "no end in its log";
 }
 
@@ -867,6 +964,18 @@ function stepView(step, mask) {
     detail: step.detail === null ? null : cut(mask(step.detail), COMMAND_CHARS),
     failed: step.failed,
   };
+}
+
+// What the dispatcher started a session for, in words, or null for a session that waits for requests.
+function workWords(dispatch) {
+  if (dispatch === null) return null;
+  if (dispatch.work === "request") {
+    const why = { new: "its first session", answered: "after the asker's answer", again: `start ${dispatch.start}, after a session that ended with no result` }[dispatch.why];
+    return `The dispatcher started it for ${dispatch.requestId}${why ? ` (${why})` : ""}.`;
+  }
+  if (dispatch.work === "service_work") return "The dispatcher started it for service work that Doable asked for.";
+  if (dispatch.work === "capability_summary") return "The dispatcher started it to write the machine's capability summary.";
+  return `The dispatcher started it for ${dispatch.work}.`;
 }
 
 // A session as the page shows it. `n` is its number in the logs, from 1 for the oldest, only to show: it changes when
@@ -894,6 +1003,9 @@ function sessionView(session, pair, ended, fileTime, mask, n, ref, withSteps) {
     updateAsked: session.updateAsked,
     restartAsked: session.restartAsked,
     requests: session.requestIds.length,
+    work: workWords(session.dispatch),
+    // Only an added seat: on `default`, the machine's own Claude login, as before seats.
+    seat: session.dispatch !== null && session.dispatch.seat !== DEFAULT_SEAT ? session.dispatch.seat : null,
     failedCalls: session.failedCalls.map((call) => ({ at: call.at, what: call.what, text: cut(mask(call.text ?? ""), REASON_CHARS) })),
     stepCount: session.steps.length + session.stepsLeftOut,
   };
@@ -925,8 +1037,16 @@ function isOpenStatus(status) {
 
 // What Doable does with a request that no session serves, by its rules (orchestration's agent_v2/code_agent.py): a
 // lease of 10 minutes from the last call of the session; with no lease while its question waits, up to 24 hours for
-// the answer; then 30 minutes for this machine after the answer.
-function requestNote(status, answered) {
+// the answer; then 30 minutes for this machine after the answer. A request back in the queue goes back to the machine
+// that reported on it last with that machine's next call. `dispatched`: the dispatcher started the request's session,
+// and it holds the request at Doable after the session ends and starts the next session (code-agent-dispatcher.mjs).
+function requestNote(status, answered, dispatched) {
+  if (status === "given back to the queue") {
+    return "Doable heard nothing about it from this machine for 10 minutes and put it back in the queue. The next report of this machine on it takes it back, unless another machine took it or it ended.";
+  }
+  if (status === "waiting for an answer; no session serves it" && dispatched) {
+    return "Its session asked the question and ended. It waits up to 24 hours for the asker's answer. While the service runs, the dispatcher holds it at Doable, and starts a new session for it when the answer comes.";
+  }
   if (status === "waiting for an answer; no session serves it") {
     return "No session serves it now. It waits up to 24 hours for the asker's answer. When the answer comes, Doable keeps it for this machine for 30 minutes, then gives it back to the queue, and the next session can take it.";
   }
@@ -934,6 +1054,9 @@ function requestNote(status, answered) {
     return "No session served it after its question, and the logs on this computer show no answer in 24 hours. By Doable's rules, the request has expired, or the answer came and another machine took it. The asker sees in Doable how it stands.";
   }
   if (status !== "left when its session ended") return null;
+  if (dispatched) {
+    return "Its session ended with no result. While the service runs, the dispatcher holds it at Doable and starts a new session for it, which reads the notes file: 3 sessions at most, then it ends the request as failed. The header and the Service log tab say what the dispatcher does.";
+  }
   if (answered) {
     return "No session serves it now. Doable keeps it for this machine until 30 minutes after the answer, or 10 minutes after the last word from the session when that is later. Then it gives it back to the queue, and the next session can take it.";
   }
@@ -1004,13 +1127,13 @@ function requestRow(request, status, mask) {
 }
 
 // A request with its whole text, its lines, its result and the steps in `steps` (all of them for /request.json, the
-// newest few for the request in progress).
-function requestView(request, status, mask, steps) {
+// newest few for the request in progress). `dispatched`: the dispatcher started the session that held it last.
+function requestView(request, status, mask, steps, dispatched) {
   const result = request.result;
   const row = requestRow(request, status, mask);
   return {
     ...row,
-    note: requestNote(row.status, request.answer !== null),
+    note: requestNote(row.status, request.answer !== null, dispatched),
     chatUrl: request.chatUrl,
     text: request.text === null ? null : mask(request.text),
     events: request.events.map((event) => ({
@@ -1045,8 +1168,8 @@ function requestView(request, status, mask, steps) {
 
 // What the session does now, for the page's header: "working" (on `requestId`), "waiting for an answer", "serving" (it
 // waits for Doable's requests), "cannot reach Doable" (its waits for a request fail), "starting", "cannot start" (with
-// the lines of its output that say why), "plan limit", "between sessions", "no log", or the service's "stopped" or
-// "not running".
+// the lines of its output that say why), "plan limit", "free" (no session runs in the slot now), "no log", or the
+// service's "stopped" or "not running".
 function servingState({ service, logFound, state, ended, entries, otherOutput, now }) {
   const none = (name, lines = []) => ({ state: name, requestId: null, lines });
   if (service !== "on") return none(service);
@@ -1074,12 +1197,17 @@ function servingState({ service, logFound, state, ended, entries, otherOutput, n
     if (serving !== undefined) return { state: "working", requestId: serving.id, lines: [] };
     const asking = held.filter((request) => statusWords(request, false, now) === "waiting for an answer").at(-1);
     if (asking !== undefined) return { state: "waiting for an answer", requestId: asking.id, lines: [] };
+    // A session that the dispatcher started for other work than a request.
+    if (newest.dispatch?.work === "service_work") return none("service work");
+    if (newest.dispatch?.work === "capability_summary") return none("capability summary");
     if (newest.failedWaits > 0) return none("cannot reach Doable");
     return none(newest.waits > 0 ? "serving" : "starting");
   }
   if (newest.planLimit?.status === "rejected") return none("plan limit");
-  if (!newest.waited) return none("cannot start", after());
-  return none("between sessions");
+  // A session that the dispatcher started never waits for a request: its slot waits for the next session.
+  if (!newest.waited && newest.dispatch === null) return none("cannot start", after());
+  // Free also while the dispatcher holds a request whose session ended: that request's note says what comes next.
+  return none("free");
 }
 
 // A request, a session or a page that the page cannot give: its status (400 or 404) and the words that say why.
@@ -1103,8 +1231,26 @@ function sessionRefs(sessions) {
 // The data of the page for one state of the files at the time `now` (ms), with every string masked. Each part is built
 // when a route asks. `changesAt` is the time when a status changes with the time alone (QUESTION_WAIT_MS). `page` is the
 // service's page (pageSetting), with `runsThisPage`: whether the service runs this page (the page command's
-// `--pid-file`), not a person by hand.
-function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpdate: asked = null, page = null, serviceLog, currentLogTime, logFound, now = Date.now() }) {
+// `--pid-file`), not a person by hand. `services` is what the helper's files say of the services (servicesView), or
+// null. `name` is the session's key in the page's routes (plugin 0.7.0's name of the session in Doable), and `label`
+// the words that the page shows for it.
+function pageModel(
+  state,
+  {
+    machine,
+    name = machine,
+    label = "Session 1",
+    serviceState: service,
+    selfUpdate,
+    askedUpdate: asked = null,
+    page = null,
+    services = null,
+    serviceLog,
+    currentLogTime,
+    logFound,
+    now = Date.now(),
+  },
+) {
   const mask = makeMasker(state.passwords);
   const sessions = state.sessions;
   const last = sessions.length - 1;
@@ -1116,6 +1262,7 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
   const sessionAt = (i, withSteps) => sessionView(sessions[i], pairs[i], ended[i], i === last ? currentLogTime : null, mask, i + 1, refs[i], withSteps);
   const endedOf = (request) => ended[request.sessionIndex] ?? true;
   const statusOf = (request) => statusWords(request, endedOf(request), now);
+  const dispatchedOf = (request) => (sessions[request.sessionIndex]?.dispatch ?? null) !== null;
   const newestFirst = () => [...state.requests.values()].reverse();
   const otherOutput = () => state.otherOutput.map((line) => ({ after: line.after, text: cut(mask(line.text), REASON_CHARS) }));
   let changesAt = Infinity;
@@ -1125,16 +1272,24 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
   }
   // The text of each request, masked, for /search.json: made at the first search of this state.
   let searchable = null;
+  const servingNow = (output) => servingState({ service, logFound, state, ended, entries: serviceLog.entries, otherOutput: output, now });
   return {
     changesAt,
+    // What the session does now, without its lines: the switch between the machine's sessions shows it.
+    serving() {
+      const { state: words, requestId } = servingNow(otherOutput());
+      return { name, label, state: words, requestId };
+    },
     // /data.json: the service, the newest session, the request in progress, one line of each request (newest first).
     summary() {
       const requests = newestFirst();
       const output = otherOutput();
-      const serving = servingState({ service, logFound, state, ended, entries: serviceLog.entries, otherOutput: output, now });
+      const serving = servingNow(output);
       return maskAll(
         {
           machine,
+          name,
+          label,
           service: { state: service, selfUpdate, askedUpdate: asked, page, lastActivity: currentLogTime, effort: serviceLog.effort },
           logFound,
           serving,
@@ -1142,10 +1297,11 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
           sessionCount: sessions.length,
           now: requests
             .filter((request) => statusOf(request) === "working")
-            .map((request) => requestView(request, "working", mask, request.steps.slice(-NOW_STEPS))),
+            .map((request) => requestView(request, "working", mask, request.steps.slice(-NOW_STEPS), dispatchedOf(request))),
           requests: requests.map((request) => requestRow(request, statusOf(request), mask)),
           otherOutput: output,
           logLineCount: serviceLog.lines.length,
+          services,
         },
         mask,
       );
@@ -1154,7 +1310,7 @@ function pageModel(state, { machine, serviceState: service, selfUpdate, askedUpd
     request(id) {
       const request = state.requests.get(id);
       if (request === undefined) throw new Refusal(404, `No request ${id} is in the logs on this computer.`);
-      return maskAll(requestView(request, statusOf(request), mask, request.steps), mask);
+      return maskAll(requestView(request, statusOf(request), mask, request.steps, dispatchedOf(request)), mask);
     },
     // The page of the sessions that /sessions.json gives: the page that holds the session `open` (newer sessions move
     // it to a later page), else `page`, and the last page for a page after it.
@@ -1217,19 +1373,24 @@ export function pageView(state, options) {
   return pageModel(state, options).summary();
 }
 
-// The data of one machine's page. Its model is built again when a log, service.log, update-asked, config.json's choices
-// or the service's state changed, or when the time reached its `changesAt`; each answer's text is made once for each
-// model. `now` gives the time (ms). `byService` says whether the service runs this page (the page command's
-// `--pid-file`).
+// The data of one machine's page. Its model is built again when a log, service.log, update-asked, config.json's choices,
+// the service's state, services.json or service-state.json changed, or when the time reached its `changesAt`; each
+// answer's text is made once for each model. `now` gives the time (ms). `byService` says whether the service runs this
+// page (the page command's `--pid-file`). `session` is the number of the machine's session whose logs it reads (its
+// folder: sessionDir; the dispatcher's slot of that number); the service, its choices and services.json are the
+// machine's.
 export class PageData {
-  constructor({ machine, env, now = Date.now, byService = false }) {
+  constructor({ machine, env, now = Date.now, byService = false, session = 1 }) {
     this.machine = machine;
+    this.name = sessionNames(machine, session)[session - 1];
+    this.label = `Session ${session}`;
     this.env = env;
     this.now = now;
     this.byService = byService;
     this.dir = serviceDir(env, machine);
-    this.logs = new SessionLogs(this.dir);
-    this.serviceLog = new ServiceLog(join(this.dir, SERVICE_LOG));
+    this.logDir = sessionDir(this.dir, session);
+    this.logs = new SessionLogs(this.logDir);
+    this.serviceLog = new ServiceLog(join(this.logDir, SERVICE_LOG));
     this.cached = { key: null, model: null, texts: new Map() };
   }
 
@@ -1240,12 +1401,14 @@ export class PageData {
     const asked = askedUpdate(this.dir);
     const state = this.logs.refresh();
     const serviceLog = this.serviceLog.read();
-    const current = statOrNull(join(this.dir, CURRENT_LOG));
+    const current = statOrNull(join(this.logDir, CURRENT_LOG));
     const currentLogTime = current === null ? null : current.mtime.toISOString();
-    const key = [this.logs.generation, service, selfUpdate, page.on, page.address, asked?.version, asked?.at, serviceLog.key, currentLogTime].join("|");
+    const servicesAt = servicesKey(this.dir);
+    const key = [this.logs.generation, service, selfUpdate, page.on, page.address, asked?.version, asked?.at, serviceLog.key, currentLogTime, servicesAt].join("|");
     const now = this.now();
     if (key !== this.cached.key || now >= this.cached.model.changesAt) {
-      const model = pageModel(state, { machine: this.machine, serviceState: service, selfUpdate, askedUpdate: asked, page, serviceLog, currentLogTime, logFound: this.logs.found, now });
+      const services = servicesView(this.dir);
+      const model = pageModel(state, { machine: this.machine, name: this.name, label: this.label, serviceState: service, selfUpdate, askedUpdate: asked, page, services, serviceLog, currentLogTime, logFound: this.logs.found, now });
       this.cached = { key, model, texts: new Map() };
     }
     return this.cached;
@@ -1286,6 +1449,80 @@ export class PageData {
   searchJson(words) {
     return JSON.stringify(this.refresh().model.search(words));
   }
+
+  serving() {
+    return this.refresh().model.serving();
+  }
+}
+
+// What dispatcher.json says, for the page's header, or null when the machine has no such file (its dispatcher has not
+// started yet, or a start script of plugin 0.7.0 or older runs it). The file stays after the dispatcher ends: `runs`
+// says whether its process runs now. It holds no request's text and no key; Doable's words in it go through the mask.
+function dispatcherView(dir) {
+  const file = join(dir, DISPATCHER_FILE);
+  if (statOrNull(file) === null) return null;
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  const view = {
+    plugin: saved.plugin,
+    pid: saved.pid,
+    runs: runsDispatcher(saved.pid, dir),
+    startedAt: saved.started_at,
+    state: saved.state,
+    since: saved.state_since,
+    detail: saved.state_detail,
+    lastWait: saved.last_wait,
+    requests: saved.requests.map((entry) => ({ id: entry.request_id, state: entry.state, session: entry.session, starts: entry.starts, why: entry.why })),
+    otherWork: saved.other_work === null ? null : { work: saved.other_work.work, session: saved.other_work.session },
+  };
+  return maskAll(view, (text) => maskSecrets(text));
+}
+
+// How often /data.json reads again what differs between the seats (MachineData.seats).
+const SEATS_READ_EVERY_MS = 60 * 1000;
+
+// The data of each session of one machine (README, "Sessions"), made at the first read of that session. The sessions
+// are those of config.json at each read, and a higher one while it still runs after Doable set a lower number: from
+// plugin 0.8.0, the dispatcher's slots, whose folders keep the names of plugin 0.7.0's sessions as the routes' keys.
+export class MachineData {
+  constructor({ machine, env, now = Date.now, byService = false }) {
+    this.options = { machine, env, now, byService };
+    this.views = new Map();
+    // The last seatDifferKinds and its time: { at, seats }, or null.
+    this.seatsRead = null;
+  }
+
+  // The kinds in which each added seat differs from `default` (seatDifferKinds), read again at most once a minute: each
+  // read parses each seat's .claude.json and the default login's, which can be large, and each open page asks every 5
+  // seconds.
+  seats() {
+    const now = this.options.now();
+    if (this.seatsRead === null || now - this.seatsRead.at >= SEATS_READ_EVERY_MS || now < this.seatsRead.at) {
+      this.seatsRead = { at: now, seats: seatDifferKinds(this.options.machine, this.options.env) };
+    }
+    return this.seatsRead.seats;
+  }
+
+  names() {
+    return sessionsSetting(this.options.machine, this.options.env);
+  }
+
+  // The data of the session named `name` (the machine's name when null).
+  of(name, names = this.names()) {
+    const session = name === null ? 1 : names.indexOf(name) + 1;
+    if (session === 0) throw new Refusal(404, `This machine has no session named ${JSON.stringify(name.slice(0, 80))}. Its sessions: ${names.join(", ")}.`);
+    if (!this.views.has(session)) this.views.set(session, new PageData({ ...this.options, session }));
+    return this.views.get(session);
+  }
+
+  // /data.json of the session named `name`, with what each session of the machine does now (the page's switch), what
+  // the machine's dispatcher does, and the kinds in which each added seat differs from `default` (seatDifferKinds).
+  json(name) {
+    const names = this.names();
+    const own = this.of(name, names);
+    const sessions = names.map((each) => this.of(each, names).serving());
+    const seats = this.seats();
+    return `{"sessions":${JSON.stringify(sessions)},"dispatcher":${JSON.stringify(dispatcherView(own.dir))},"seats":${JSON.stringify(seats)},${own.json().slice(1)}`;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1293,25 +1530,27 @@ export class PageData {
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Each route and the parameters that it takes.
+// Each data route also takes name: the session of the machine whose logs it reads (MachineData).
 const ROUTES = new Map([
   ["/", []],
-  ["/data.json", []],
-  ["/request.json", ["id"]],
-  ["/sessions.json", ["page", "size", "open"]],
-  ["/session.json", ["id"]],
-  ["/log.json", ["page"]],
-  ["/search.json", ["q"]],
+  ["/data.json", ["name"]],
+  ["/request.json", ["id", "name"]],
+  ["/sessions.json", ["page", "size", "open", "name"]],
+  ["/session.json", ["id", "name"]],
+  ["/log.json", ["page", "name"]],
+  ["/search.json", ["q", "name"]],
 ]);
 const NOT_FOUND = "Not found. This page has only /, /data.json, /request.json, /sessions.json, /session.json, /log.json and /search.json.";
 const SESSION_ID_WORDS = "the id of a session: 1 to 100 letters, digits, '.', '_' or '-'";
+const NAME_WORDS = "name, the name in Doable of one of the machine's sessions (the machine's name when not given)";
 const TAKES = {
   "/": "/ takes no parameter.",
-  "/data.json": "/data.json takes no parameter.",
-  "/request.json": "/request.json takes id, the id of a request: CA- and 6 capital letters or digits.",
-  "/sessions.json": `/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, and open, ${SESSION_ID_WORDS}.`,
-  "/session.json": `/session.json takes id, ${SESSION_ID_WORDS}.`,
-  "/log.json": "/log.json takes page, a whole number from 1.",
-  "/search.json": `/search.json takes q, the words to search for: 1 to ${SEARCH_CHARS} characters.`,
+  "/data.json": `/data.json takes ${NAME_WORDS}.`,
+  "/request.json": `/request.json takes id, the id of a request: CA- and 6 capital letters or digits, and ${NAME_WORDS}.`,
+  "/sessions.json": `/sessions.json takes page, a whole number from 1, size: 10, 25 or 50, open, ${SESSION_ID_WORDS}, and ${NAME_WORDS}.`,
+  "/session.json": `/session.json takes id, ${SESSION_ID_WORDS}, and ${NAME_WORDS}.`,
+  "/log.json": `/log.json takes page, a whole number from 1, and ${NAME_WORDS}.`,
+  "/search.json": `/search.json takes q, the words to search for: 1 to ${SEARCH_CHARS} characters, and ${NAME_WORDS}.`,
 };
 const WHOLE_NUMBER = /^[1-9]\d{0,8}$/;
 
@@ -1356,9 +1595,11 @@ function formParam(route, name, form, fallback) {
   return value;
 }
 
-// The JSON text of a data route.
-function dataText(route, data) {
-  if (route.path === "/data.json") return data.json();
+// The JSON text of a data route, from `machineData` (MachineData).
+function dataText(route, machineData) {
+  const name = formParam(route, "name", SESSION_REF, null);
+  if (route.path === "/data.json") return machineData.json(name);
+  const data = machineData.of(name);
   if (route.path === "/request.json") return data.requestJson(formParam(route, "id", REQUEST_ID));
   if (route.path === "/sessions.json") {
     const size = numberParam(route, "size", PAGE_SIZES[0]);
@@ -1432,7 +1673,7 @@ function answer(request, response, port, data) {
 // The page's server for `machine`, listening on 127.0.0.1 at `port` (0: a free port). `now` gives the time (ms), and
 // `byService` says whether the service runs this page (PageData).
 export function startPageServer({ machine, env, port, now = Date.now, byService = false }) {
-  const data = new PageData({ machine, env, now, byService });
+  const data = new MachineData({ machine, env, now, byService });
   const server = createServer((request, response) => answer(request, response, server.address().port, data));
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -1440,7 +1681,7 @@ export function startPageServer({ machine, env, port, now = Date.now, byService 
   });
 }
 
-// Who can open the page, and what it hides: the page() command prints these, and the page shows them (README, "The code
+// Who can open the page, and what it hides: the page() command prints these, and the page shows them (README, "The context
 // agent's page").
 const PAGE_ACCESS = "Other computers cannot open it, but any account or program on this computer can, not only you.";
 const PAGE_MASK =
@@ -1453,12 +1694,18 @@ const PAGE_MASK =
 // the page then writes its own process id to that file first, because the node of the start script's PATH can be a
 // program that runs node as its child, and the start script stops the process of that file. Its messages then name the
 // service's steps: a person stops the service's page with `stop`, and moves it with `--page-port` of `start`. The page's
-// header says whether the service runs it or a person ran it by hand (PageData's `byService`).
+// header says whether the service runs it or a person ran it by hand (PageData's `byService`). The service's page is
+// also the helper (ServiceHelper): it checks the services and reports them to Doable until the service stops it
+// (SIGTERM). With `--port off` (the start script's, with the page off) it is the helper alone: it serves no page, and
+// says that it runs in one line of page.log, which check-page reads.
 export async function page(options, env, print = console.log) {
   const { machine, pidFile } = options;
   const port = options.port ?? DEFAULT_PORT;
   // The checks and the messages of the other commands: a valid name, of a machine that is set up.
   serviceState(machine, env);
+  if (port === "off" && pidFile === undefined) {
+    throw new Error("--port off runs the helper of the Always on service with no page: only the start script runs it, with --pid-file.");
+  }
   if (pidFile !== undefined) {
     // By a rename: the start script's check-page reads the file at the same time, and a file that a write has emptied
     // names no page, so the start script would start a second page.
@@ -1466,23 +1713,37 @@ export async function page(options, env, print = console.log) {
     writeFileSync(next, `${process.pid}\n`, { mode: 0o600 });
     renameSync(next, pidFile);
   }
-  let server;
-  try {
-    server = await startPageServer({ machine, env, port, byService: pidFile !== undefined });
-  } catch (error) {
-    if (error.code !== "EADDRINUSE") throw error;
-    const move =
-      pidFile === undefined
-        ? "Start the page on another port with --port <number>."
-        : `Run stop, then start --machine ${machine} --page-port <number>, or stop the program that uses the port.`;
-    throw new Error(`Port ${port} is in use on this computer. ${move}`);
+  // Made before the page listens: a helper that cannot start (for example with no .mcp.json) ends the process, and
+  // check-page says why. It reports the services under the machine's one name (README, "Sessions").
+  const helper = pidFile === undefined ? null : new ServiceHelper({ dir: serviceDir(env, machine), machine, env, mask: (text) => maskSecrets(text) });
+  let server = null;
+  if (port !== "off") {
+    try {
+      server = await startPageServer({ machine, env, port, byService: pidFile !== undefined });
+    } catch (error) {
+      if (error.code !== "EADDRINUSE") throw error;
+      const move =
+        pidFile === undefined
+          ? "Start the page on another port with --port <number>."
+          : `Run stop, then start --machine ${machine} --page-port <number>, or stop the program that uses the port.`;
+      throw new Error(`Port ${port} is in use on this computer. ${move}`);
+    }
+    print(`The page of the context agent "${machine}": http://127.0.0.1:${server.address().port}/`);
+    print(PAGE_ACCESS);
+    print(PAGE_MASK);
+    print(pidFile === undefined ? "Stop the page with Ctrl-C. The context agent goes on." : "The context agent's service runs this page: it stops when the context agent stops.");
+  } else print(helperRunsLine(machine));
+  if (helper !== null) {
+    helper.start();
+    // `stop`, `remove` and the start script's stop-page end the helper with SIGTERM: its script checks end with it.
+    process.once("SIGTERM", () => {
+      helper.stop();
+      process.exit(0);
+    });
   }
-  print(`The page of the code agent "${machine}": http://127.0.0.1:${server.address().port}/`);
-  print(PAGE_ACCESS);
-  print(PAGE_MASK);
-  print(pidFile === undefined ? "Stop the page with Ctrl-C. The code agent goes on." : "The code agent's service runs this page: it stops when the code agent stops.");
   process.once("SIGINT", () => {
-    server.close();
+    helper?.stop();
+    server?.close();
     process.exit(0);
   });
 }
@@ -1534,6 +1795,12 @@ h1 { margin: 0; font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
 .updated { color: var(--muted); font-size: 12.5px; }
 .status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; }
 .state-words { color: var(--muted); }
+nav.switch[hidden] { display: none; }
+nav.switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 10px; }
+.switch-label { color: var(--muted); font-size: 13px; }
+.switch-item { display: inline-flex; align-items: center; gap: 8px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--text); font: inherit; font-size: 13px; }
+.switch-item[aria-current="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.switch-name { font-weight: 600; }
 ul.facts-line { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; row-gap: 4px; color: var(--muted); font-size: 13px; }
 ul.facts-line li { white-space: nowrap; }
 /* A long fact (the effort and where it is set) wraps: on a phone it is wider than the window. */
@@ -1670,6 +1937,10 @@ table { table-layout: fixed; border-collapse: collapse; width: 100%; margin: 6px
 th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
 th:first-child, td:first-child { width: 36%; overflow-wrap: break-word; }
 th { color: var(--muted); font-weight: 600; }
+/* The services: six columns, which scroll in their box on a narrow window. */
+.table-scroll { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 4px 8px; }
+table.services { min-width: 640px; }
+table.services th:first-child, table.services td:first-child { width: 24%; }
 ul.files { margin: 4px 0; padding-left: 18px; }
 ul.files li { overflow-wrap: anywhere; }
 details.fold { margin-top: 14px; }
@@ -1692,6 +1963,8 @@ const PAGE_SIZES = [10, 25, 50];
 const STEP_PAGE = 50;
 const NOW_LINES = 4;
 const EXPIRED = ${JSON.stringify(EXPIRED)};
+// The words of each kind in which an added seat can differ from default (README, "Seats").
+const DIFFER_WORDS = ${JSON.stringify(DIFFER_WORDS)};
 // Where this tab keeps the search's words through a reload (the address does not hold them).
 const SEARCH_KEY = "doable-code-agent-search";
 const TABS = [["requests", "Requests"], ["sessions", "Sessions"], ["log", "Service log"]];
@@ -1701,25 +1974,38 @@ const SERVING = {
   "waiting for an answer": ["Waiting for an answer", "warn", "Its request waits for the asker's answer."],
   serving: ["Serving", "ok", "It runs and waits for Doable's requests."],
   "cannot reach Doable": ["Cannot reach Doable", "bad", "Its waits for a request fail, so it gets no request. It tries again."],
-  starting: ["Starting", "info", "The session started and has not waited for a request yet."],
+  "service work": ["Service work", "info", "The dispatcher started this session for service work that Doable asked for."],
+  "capability summary": ["Capability summary", "info", "The dispatcher started this session to write the machine's capability summary."],
+  starting: ["Starting", "info", "The session started and has not taken a request yet."],
   "no log": ["No log yet", "muted", "The serving session has not written anything on this computer. When it runs, its steps show here."],
   "cannot start": ["Cannot start", "bad", "The session ended before it waited for a request, or wrote only errors."],
-  "plan limit": ["Plan limit reached", "warn", "The session stopped at the plan limit. The start script starts a new session 5 minutes after one ends."],
-  "between sessions": ["Between sessions", "muted", "The start script starts a new session 5 minutes after one ends, 30 minutes after one that Doable asked for a plugin that this computer does not run, or at once after one that Doable asked for a new session at another effort (10 minutes after the last such new session, when that one is more recent)."],
+  "plan limit": ["Plan limit reached", "warn", "The session stopped at the plan limit."],
+  free: ["Free", "muted", "No session runs in this slot now. The dispatcher starts one here when it has work: a request, the answer to a question, service work or the capability summary."],
   stopped: ["Stopped", "muted", "Someone ran stop. It serves no request until someone runs start."],
   "not running": ["Not running", "bad", "It is set up, but it does not run. Run start to turn it on."],
 };
 const SELF_UPDATE = {
-  on: "Self-update is on: when Doable asks for a newer plugin, the session ends, and the start script updates the plugin with Claude Code and starts the new release. It updates at no other time. The service's log below shows each ask, each update and each failure.",
-  off: "Self-update is off: when Doable asks for a newer plugin, each session ends at its first wait for a request, and the next one starts 30 minutes later, until a person updates the plugin on this computer.",
-  "development folder": "Self-update is off: the session loads the plugin from a development folder. When Doable asks for a newer plugin, each session ends at its first wait for a request, and the next one starts 30 minutes later, until a person updates that folder.",
+  on: "Self-update is on: when Doable asks for a newer plugin, the dispatcher takes no new request, and when no session runs it updates the plugin with Claude Code and the start script starts the new release. It updates at no other time. The service's log below shows each ask, each update and each failure.",
+  off: "Self-update is off: when Doable asks for a newer plugin, the dispatcher takes no new request until a person updates the plugin on this computer.",
+  "development folder": "Self-update is off: the sessions load the plugin from a development folder. When Doable asks for a newer plugin, the dispatcher takes no new request until a person updates that folder.",
 };
 const SELF_UPDATE_SHORT = { on: "Self-update on", off: "Self-update off", "development folder": "Self-update off (development folder)" };
 // What a person does about Doable's ask for a newer plugin, by the choice of self-update.
 const ASKED_WORDS = {
-  on: "This computer still runs an older release. After each session that gets the ask, the start script updates the plugin. If the update fails, a person must act (README, “Self-update”): the Service log tab shows each step and each failure.",
-  off: "Self-update is off: a person must update the plugin, then run stop and start (README, “Self-update”). Until then, each session ends at its first wait for a request, and the next session starts in 30 minutes.",
-  "development folder": "The session loads the plugin from a development folder: a person must update that folder, then run stop and start (README, “Self-update”). Until then, each session ends at its first wait for a request, and the next session starts in 30 minutes.",
+  on: "This computer still runs an older release. When no session runs, the dispatcher updates the plugin. If the update fails, a person must act (README, “Self-update”): the Service log tab shows each step and each failure.",
+  off: "Self-update is off: a person must update the plugin, then run stop and start (README, “Self-update”). Until then, the dispatcher takes no new request, and tries again every 30 minutes.",
+  "development folder": "The sessions load the plugin from a development folder: a person must update that folder, then run stop and start (README, “Self-update”). Until then, the dispatcher takes no new request, and tries again every 30 minutes.",
+};
+// What the dispatcher does now (dispatcher.json's state): the pill, its color, and what it means.
+const DISPATCHER = {
+  waits_for_requests: ["Waits for requests", "ok", "It waits for Doable's requests, and starts a session for each one."],
+  all_slots_busy: ["All sessions busy", "info", "A session runs in each slot: it takes a new request when one ends."],
+  paused_after_sleep: ["Paused after a sleep", "info", "The computer slept: it held its requests at Doable again, and takes no new request for 45 seconds."],
+  paused_after_failed_start: ["Paused after a failed start", "warn", "A session could not work: it starts no session and takes no request for 5 minutes, or 30 minutes after a request failed three times. The Service log tab says why."],
+  doable_calls_fail: ["Calls to Doable fail", "bad", "Its calls to Doable MCP fail: it tries again, and the sessions go on."],
+  drains_for_update: ["Waits to update", "info", "Doable asked for a newer plugin: it takes no new request, and updates when no session runs."],
+  waits_for_person: ["Needs a person", "bad", "It cannot go on until a person acts: the Service log tab says what to do. It tries again every 30 minutes."],
+  plan_limit: ["Plan limit", "warn", "No seat of this machine has room. The dispatcher takes no request and starts no session until the time below."],
 };
 // Each status of a request: its pill, its color, and its group of the filter.
 const STATUS = {
@@ -1755,17 +2041,19 @@ const PLAN_WORDS = { rejected: "reached", allowed_warning: "near the limit" };
 // The effort of the newest session, as the header shows it: the words for what the service's session-effort printed
 // that are not a level of --effort.
 const EFFORT_WORDS = { claude_code: "the machine's own Claude Code setting", unsupported: "Claude Code's own setting (this Claude Code has no --effort)" };
-const EFFORT_NOTE = "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Code agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
+const EFFORT_NOTE = "The effort at which the Always on service started the newest session (service.log). Doable's feature admins choose it in Doable's Settings > Context agent, and this page only shows it. It is the effort that Doable asks for: a Claude Code settings file or an organization's limit can still change the effort at which the session really runs.";
 
 const problem = document.getElementById("problem");
 const updated = document.getElementById("updated");
 const content = document.getElementById("content");
 const statusBox = document.getElementById("status");
+const switchBox = document.getElementById("switch");
 const title = document.getElementById("title");
 
 // Where the person is: the tab, and the place in each tab. The address keeps it (#requests&page=2), but not the search's
 // words (setSearch). The session is the id of the open session (SESSION_REF).
-const place = { tab: "requests", page: 1, size: 10, filter: "all", q: "", open: null, sessionsPage: 1, session: null, logPage: 1 };
+// name: the session of the machine that the page shows (null: the machine's own name, its first session).
+const place = { tab: "requests", page: 1, size: 10, filter: "all", q: "", open: null, sessionsPage: 1, session: null, logPage: 1, name: null };
 // The answers of the last reads. The search holds the words of the last search on the server and the ids that it found;
 // sessionsAsked says which page of the sessions the answer in sessions was asked for.
 const got = { data: null, requests: new Map(), sessions: null, sessionsAsked: null, sessionDetails: new Map(), log: null, search: null };
@@ -2067,6 +2355,7 @@ function readPlace() {
     if (at > 0) values[part.slice(0, at)] = decoded(part.slice(at + 1));
   }
   place.tab = TABS.some(([key]) => key === tab) ? tab : "requests";
+  place.name = SESSION_REF.test(values.name || "") ? values.name : null;
   // The size of a page changes only with an address that holds one.
   if (PAGE_SIZES.includes(Number(values.size))) place.size = Number(values.size);
   setSearch(storedSearch());
@@ -2097,6 +2386,7 @@ function writePlace() {
     put("page", place.logPage, 1);
     put("size", place.size, 10);
   }
+  put("name", place.name, null);
   window.history.replaceState(null, "", "#" + parts.join("&"));
 }
 // A change of place: the page renders at once from what it has, then reads the part that the person opened.
@@ -2128,20 +2418,67 @@ function planWords(limit) {
 // this page or a person ran it by hand with the page command. Each is [text, title].
 function pageFacts(page, machine) {
   const change = "run stop, then start --machine " + machine;
-  const readme = " (README, “The code agent's page”).";
+  const readme = " (README, “The context agent's page”).";
   const list = [];
   if (!page.on) list.push(["Service's page off", "The Always on service runs no page (--page off). To turn it on, " + change + " --page on" + readme]);
   else if (page.runsThisPage) {
-    list.push(["Service's page on (this page)", "The Always on service runs this page at " + page.address + " while the code agent runs, and stops it when the code agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
+    list.push(["Service's page on (this page)", "The Always on service runs this page at " + page.address + " while the context agent runs, and stops it when the context agent stops. After a self-update, the service starts the page again from the new release: reload the page to get the new release's page. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
   } else {
-    list.push(["Service's page on, at " + page.address, "The Always on service runs its page at " + page.address + " while the code agent runs. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
+    list.push(["Service's page on, at " + page.address, "The Always on service runs its page at " + page.address + " while the context agent runs. To turn it off or to move it, " + change + " --page off or --page-port <number>" + readme]);
   }
   if (!page.runsThisPage) list.push(["This page runs by hand", "A person started this page with the page command: it runs until Ctrl-C. While it uses the port of the service's page, the service's page cannot start."]);
   return list;
 }
+// The switch between the machine's sessions, with what each does now: only for a machine with more than one session
+// (README, "Sessions"). Session K is the dispatcher's slot K, which runs one session at a time; its key in the address
+// is the folder's name of plugin 0.7.0.
+function renderSwitch(data) {
+  const sessions = data.sessions || [];
+  switchBox.hidden = sessions.length < 2;
+  if (switchBox.hidden) return switchBox.replaceChildren();
+  const items = [el("span", "switch-label", sessions.length + " sessions at the same time:")];
+  for (const each of sessions) {
+    const [label, tone] = SERVING[each.state] || [each.state, "muted"];
+    const words = each.state === "working" || each.state === "waiting for an answer" ? label + " (" + each.requestId + ")" : label;
+    const choose = button("switch-item", null, () => chooseSession(each.name === data.machine ? null : each.name), "name:" + each.name);
+    attr(choose, "aria-current", each.name === data.name ? "true" : "false");
+    add(choose, el("span", "switch-name", each.label), pill(words, tone));
+    items.push(choose);
+  }
+  switchBox.replaceChildren(...items);
+}
+// Shows another session of the machine: the parts that the person opened belong to the session before.
+function chooseSession(name) {
+  if (name === place.name) return;
+  got.requests.clear();
+  got.sessionDetails.clear();
+  got.sessions = null;
+  got.sessionsAsked = null;
+  got.log = null;
+  got.search = null;
+  go({ name, page: 1, open: null, sessionsPage: 1, session: null, logPage: 1 }, "name:" + (name || got.data.machine));
+}
+// What the machine's dispatcher does (dispatcher.json): only while the service runs, and only when the file exists.
+function dispatcherRow(data) {
+  const dispatcher = data.dispatcher;
+  if (!dispatcher || data.service.state !== "on") return null;
+  const row = add(el("div", "status"), el("span", "switch-label", "Dispatcher:"));
+  if (!dispatcher.runs) {
+    return add(row, pill("Not running", "bad"), el("span", "state-words", "The start script starts it again, 5 seconds after it ended, or 5 minutes after a run of less than a minute. The Service log tab says why it ended."));
+  }
+  const [label, tone, words] = DISPATCHER[dispatcher.state] || [dispatcher.state, "muted", ""];
+  // At a plan limit, the detail is the time until which no seat has room: the row shows it as a time.
+  const until = dispatcher.state === "plan_limit" ? /^until (\S+)$/.exec(dispatcher.detail || "") : null;
+  add(row, pill(label, tone), el("span", "state-words", words + (dispatcher.detail && !until ? " (" + dispatcher.detail + ")" : "")));
+  if (until) add(row, add(el("span", "state-words"), el("span", null, "Until "), timeOf(until[1]), el("span", null, ", "), liveTime(until[1], ago)));
+  if (dispatcher.since) add(row, add(el("span", "state-words"), el("span", null, "Since "), liveTime(dispatcher.since, ago)));
+  return row;
+}
 function renderHeader(data) {
-  document.title = "Doable code agent “" + data.machine + "”";
-  title.textContent = data.machine;
+  // The machine's name, and the session that the page shows when the machine has more than one.
+  const name = (data.sessions || []).length > 1 ? data.machine + " · " + data.label : data.machine;
+  document.title = "Doable context agent “" + name + "”";
+  title.textContent = name;
   const serving = data.serving;
   const [label, tone, words] = SERVING[serving.state] || [serving.state, "muted", ""];
   const state = serving.state === "working" ? "Working on " + serving.requestId : serving.state === "waiting for an answer" ? "Waiting for an answer on " + serving.requestId : label;
@@ -2164,7 +2501,7 @@ function renderHeader(data) {
   if (data.service.lastActivity) fact("Last activity ", data.service.lastActivity);
   if (data.service.effort) {
     const effort = data.service.effort.value;
-    fact("Effort: " + (EFFORT_WORDS[effort] || effort) + ", set in Doable's Settings > Code agent", null, EFFORT_NOTE).className = "long";
+    fact("Effort: " + (EFFORT_WORDS[effort] || effort) + ", set in Doable's Settings > Context agent", null, EFFORT_NOTE).className = "long";
   }
   fact(SELF_UPDATE_SHORT[data.service.selfUpdate] || "Self-update: " + data.service.selfUpdate, null, SELF_UPDATE[data.service.selfUpdate]);
   for (const [text, titleText] of pageFacts(data.service.page, data.machine)) fact(text, null, titleText);
@@ -2177,7 +2514,8 @@ function renderHeader(data) {
     const item = fact(limit.status === "rejected" ? "Plan limit reached" : limit.status === "allowed_warning" ? "Near the plan limit" : "Plan limit: " + limit.status.replaceAll("_", " "), null, "Plan limit " + planWords(limit));
     if (limit.resetsAt) add(item, el("span", null, ", it resets "), liveTime(limit.resetsAt, ago));
   }
-  statusBox.replaceChildren(head, line);
+  renderSwitch(data);
+  statusBox.replaceChildren(...[dispatcherRow(data), head, line].filter(Boolean));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2253,9 +2591,19 @@ function renderAttention(data) {
     if (session.permissionMode && session.permissionMode !== "bypassPermissions") {
       items.push(add(needItem("attention:mode", "bad", "The session does not run in the bypass mode"), el("p", null, modeWords(session.permissionMode))));
     }
-    if (!session.doableServers.some((server) => server.status === "connected")) {
+    // A server that still connected at the session's start ("pending", as just after a wake) gives its tools a few
+    // seconds later: only a session with no Doable server that connected or still connected needs a person.
+    if (!session.doableServers.some((server) => server.status === "connected" || server.status === "pending")) {
       items.push(add(needItem("attention:doable", "bad", "Doable MCP was not connected at the session's start"), el("p", null, doableWords(session.doableServers))));
     }
+  }
+  for (const seat of data.seats) {
+    const differs = seatDiffers(seat.name);
+    if (differs === null) continue;
+    const box = needItem("attention:seat:" + seat.name, "warn", "The seat " + seat.name + " differs from default");
+    add(box, el("p", null, "It differs from default in: " + differs + ". Its sessions may not work as default's do."));
+    add(box, el("p", "note", "On this machine, status shows what differs. README, \"Seats\", says how to make the seat match."));
+    items.push(box);
   }
   if (!items.length) return null;
   const box = attr(el("section", "attention-part"), "aria-label", "Needs attention");
@@ -2339,6 +2687,41 @@ function renderNow(data) {
   } else if (data.serving.state === "cannot reach Doable") {
     add(idle, el("span", null, "No request in progress: the session's waits for a request fail (“Needs attention” shows why)."));
   } else add(idle, el("span", null, "No request in progress."));
+  return box;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Services: what the session recorded, as the helper checked them last (README, "Services"). Read-only: only the
+// serving session records a service, and only a person unblocks one.
+// ---------------------------------------------------------------------------------------------------------------------
+const SERVICE_KIND = { script: "Script check", agent: "Agent check", none: "Not on this machine" };
+const SERVICE_STATE = { ok: ["OK", "ok"], failed: ["Failed", "bad"], unknown: ["Not checked yet", "muted"], not_here: ["Not here", "muted"] };
+function serviceRow(service) {
+  const [label, tone] = SERVICE_STATE[service.state] || [service.state, "muted"];
+  const name = el("td", null, service.label);
+  if (service.description) name.title = service.description;
+  // Since when it works or fails: a service that is not checked yet, or not on this machine, has no such time.
+  const timed = service.state === "ok" || service.state === "failed";
+  const since = el("td", null, timed ? clock(service.since) : "");
+  if (timed) since.title = when(service.since);
+  const checked = add(el("td"), service.checkedAt ? liveTime(service.checkedAt, ago) : el("span", "muted", service.state === "not_here" ? "" : "None yet"));
+  return add(el("tr"), name, el("td", null, SERVICE_KIND[service.kind] || service.kind), add(el("td"), pill(label, tone)), since, checked, el("td", null, service.note || ""));
+}
+// Only when the session recorded a service, when services.json is not valid, or when the helper's report to Doable fails.
+function renderServices(data) {
+  const services = data.services;
+  if (!services || (!services.list.length && !services.reportProblem && !services.fileProblem)) return null;
+  const box = attr(el("section", "services-part"), "aria-label", "Services");
+  add(box, el("h2", "section-title", "Services"));
+  if (services.fileProblem) add(box, el("p", "callout", services.fileProblem));
+  if (services.reportProblem) {
+    add(box, el("p", "callout", "The report to Doable failed at " + when(services.reportProblem.at) + ": " + services.reportProblem.words + ". The helper sends it again every 30 seconds."));
+  } else if (services.reportedAt) add(box, add(el("p", "note"), el("span", null, "Last report to Doable "), liveTime(services.reportedAt, ago), el("span", null, ".")));
+  if (services.list.length) {
+    const head = add(el("thead"), add(el("tr"), ...["Service", "Kind", "State", "Since", "Last check", "Note"].map((heading) => el("th", null, heading))));
+    add(box, add(el("div", "table-scroll"), add(el("table", "services"), head, add(el("tbody"), ...services.list.map(serviceRow)))));
+  }
+  add(box, el("p", "note", "The helper of the Always on service runs each script check every 5 minutes, with no model. Doable asks the session for an agent check. A person unblocks a service that failed."));
   return box;
 }
 
@@ -2551,9 +2934,19 @@ function sessionTone(session) {
   if (how.startsWith("ended at Doable's ask")) return ["Update asked", "warn"];
   return ["Ended", "muted"];
 }
+// The kinds in which the added seat named name differs from default now, in words ("MCP servers, skills"), or null when
+// it does not differ (or is no seat of config.json now). An unknown kind shows with "_" as a space.
+function seatDiffers(name) {
+  const seat = (got.data.seats || []).find((each) => each.name === name);
+  if (!seat || !seat.differs.length) return null;
+  return seat.differs.map((kind) => DIFFER_WORDS[kind] || kind.split("_").join(" ")).join(", ");
+}
 function sessionFacts(session) {
+  const differs = session.seat === null ? null : seatDiffers(session.seat);
   return facts([
     ["Started", session.startKnown ? when(session.startedAt) : when(session.startedAt) + " (its start is not in the logs)"],
+    ["Work", session.work],
+    ["Seat", differs === null ? session.seat : session.seat + " (differs from default now in: " + differs + ")"],
     ["Last activity", when(session.lastActivity)],
     ["Doable MCP at its start", doableWords(session.doableServers)],
     ["Model", session.model],
@@ -2598,7 +2991,8 @@ function sessionLine(session) {
   const time = cell("c-time", (session.startKnown ? clock(session.startedAt) : "before " + clock(session.startedAt)) + " → " + (session.running ? "now" : clock(session.endedAt)) +
     (session.startedAt && (session.endedAt || session.running) ? " (" + span((session.running ? Date.now() : Date.parse(session.endedAt)) - Date.parse(session.startedAt)) + ")" : ""));
   time.title = when(session.startedAt) + " to " + (session.running ? "now" : when(session.endedAt));
-  add(head, cell("c-status", pill(label, tone, session.endedHow || "It runs now.")), cell("c-id", "Session " + session.n), time,
+  // "#N", not "Session N": the page names the dispatcher's slots Session 1, Session 2 and so on.
+  add(head, cell("c-status", pill(label, tone, session.endedHow || "It runs now.")), cell("c-id", "#" + session.n), time,
     cell("c-how", session.running ? "runs now" : session.endedHow), cell("c-count", count(session.requests, "request", "requests")));
   add(item, head);
   if (open) {
@@ -2696,7 +3090,7 @@ function render(focusKey) {
   listBox = null;
   renderedDay = new Date().toDateString();
   renderHeader(data);
-  content.replaceChildren(...[renderAttention(data), renderNow(data), renderTabs(data), renderPanel(data)].filter(Boolean));
+  content.replaceChildren(...[renderAttention(data), renderNow(data), renderServices(data), renderTabs(data), renderPanel(data)].filter(Boolean));
   // The log shows its newest lines, unless the person scrolled up in it.
   if (logBox) logBox.scrollTop = logAtEnd ? logBox.scrollHeight : oldLog.scrollTop;
   // The row or card that the person reads stays where it was in the window: a new request above it moves the window.
@@ -2758,8 +3152,10 @@ function wanted() {
   if (place.tab === "log") list.push(["/log.json?page=" + place.logPage, (answer) => (got.log = answer)]);
   return list;
 }
+// Each read names the session that the page shows, when it is not the machine's first.
 async function read(path) {
-  const response = await fetch(path, { cache: "no-store" });
+  const named = place.name === null ? path : path + (path.includes("?") ? "&" : "?") + "name=" + encodeURIComponent(place.name);
+  const response = await fetch(named, { cache: "no-store" });
   return { path, ok: response.ok, status: response.status, text: await response.text() };
 }
 async function load() {
@@ -2771,7 +3167,7 @@ async function load() {
     if (answers[0].ok) for (const [path] of parts) answers.push(await read(path));
   } catch {
     // No answer: the code agent stopped, the page ended, or the computer slept.
-    if (ticket === reads) showProblem("The page cannot reach its server: the code agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.");
+    if (ticket === reads) showProblem("The page cannot reach its server: the context agent stopped, or the page ended. The Always on service starts the page again before its next session (status says whether it runs). If you ran the page by hand, run the page command again. The data below is from the last read.");
     return;
   }
   // A newer read started while this one waited (the person opened another part): its answers count.
@@ -2821,20 +3217,21 @@ export function pageHtml(nonce) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<title>Doable code agent</title>
+<title>Doable context agent</title>
 <style nonce="${nonce}">${STYLE}</style>
 </head>
 <body>
 <header class="top">
 <div class="wrap">
-<div class="bar"><div class="brand"><h1 id="title">Doable code agent</h1><span class="kind">Doable code agent on this computer</span></div><span class="updated" id="updated">Reading the logs…</span></div>
+<div class="bar"><div class="brand"><h1 id="title">Doable context agent</h1><span class="kind">Doable context agent on this computer</span></div><span class="updated" id="updated">Reading the logs…</span></div>
+<nav class="switch" id="switch" aria-label="Sessions of this machine" hidden></nav>
 <div id="status"></div>
 </div>
 </header>
 <div class="wrap">
 <p class="problem" id="problem" role="alert" hidden></p>
 <main id="content"></main>
-<footer class="foot"><p>This page reads only the code agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}</p></footer>
+<footer class="foot"><p>This page reads only the context agent's files on this computer. ${PAGE_ACCESS} ${PAGE_MASK}</p></footer>
 </div>
 <script nonce="${nonce}">${SCRIPT}</script>
 </body>

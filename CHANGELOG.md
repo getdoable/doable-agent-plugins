@@ -15,6 +15,591 @@ All notable changes to Doable Agent Plugins are documented here.
 - Verify template integrity and syntax in CI. Local plugin version remains 0.2.10.
 - Clarify the GitHub integration's repository metadata and model-provider boundary.
 
+## [0.10.0] - 2026-12-21
+
+The code agent is now the context agent: Doable's new name for the machine that serves Doable's requests. The
+release changes names, and adds one header that tells Doable MCP that a dispatcher started a session (so that such a
+session gets no asking tool and no wait); a session does the same work as before.
+
+### Added
+
+- The bundled `.mcp.json` also sends `X-Doable-Context-Agent-Session`, from `DOABLE_CODE_AGENT_SESSION`, which each
+  dispatcher since 0.8.0 sets to the slot number of each session that it starts; in a person's session it holds no
+  number.
+  Doable MCP gives a session whose header holds a number no asking tool and no wait, under either name. So the
+  sessions of an older dispatcher that load an installed 0.10.0 cannot call the new names, which that dispatcher's
+  `--disallowedTools` does not block.
+
+### Changed
+
+- The texts that people and the sessions read say "context agent": the README (its sections "Run a Doable context
+  agent" and "The context agent's page" keep their old links), the Skill, `setup`, `start`, `status`, `stop`,
+  `remove`, the seat commands, `service.log`, the page, PRIVACY.md, SECURITY.md, TESTING.md and the manifests'
+  descriptions. Doable's settings tab is "Settings > Context agent".
+- The Skill, and each session that the dispatcher starts, call Doable MCP's tools by their new names:
+  `wait_for_context_agent_request`, `update_context_agent_request` and `read_context_agent_mail`. A person's Claude
+  Code asks a machine with `ask_context_agent`. The readiness check of `setup`, `start` and the dispatcher looks for
+  `update_context_agent_request` of the plugin's Doable MCP server.
+- A session that the dispatcher starts cannot load the asking tool and the wait under either name, old or new, and
+  under either server name. The README's command for a session with nobody at the terminal blocks both names of the
+  asking tool.
+- The dispatcher calls Doable MCP's routes `/context-agent/wait`, `/context-agent/requests/<id>/hold` and
+  `/context-agent/requests/<id>/failed`, and the helper reports to `/context-agent/services`. Their headers, and the
+  effort header of the bundled `.mcp.json`, are `X-Doable-Context-Agent-Effort`, `X-Doable-Context-Agent-Sessions` and
+  `X-Doable-Context-Agent-Plan-Limit-Until`.
+- The dispatcher's first message to a session starts with "The dispatcher of the context agent". The Skill also knows
+  the old words, "The dispatcher of the code agent", of a dispatcher of an older release.
+- The page and `status` read the old names too: the page shows the requests of the sessions of an older release (its
+  calls under the old tool names), and `setup`, `start` and the start script's page check know an older page's or
+  helper's line in `page.log`.
+- The manifests keep the keyword "code-agent" and add "context-agent".
+
+### Kept
+
+- The Skill's name `doable-code-agent`, the scripts' names (`code-agent-service.mjs` and the others), the machines'
+  folder `~/.doable/code-agent/`, the launchd label `ai.getdoable.code-agent.<machine>`, the environment variables
+  `DOABLE_CODE_AGENT_*`, the request ids `CA-...` and the `question_for` value `code_agent_owner`.
+- Doable MCP keeps the old tool names, routes and headers for the older releases, and gives a session of an older
+  release only the old tool names. An older release keeps working, and Doable does not ask a machine to update.
+
+### Known limits
+
+- 0.10.0 needs a Doable MCP with the new names: with an older one, a session has no `update_context_agent_request`,
+  and each call of the dispatcher fails. A revert of 0.10.0's merge only stops new installs: while any machine runs
+  0.10.0, never roll Doable MCP back below that build, and fix it forward.
+- Doable does not ask a machine to update to 0.10.0: a machine gets it by an update by hand or by Claude Code's
+  auto-update of the marketplace (then `stop` and `start`). Until `stop` and `start`, an older dispatcher (0.8.0 to
+  0.9.0) runs on, and its sessions on the machine's own seat load 0.10.0: Doable MCP gives them no asking tool and no
+  wait, so nothing new can be called, but the running page shows none of their requests (README, "Update from
+  0.9.0"). Session loops of 0.7.0
+  get no wait from Doable MCP under an installed 0.10.0, and take no request until `stop` and `start`.
+- A Doable MCP server of a person's own Claude Code settings sends no plugin version, so it gets the new names: on a
+  machine of 0.9.0 or older, the dispatcher does not block its `ask_context_agent` and `wait_for_context_agent_request`.
+  Remove such a server, or update the machine to 0.10.0 and run `stop` and `start`.
+
+## [0.9.0] - 2026-12-21
+
+An Always on machine no longer fails a request at a Claude plan limit, and it can run its sessions on more than one
+Claude login of the organization's plan (seats).
+
+### Added
+
+- Seats (README, "Seats"): `add-seat --machine M --name N --config-dir D` adds the Claude login of the folder D, where a
+  person signed in with `CLAUDE_CONFIG_DIR=D claude auth login`. The machine's own login is the seat `default`; up to 8
+  more. `add-seat` refuses a folder with no sign-in and a folder whose account is another seat's (two seats of one
+  account share one limit). It runs `claude auth status` on the folder as typed and refuses it when Claude Code finds no
+  sign-in there: Claude Code keeps a sign-in under the folder's path exactly as typed, so a sign-in made with another
+  form of the path (a "/" at its end, a relative path) does not count. An older Claude Code with no `claude auth status`
+  cannot check it: `add-seat` says so and goes on. It refuses the default login's own folder (by device and inode, so
+  also another case of its path on macOS, or a firmlink), a folder inside it and one that holds it. It reads the seat's
+  plan usage once, and says when the seat has no chosen Chrome and which user MCP servers of the default login it lacks.
+  `remove-seat` takes a seat out. Both work while the service runs. `setup` keeps the seats.
+- Seats match (README, "Seats"): `add-seat` makes the seat's files match the default login's. The seat's `CLAUDE.md`
+  becomes one line that imports the default login's, and `rules`, `settings.json`, `skills`, `agents`, `commands`,
+  `output-styles`, `plugins` and `projects` (the memory) become links to the default login's, for each that the default
+  login has. A file or folder of the seat's own moves aside to `<item>.before-seat` (`-2`, `-3`, ... when that name is
+  taken), except one that the default login's item is a link to or into, which stays. A default `settings.json` that
+  gives a Claude credential (`apiKeyHelper`, or a credential variable in its `env`) is not linked, and a link of an
+  earlier `add-seat` goes: the seat keeps its own or none, and differs in its settings until the credential is out of
+  it. It changes nothing in the default login's folder, and a second `add-seat` of the seat (`remove-seat`, then
+  `add-seat`) changes nothing that matches already. When the default login's Claude Code trusts the workspace folder (or
+  a folder above it) and the seat's does not, it says that the seat's sessions run without the repository's trusted
+  settings, and gives the command to run there. A file that cannot be read (no read permission, a folder in its place)
+  counts as one with nothing in it for the seat: a seat's `CLAUDE.md` as the seat's own, the default login's
+  `settings.json` as one with no credential, and a `.claude.json` as one that trusts no folder. So one seat's bad file
+  does not stop the helper's report, the page or `status`.
+- The dispatcher spreads the sessions over the seats with room. A seat that the helper's last read (in the last 30
+  minutes) shows used up, at 100% of the current session or of the week of all models, comes after each other seat with
+  room whose use is below 100% or not known; then the seat with the fewest sessions that run now (the capability summary
+  and service work count on `default`), then the one with the most room left in its plan as that read gives it (its
+  windows of all models), then the one that waited longest since a session last started on it (any session; so the seats
+  take turns while their use is the same or not known; these times are kept in the dispatcher's memory only, and each
+  start of the dispatcher starts the turns again), then the order of config.json (`default` first). A week of one model
+  (for example "Sonnet only") counts in neither: a seat whose week of one model is full can still run sessions on the
+  other models, and a session that ends at that limit marks the seat as any plan limit does. So each seat's Chrome
+  profile must stay signed in to the sites that the sessions use. A session that ends at its seat's plan limit does not
+  count among the 3 of its request: no session starts on that seat until the limit's reset, and the request waits for
+  another seat. When no seat has room, the dispatcher's state is `plan_limit`: it takes no request and starts no session
+  until the first seat has room, and its waits and holds send that time to Doable
+  (`X-Doable-Code-Agent-Plan-Limit-Until`) while Doable says that it takes it; until a wait's answer says whether it
+  does, one wait carries it to find out (again 30 minutes after Doable refused it). When a seat has room again before
+  that time, one wait tells Doable within 30 seconds, also while every slot is busy. On a machine with added seats, a
+  seat whose sign-in does not work is held for 30 minutes.
+- The capability summary and the service work run only on `default`.
+- `status` shows one line for each seat (its folder, "no browser", its state, its sessions), and the seat of each
+  slot's session on a machine with added seats. The page shows the `plan_limit` state with its time, and the seat of
+  a session on an added seat. `setup` and `start` say when every seat is at its limit.
+- What differs between an added seat and `default` (README, "Seats"): its files now (each item of the matching that is
+  missing or the seat's own, and the trust of the workspace folder), and the init line of its last session next to
+  `default`'s (MCP servers and their states, plugins and their versions, skills, agents, output style, model, and
+  whether it has Claude in Chrome). `dispatcher.json` keeps a short form of each seat's last init line (`init`).
+  `service.log` says it when the init differences of a seat change, `status` gives one line for each seat that
+  differs, with how to make it match (once its files and its trust match, a skill, a plugin or the model that still
+  differs comes from the seat's Claude account, and `status` says what to change on claude.ai or in the default
+  login's `settings.json`), and the page shows an item that needs attention and the kinds in the session's Seat fact.
+- The helper reads the plan usage of each seat while Doable takes the plan usage (the dispatcher uses the reads to
+  choose a seat), and its report adds `claude_usage.seats` (each seat's name, windows, plan-limit time, whether it
+  needs a sign-in, and `differs`: the kinds in which it differs from `default`, never a name, a path or a value; never
+  its account) while Doable says that it takes it. `usage.jsonl` lines hold the seat.
+
+### Known limits
+
+- The dispatcher learns of a seat's plan limit only when a session ends at it, and the helper's reads of the plan
+  usage are up to 10 minutes old. A limit of the whole organization (a spend limit, credits) holds no seat. Nothing
+  signs a seat in again: a person must, about every 30 days.
+- The init differences are those of each seat's last session: a plugin that a development folder (`--plugin-dir`) gives
+  in place of an installed one can show as a difference until the next session. A server that still connects (`pending`)
+  or could not connect (`failed`) at either session's start counts as no difference of its state, since the two starts
+  can be hours apart: a server that fails at each start of one seat only does not show. A server that one of them lacks,
+  or another state (`needs-auth`), still counts. When that session started before the seat's items last changed,
+  `status` says that the next session shows whether it still differs, in place of the account's or the model's way; a
+  change of the seat's trust alone does not count as such a change. User MCP servers and the sign-ins of the connectors
+  are not linked: a person adds them on each seat.
+
+## [0.8.6] - 2026-12-17
+
+A request that Doable no longer holds is dropped at once, and the machine takes new requests again right away.
+
+### Changed
+
+- A `404` with Doable's detail on a hold ends the request at once (`service.log`: "Doable does not hold it any
+  more"); a running session of the request stops. Before, the dispatcher held it every 20 seconds for 5 minutes. A
+  restarted Doable answers `503` while it loads its chats, so a `404` comes only after that: a direct request is gone
+  after a restart, and a chat's request whose chat did not load goes back to the queue when its lease runs out.
+  While the dispatcher held a lost request, it kept its slot and opened no wait, so Doable saw no session of the
+  organization and refused each new direct ask (`409 no_session`): on 2026-12-16 an asker was refused for 8
+  minutes after a deploy.
+- The `doable-code-agent` skill drops a request at its first `404` from `update_code_agent_request`, in place of
+  trying again for 5 minutes.
+
+## [0.8.5] - 2026-12-15
+
+Doable's Settings > Code agent can now set how many sessions each machine of the organization runs at the same time (1
+to 4). The number reaches an Always on machine with no `stop` and `start`, and wins over `--sessions`. While Settings >
+Code agent has no number, each machine keeps its own, as before.
+
+An Always on machine also tells Doable how much of its Claude plan is used, and the tokens that the code agent's own
+sessions used. Settings > Code agent shows both to the organization's members and to the Doable team.
+
+### Added
+
+- With each wait for a request, the dispatcher sends the number of its slots (the `X-Doable-Code-Agent-Sessions`
+  header). When the answer gives another number (`sessions`), the dispatcher writes it to `config.json` and goes on with
+  it at once, and `service.log` says so. An answer with a higher number can also give a request or service work. No
+  session ends: with a higher number, the next request gets a session in a new slot; with a lower one, the sessions that
+  run go on to their end, and no new one starts while that many or more run.
+- A number that this release does not know (not a whole number from 1 to 4) gives one line in `service.log`: the
+  dispatcher keeps its own number and still takes requests.
+- The helper reads how much of the Claude plan is used, at its start and every 10 minutes, with Claude Code's local
+  command `/usage` on the login of the machine's sessions. The read makes no model request. The report gets each window
+  of the plan (the week, the 5 hours, a week of one model): its percent, its reset as Claude Code writes it, and the
+  time of the read. The rest of the command's text never leaves the machine and goes to no log.
+- The dispatcher keeps the tokens of each session that ended in `usage.jsonl` of the machine's folder, for 8 days. The
+  report gets their sums over the last 24 hours and the last 7 days.
+- The helper reads and sends this (`claude_usage`) only while Doable's last answer said `takes_claude_usage: true`. A
+  report that Doable refuses with 422 turns it off until an answer says it again.
+
+### Changed
+
+- `setup`, `start` and `status` say that Doable's Settings > Code agent can set the number and then wins over
+  `--sessions`. `setup` and `start` print the number that the dispatcher's first wait got.
+- `status` and the code agent's page also show a slot above the number while its session still runs.
+- README and PRIVACY say what the report holds of the Claude plan and the tokens, and who sees it.
+- With a Doable MCP that does not know the number, 0.8.5 works as 0.8.4: no answer gives a number. With a Doable server
+  that does not take the Claude plan usage, the helper reads none and sends none. A machine gets 0.8.5 by an update by
+  hand or by Claude Code's auto-update of the marketplace (then `stop` and `start`), or by self-update when Doable asks
+  for 0.8.5 or a later release.
+
+### Known limits
+
+- The dispatcher waits for requests only while a slot is free, so on a machine whose slots are all busy, a new number
+  comes when a session ends.
+- When a feature admin takes the number out of Settings > Code agent, the machine keeps the last number that it got,
+  until the next `start --sessions`.
+- A session that was stopped before its end gives no count of its tokens, so the sums leave it out.
+
+## [0.8.4] - 2026-12-14
+
+The Doable team hears about a key service only when a chat needs it and cannot get it. When a request finds a
+recorded service down, the session now gives the request's id with the failed result, and the helper tells Doable
+which request the service blocked. Doable tells the Doable team when that request is a chat's and the service is a key
+service. With the Doable server of the same change, Doable asks for the agent check of a key service every 6 hours (it
+was 4), and no longer tells the Doable team when a key service fails, stays failed or works again, or when a machine
+sends no report: Settings > Code agent shows them.
+
+### Added
+
+- `service result --id ID --failed --request CA-XXXXXX [--note TEXT]`: the id of the request that the failed service
+  blocked. The command refuses `--request` with `--ok`, and a value that is not a request's id (`CA-` and six
+  characters of Crockford's base32). `service-results/<id>.json` gets `request` (the id, or null); a file of 0.8.3 or
+  older reads as null. Such a result also gets a file of its own, `service-blocked/<id>-<request>-<ms>.json`
+  (`{id, at, request}`), which the helper turns into a blocked tell and removes: the result file keeps only a
+  service's newest result, and two sessions of the machine can write results of one service within one round of the
+  helper.
+- The helper adds a `blocked` tell for each failed result with a request, also when the service was failed already.
+  In the report it is `{id, event: "blocked", at, request}`; every other tell stays `{id, event, at}`. Doable names it
+  in `told` as any tell (`<id>:blocked:<at>`). The helper keeps the blocked tells in a list of their own in
+  `service-state.json` (`blocked_tells`), which a helper of 0.8.3 or older keeps and never sends, and drops one that
+  Doable has not taken 1 hour after its time: a later post comes too late to help the chat.
+- The order guard: the helper sends blocked tells only while Doable's last answer said `takes_blocked: true` (kept in
+  `service-state.json`; an answer with no such key counts as false). A report that Doable refuses with 422 makes it
+  false. So a Doable that does not know a blocked tell (older, or rolled back) refuses at most one report, and the
+  helper's next report goes without it.
+
+### Changed
+
+- The `doable-code-agent` skill's "Services": a request that finds a recorded service down writes
+  `service result --failed --request <the request id>`; a request that uses a service that `service list` shows as
+  failed, and finds it working, writes `service result --ok`, so that Settings > Code agent stops showing it down; the
+  checks that Doable asks for give no `--request`. Doable asks for the agent checks of key services every 6 hours.
+- README and PRIVACY: the report can hold a request's id; Doable tells the Doable team only of a chat that a key
+  service blocks; Settings > Code agent shows the rest. TESTING: scenario 77 expects no alert for a failed key service
+  or a machine with no report, and scenario 85 checks the post of a blocked chat.
+- No Doable MCP change: it forwards the report and Doable's answer as they are. With a Doable server that does not
+  take blocked tells, 0.8.4 works as 0.8.3. A machine gets 0.8.4 by an update by hand or by Claude Code's
+  auto-update of the marketplace (then `stop` and `start`), or by self-update when Doable asks for 0.8.4 or a later
+  release.
+
+### Known limits
+
+- Only the skill's rules make the session give the request's id: without it, the Doable team is not told that the
+  chat is blocked.
+- A blocked tell that Doable does not take within 1 hour (the helper does not run, the reports fail, or the Doable
+  server does not take blocked tells yet) is dropped, and the Doable team is not told about that chat.
+
+## [0.8.3] - 2026-12-14
+
+- The code agent skill says how to read only the next email at the same address: pass the first read's
+  `mails[0].received_at` as `after`, and keep it on retries. No script or server change; Doable MCP already
+  returns only mail received after `after`.
+
+## [0.8.2] - 2026-12-11
+
+Two faults of 0.8.0 and 0.8.1 kept an Always on machine from taking requests. A session that started just after the
+computer woke from a sleep, or while Doable MCP answered slowly, could start before the plugin's Doable MCP server was
+connected. The dispatcher took that for a Doable MCP server of your settings in the plugin server's place: it wrote
+"the session in slot N has no update_code_agent_request of the plugin's Doable MCP server" to `service.log` and took
+no new request for 30 minutes, and Doable showed the machine as not connected, while the session loaded the tools a
+few seconds later and served its request. And on a machine that plugin 0.6.4 or older set up, whose `config.json` has
+no `effort`, the dispatcher ended at each start with only "Cannot read properties of null (reading 'value')" in
+`service.log`, and the start script started it again 5 minutes later, again and again.
+
+### Fixed
+
+- The dispatcher reads the state of the plugin's Doable MCP server in each session's init line. It waits for a person
+  only when the line does not list that server (another Doable MCP server of your settings took its place) or lists it
+  with no `update_code_agent_request`. Its line in `service.log` now gives the right advice for each: remove the other
+  server, or check the key and the plugin's release. A server that still connects (`pending`) changes nothing. For a server that could not connect (`failed`), one line in
+  `service.log` says so, and the dispatcher handles the session's end as the end of any other session (for a request:
+  a new session, at most 3 for each request).
+- Setup and `start` say nothing of a first session whose server still connects, and say when it could not connect.
+- The code agent's page does not show "Doable MCP was not connected at the session's start" for a session whose
+  server still connected at its start.
+- The dispatcher starts with a `config.json` that has no `effort`: its sessions run at `xhigh`, as with 0.7.0, until
+  Doable asks for another effort. An `effort` that a person added to `config.json` by hand can stay.
+
+### Changed
+
+- No server change: 0.8.2 needs the same Doable server and Doable MCP as 0.8.0. A machine gets it by an update by hand
+  (then `stop` and `start`), or by self-update when Doable asks for 0.8.2 or a later release. A dispatcher that ends at
+  each start never gets Doable's ask, so it cannot update itself: on such a machine, add `"effort": "xhigh"` to
+  `config.json` (the dispatcher then starts and self-update works), or update the plugin by hand and run `stop` and
+  `start`.
+
+## [0.8.1] - 2026-12-09
+
+The page calls a slot with no session "Free". In 0.8.0 such a slot showed "Between sessions", which read as a fault,
+while it is the normal state: the dispatcher waits for requests itself and starts a session only when it has work.
+
+### Changed
+
+- The page's slot state "Between sessions" is now "Free" (`free` in `/data.json`): no session runs in the slot now.
+  When the dispatcher holds a request whose session ended, that request's note (open its line) says what comes next.
+- No server change: 0.8.1 needs the same Doable server and Doable MCP as 0.8.0. A 0.8.0 machine gets it by an update
+  by hand (then `stop` and `start`), or by self-update when Doable asks for 0.8.1 or a later release. When Claude
+  Code's own auto-update installs 0.8.1, the page shows "Free" only after `stop` and `start`.
+
+## [0.8.0] - 2026-12-09
+
+An Always on machine runs one dispatcher: a process of the plugin with no model that waits for Doable's requests under
+the machine's one name and starts one `claude -p` session for each request. A request is no longer lost, or done two
+times, because the computer sleeps, a session ends, or a second session of the same computer takes it. It needs the
+Doable server that takes the dispatcher's holds and keeps a request for a silent computer, and the Doable MCP with the
+dispatcher's three routes. With an older Doable MCP or Doable server, each call of the dispatcher fails and the machine
+takes no request; never roll them back below those builds while a 0.8.0 machine runs (this release has no roll back: a
+fix comes as 0.8.1).
+
+### Added
+
+- `scripts/code-agent-dispatcher.mjs` and the `dispatch` command, which the start script runs (and starts again 5
+  seconds after it ends, or 5 minutes after a run of less than a minute; exit code 3 after a self-update runs the new
+  start script). It calls Doable MCP's `/code-agent/wait`, `/code-agent/requests/<id>/hold` and
+  `/code-agent/requests/<id>/failed` with the machine's key, name, plugin version and effort, and gets only each
+  request's id, status, machine and cancel mark, never its text.
+- Up to `--sessions` slots (1 to 4, 2 by default) under one name. Each session gets a prompt that names its one piece of
+  work (a request and why it starts now, service work, or the capability summary), then the owner's standing message
+  (`prompt.md`), and runs without a tool to wait for requests.
+- The dispatcher holds each request in work every 4 minutes, and every 30 seconds a request whose question waits for
+  its answer; it starts a new session when the answer comes. A session that ends with no result gets a new session that
+  reads the request's notes file (`requests/<id>/notes.md`): 3 sessions at most, then the dispatcher ends the request as
+  failed with a fixed summary. A session with no output for 60 minutes is stopped.
+- After a late tick (the computer slept), the dispatcher holds each request at once, which takes it back at Doable, and
+  takes no new request for 45 seconds; the time asleep does not count toward its time limits.
+- After a failed start (a session that ran less than a minute and left its request in work), the dispatcher starts no
+  session and takes no new request for 5 minutes, or for 30 after a request failed so three times. Failed calls are tried again after 5, 10, 20, 40, then each 60
+  seconds; a 401, 403 or 422 makes the dispatcher wait for a person and try again after 30 minutes.
+- Doable's asks reach the dispatcher in a wait's answer: a newer release (no new request; the self-update runs when no
+  session runs), another effort (written to `config.json`; no session ends, the next sessions use it), and service work
+  (one service session in a free slot).
+- `dispatcher.json` (format 1, mode 600, no request text and no key) with the dispatcher's state, its last wait and the
+  requests that it holds; a `doable_dispatch` line in the slot's `session.jsonl` before each session; the line "the
+  serving session ended, exit code not known" for a session that ran while the dispatcher started again.
+- `setup` and `start` wait for the dispatcher's first wait and print whether the machine is connected, that it writes
+  its capability summary first (one slot), or why not; `status` prints the dispatcher's state, its last wait, each
+  slot's work and the requests that it holds with no session.
+- The page shows the dispatcher's state and why in its header, labels each slot "Session K", shows the work of a
+  session that the dispatcher started (and the states "Service work" and "Capability summary"), and says, for a request
+  that the dispatcher holds, what it does next. `/data.json` has a `dispatcher` key.
+- The `doable-code-agent` skill has the section "A session that the dispatcher started": no wait and no loop, read the
+  request by its id, keep the notes file, end the session after a question with no answer, and do the service work or
+  the capability summary that the first message names. A request that Doable put back in the queue is taken back with a
+  progress report.
+
+### Changed
+
+- The start script runs the page, the helper and the dispatcher; the session loops of 0.7.0 are gone. A 0.7.0 loop that
+  calls the new start script with `--session K` ends.
+- The names `<machine>.session-K` are gone: all slots serve under `<machine>`, and the helper reports only under it.
+  A machine name that ends with `.session-` and a number is still refused.
+- The README's "Always on", "Sessions", "Self-update", "Effort", "Services" and the page's part describe the dispatcher;
+  new parts "What a sleep does" and "Update from 0.7.0"; "By hand" says never to start a session by hand under the name
+  of a machine whose Always on service runs.
+
+### Known limits
+
+- No `claude --resume`: a new session of a request has the request and the notes file only, and each request has a
+  cold session start.
+- A silence of more than 60 minutes, with no other machine that may take the request connected, ends the request
+  expired, and the reason names the computer. A short wake starts the 60 minutes again, so a laptop that sleeps with
+  short wakes can keep a request until Doable's limit of 4 hours.
+- The dispatcher's holds hide a hung session for up to 60 minutes. A wake in the dark of more than 45 seconds can still
+  take a new request.
+- Each session start counts toward the 3, also after `stop` and `start`.
+- The wait for an update has no time limit of its own, and the machine reads as connected during it while new requests
+  wait. Doable's asks reach the dispatcher only while a slot is free.
+- The capability summary is written only at `setup` and `start`; when that session writes no usable file, Doable holds
+  no summary until the next dispatcher start, and after a restart of the Doable server a dispatcher whose slots are all
+  busy sends none until a slot is free.
+- The page and the helper start again only with the dispatcher.
+- On 0.7.0 machines (the Doable server's rules apply to them at once): a lease that ends in the first minutes of a sleep
+  counts a loss and keeps nothing, so another session of the computer can take the request in a wake (the first
+  session's late call still takes it back while the other sent nothing); a question that a `.session-K` session asked
+  before the update costs one loss and up to 30 minutes after its answer; a request kept for a `.session-K` name whose
+  loop no longer runs waits 60 minutes and ends expired while its computer is connected; and the 0.7.0 skill still
+  drops a `queued` request until the machine updates.
+- A machine whose Claude Code updated the plugin by itself keeps the 0.7.0 start script until a person runs `stop` and
+  `start`.
+- Two computers can both change the test app in a take-back window.
+- The 60 minutes and the dispatcher's times are choices, not measurements.
+
+## [0.7.1] - 2026-12-09
+
+A code agent session gets a short answer after each progress, question and result: Doable MCP leaves out the request's
+text, its accounts and its tests, which the session has from the wait. On 2026-12-06 to 12-08 each such answer to one
+machine was about 9,500 characters (a suite of 58 test accounts), about 5 times per request; it is about 850 now. The
+Doable MCP that gives this answer goes first: it gives it only to a session of 0.7.1 or later.
+
+### Changed
+
+- The plugin's version is 0.7.1, so that Doable MCP gives the short answer to its sessions. No script or skill text
+  changes: the page keeps a request's text when an answer has none, and reads no account and no test from an answer.
+
+### Known limits
+
+- A Codex session sends no plugin version, so it gets the longer answer, as before.
+
+## [0.7.0] - 2026-12-08
+
+An Always on machine serves 2 requests at a time: it runs 2 serving sessions at the same time, each under a name of its
+own. No Doable server or Doable MCP needs to go first: Doable takes each session's name as a machine of its own. A
+machine gets this release at its next self-update (when Doable asks for 0.7.0) or when a person updates the plugin and
+runs `stop` and `start`.
+
+### Added
+
+- `setup` and `start` take `--sessions N` (1 to 4; 2 when not given, also for a machine that an older release set up).
+  Session K serves under the name `<machine>.session-K` (the first under `<machine>`), and keeps its output, its
+  `service.log` and its last new session at another effort in `sessions/K/` of the machine's folder. `setup`, `start`
+  and `status` say the sessions and their names, and `status` gives the last activity of each. A machine name that ends
+  with `.session-` and a number is refused, so that no machine gets another machine's session name (Doable gives a
+  request that a machine holds to any call under its name).
+- The start script's first loop runs the page and the helper, and before each of its sessions starts the loop of each
+  other session that does not run (`sessions/K/loop.pid`). Each loop runs its own effort restart and self-update step;
+  one self-update runs at a time (`update.lock`), and each loop goes on in the start script that a self-update wrote
+  after its session, or at its next pass when no session started.
+- The helper reports the services under each session's name too, with the tells (the alerts) only under the machine's
+  name, and runs the checks that either answer asks for. The `service` command finds the machine in
+  `DOABLE_CODE_AGENT_MACHINE`, which the start script exports to each session.
+- The page shows one session at a time, with a switch that says what each session does; each data route takes `name`.
+- The `doable-code-agent` skill tells a session that other sessions of the machine can work at the same time: never
+  change a main checkout, start a local server only on a free port, use only its own browser tabs, and try a git
+  command again when another process holds a lock. Only the first session does Doable's service work.
+
+### Known limits
+
+- Two sessions share one Chrome through Claude in Chrome, which was not made for two sessions at the same moment: a
+  session can see or act in another session's tab. Use `--sessions 1` on a machine whose requests use the browser
+  often.
+- Doable's Settings > Code agent lists each session as a machine, with the same services on each row.
+- When all sessions work, the machine uses the Claude plan about as fast as that many machines.
+- A session that a second session's self-update interrupts is not cut: the new start script runs after the session
+  ends. Until then, that loop's session runs the old release.
+
+## [0.6.10] - 2026-12-08
+
+No Doable server or Doable MCP needs to go first: this release changes only texts.
+
+### Fixed
+
+- `setup` and the `doable-code-agent` skill send a person to Doable's Settings > API Keys for an organization API key.
+  Doable moved the keys there from Settings > MCP.
+- The line of a machine with no chosen Chrome names Claude Code's `/chrome` item "Choose browser", its name in Claude
+  Code today, not "Select browser". The README no longer says that the setup's output uses the old name.
+
+## [0.6.9] - 2026-12-08
+
+A request about a run says where and when the run ran, and the code agent reads, when it can find it, the code that the
+run's environment ran then (unless the request names a revision). Release order: the Doable server and the Doable MCP
+that give `run.facts` go to production first; no 0.6.9 session may start before that Doable MCP, because a session keeps
+the tool schemas of its start. This release changes only a skill text and the docs: the helper and the page do not
+change.
+
+### Changed
+
+- The `doable-code-agent` skill reads, for a request about a run (its `run` has `facts`), the revision that the run's
+  environment ran while the run ran, unless the request names a branch, a tag, a commit or an open change. A deploy
+  after the run can make what the environment runs now newer than the code that the run saw, with other rules, messages
+  and line numbers. The session looks for that revision in the deploy history that it can read for that time, matches it
+  by the host of each browser's first page or by a native app run's app file, and names it under **Evidence**, as
+  before. Doable gives the facts in the request's `run.facts`: the queue time, the start and end of the run's browser
+  part, its environment's name, each browser's test account and first page (with no user info, query or fragment), a
+  native app run's app file, and whether the run started as a Replay. With no `run.facts` or no time in it, the session
+  reads what the environment runs now, as before. It does the same when it can read no deploy record of that time, and
+  says so under **Evidence**.
+- The skill's request sample shows `run.facts`, and says that it can be missing and that each value in it can be `null`.
+
+### Known limit
+
+- A Codex session sends no plugin version (the Codex manifest has no `X-Doable-Plugin-Version` header), so Doable MCP
+  never gives it `run.facts`: for a request about a run, a Codex machine reads what the environment runs now, as before.
+
+## [0.6.8] - 2026-12-03
+
+Each question of the code agent says whose answer it needs. Release order: the Doable server, then the Doable MCP, that
+take `question_for` with a machine's question go to production first. This release changes only a skill text and the
+docs: the helper and the page do not change.
+
+### Changed
+
+- The `doable-code-agent` skill gives `question_for` with each question (`update_code_agent_request` with `question`):
+  `asker` for what the request wants (its goal, which test, data or account it means, or a product decision), and
+  `code_agent_owner` for a choice about the machine's own environment that the session's rules allow but do not settle,
+  such as whether to make a CSV export template the default for the whole team in the test environment or select it
+  only for the test's account. Both still go to the asker, because the session asks nobody at the machine. The asker
+  does not decide a `code_agent_owner` question: a chat's agent answers it only with the words of the people who run
+  the machine that the chat already holds, else it asks its person on a question card, and the request's card in the
+  chat reads "For the code agent's owner". An access that the machine does not have is never such a question: the
+  session declines the request, as before. When the session asks does not change.
+- The README says whom a question is for, and that the code agent's page does not show it.
+
+## [0.6.7] - 2026-12-03
+
+No Doable server or Doable MCP needs to go first: this release changes only the page and a skill text.
+
+### Fixed
+
+- The page shows a question that waits for its answer whole. `/data.json` cut it at 1,000 characters, so a longer question
+  (Doable takes up to 2,000) showed cut also after "Show more".
+
+### Changed
+
+- The `doable-code-agent` skill's result format names no upper limit for `summary`: Doable and Doable MCP take a summary
+  of any length since 2026-12-03 (orchestration #796, Doable MCP #91).
+
+## [0.6.6] - 2026-12-01
+
+The Always on code agent records the services that it reaches for its work (for example a code
+host, a wiki, an issue tracker, an internal site, a VPN or a connector), checks them, and reports
+their states to Doable, which shows them in Settings > Code agent and tells the Doable team when a
+key service fails. Release order: the Doable server and the Doable MCP that take the report at
+`/code-agent/services` and give the wait's `service_work` answer go to production first; no 0.6.6
+session may start before that Doable MCP, because a session keeps the tool schemas of its start.
+
+### Added
+
+- `code-agent-service.mjs service save|remove|list|show|check|result`: the serving session's record
+  of the services of the machine, in `~/.doable/code-agent/<machine>/services.json` (only the
+  command writes it, by a rename, mode 600). `save` takes `--id` (a lowercase slug of 40 characters
+  or fewer), `--label` (60 or fewer, one line), `--description` (300 or fewer), and `--kind script`
+  with `--command`, `--kind agent` with `--look`, or `--kind none` (a key service that the machine
+  cannot reach) with neither; it refuses a Doable API key in any of them, and more than 50
+  services. `result --ok|--failed [--note]` writes `service-results/<id>.json`; `check` runs one
+  script check now for a person and changes no state. The machine is `--machine`, else
+  `DOABLE_MACHINE_NAME`; the folder is in `DOABLE_CODE_AGENT_HOME`, which the start script now
+  exports for the session too.
+- The helper: the process of the page that the start script runs is also the helper. Every 30
+  seconds it reads `services.json`, applies the session's new results, runs each script check that
+  is due (every 5 minutes, `/bin/sh -c` in the folder of the repositories, 20 seconds at most, no
+  `DOABLE_API_KEY`), and keeps the states in `service-state.json`. A script service fails after 2
+  failed checks in a row (its note: `exit code N` or `no answer in 20 s`) and is OK after 1 passed
+  check; an agent result, and a session's failed result of a script service, count at once. Each
+  change to failed gives a `failed` tell, each change back to OK a `recovered` tell, and each 24
+  hours while failed a `still_failed` tell. Every 60 seconds, and at once after a change, it posts
+  the report to `/code-agent/services` on the origin of the plugin's `.mcp.json` (the development
+  folder's, for a setup with `DOABLE_CODE_AGENT_PLUGIN_DIR`) with `Authorization: Bearer` and the
+  machine's key, `X-Doable-Machine` and `X-Doable-Plugin-Version`: each service's id, label,
+  description, kind, state, since, checked_at and note, and the tells, never a command, look words
+  or a check's output. It drops the tells that the answer names in `told`, and runs the answer's
+  `check_now` script checks at once. A failed report writes one line to `service.log` at most once
+  in 10 minutes. `checks.log` keeps the end of each check's output, masked; each start of the
+  helper empties it.
+- With the page off, the start script runs the same command with `--port off`: the helper alone,
+  with no server. It writes "The helper of the code agent "<machine>" runs, with the page off." to
+  `page.log`, which `check-page` takes, and the start script checks it before each session in both
+  modes.
+- `status` says whether the helper runs, its last report to Doable or why it failed, and each
+  service with its state. The page shows a read-only Services part (label, kind, state, since,
+  last check, note) when a service is recorded or the last report failed.
+- The `doable-code-agent` skill's "Services": record each service at its first use, with a script
+  check when a shell command with no secret can show that it works, else with look words; mark a
+  service that a request finds down with `service result --failed` at once and never repair it;
+  and at a wait's answer with `service_work`, record each `set_up` key service under its given id
+  (or as `none`), do each `check`, write the results, and wait again.
+
+### Changed
+
+- Doable counts a session as connected for 60 seconds after its last call (it was 90): the skill
+  and the README say so.
+- `ANY_DOABLE_KEY` and the time of `service.log`'s lines come from the new module
+  `code-agent-service-checks.mjs`; `code-agent-service.mjs` still exports `ANY_DOABLE_KEY`.
+
+### Known limits
+
+- The helper's report does not go through an HTTPS proxy: a machine that reaches Doable MCP only
+  through one sends no report, and its key services get the silence alert.
+- The start script checks the helper only before each session's start: a helper that stops during
+  a long session stays stopped until the next one.
+- An agent check uses about 6 model turns of the customer's Claude plan, and it is activity in that
+  service (its access logs); it can keep a sign-in alive.
+- A script check is a command that a session in the bypass permission mode saved: the helper runs
+  it every 5 minutes with no model, also after the session ends. Only the skill's rules guard it.
+- A page that a person runs by hand checks no service and sends no report.
+- A failed service that the session removes, or records again with the kind `none`, gets no
+  `recovered` tell, so the Doable team gets no "works again" alert for it.
+- The limits of the texts count characters, and Doable MCP takes a report of 64 KiB or less: 50
+  services with texts near their limits in a script of 3 bytes for each character make a larger
+  report, which Doable MCP refuses; the machine then sends no report and gets the silence alert.
+
 ## [0.6.5] - 2026-11-30
 
 The Always on sessions run at the effort that Doable's feature admins choose for the organization in
