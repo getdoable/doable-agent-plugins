@@ -7,7 +7,7 @@ Official agent plugins for [Doable](https://getdoable.ai), supporting Codex, Cla
 
 | Plugin | Version | Purpose | Network |
 | --- | --- | --- | --- |
-| `doable-code-context` | `0.10.0` | Resolve context requests and serve context agent requests | Doable MCP |
+| `doable-code-context` | `0.10.1` | Resolve context requests and serve context agent requests | Doable MCP |
 
 ## Workflows
 
@@ -153,7 +153,7 @@ Doable shows this name on the context agent requests that the machine serves. Th
 not send this header, so Doable MCP uses its own default name for a Codex session.
 
 In Cursor and Claude Code, the connection also sends the plugin's version as the
-`X-Doable-Plugin-Version` header (for example `0.10.0`). Doable MCP gives it to Doable with each wait
+`X-Doable-Plugin-Version` header (for example `0.10.1`). Doable MCP gives it to Doable with each wait
 of a context agent machine, and Doable answers a machine with an older release that it needs a newer
 one (see [Self-update](#self-update)). The Codex manifest does not send this header either.
 
@@ -1638,6 +1638,9 @@ claude plugin validate ./plugins/doable-code-context
 The release verifier requires exactly three Skills and one dependency-free Code Context helper (`scripts/doable-code-context.mjs`) with no API-key or credential primitives. Its only network call is the direct submission of a privacy-checked context file, without redirects. The context agent's helper process (the Always on service's page process) makes one other call: the service report to Doable MCP (see [Services](#services)). The Always on dispatcher calls three routes of the same Doable MCP: its wait for a request, its hold of a request, and its end of a request as failed (see [Always on](#always-on)).
 
 Use [TESTING.md](TESTING.md) for the fresh-session acceptance matrix.
+
+[docs/code-context-round-limits.md](docs/code-context-round-limits.md) lists how long each text of a Round may be
+before the helper refuses it, next to what Doable sends. Read it before changing either side.
 
 ## Repository layout
 
