@@ -137,6 +137,22 @@ submodules it can read anonymously (public ones). Private submodules are not
 supported. The runner then also hashes the files inside the submodules for
 evidence fingerprints.
 
+## Which revision the runner reads
+
+Release 1.2.0 and later first look for the revision that the test environment
+runs. Doable sends the environment's name and origin with the task. The model
+reads the deploy and CI files and docs on the default branch and names a branch,
+a tag or a commit. The runner then verifies it through the GitHub API and checks
+it out. A commit must be one that the default branch contains.
+
+When the scope or a question names a branch, a tag or a commit, the runner reads
+that one. When nothing shows the revision, or it cannot be verified, the runner
+reads the default branch. The job summary names the commit that was read and
+why. Doable does not receive that summary.
+
+The selection is one more short model call and needs no new permission. A file
+that says which branch or tag each environment deploys makes it reliable.
+
 ## GitHub App and Doable authorization
 
 1. Open [Install getdoable](https://github.com/apps/getdoable/installations/new).

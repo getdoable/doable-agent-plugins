@@ -2,6 +2,12 @@
 
 All notable changes to Doable Agent Plugins are documented here.
 
+## GitHub workflow distribution [1.2.0] - 2026-12-02
+
+- Read the revision that the test environment runs, selected in its own job and verified before checkout.
+  When it is not known, the default branch is read as before. The job summary names the commit.
+- No new permission. Existing copies keep working and nothing updates automatically.
+
 ## GitHub workflow distribution [1.0.0] - 2026-10-03
 
 - Publish the self-contained Code Context workflow with a SHA-256 release manifest.
